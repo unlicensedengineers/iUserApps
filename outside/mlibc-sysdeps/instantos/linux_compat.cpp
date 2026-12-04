@@ -105,3 +105,96 @@ EXPORT int pkey_set(int, unsigned int) {
     errno = ENOSYS;
     return -1;
 }
+
+// inotify: no file change notification in the kernel yet (sys/inotify.h).
+EXPORT int inotify_init(void) {
+    errno = ENOSYS;
+    return -1;
+}
+EXPORT int inotify_init1(int) {
+    errno = ENOSYS;
+    return -1;
+}
+EXPORT int inotify_add_watch(int, const char*, unsigned int) {
+    errno = ENOSYS;
+    return -1;
+}
+EXPORT int inotify_rm_watch(int, int) {
+    errno = ENOSYS;
+    return -1;
+}
+
+// getifaddrs (ifaddrs.h): the loopback, and the network interface when it has
+// an address, which is the one a UDP socket would send from.
+#include <arpa/inet.h>
+#include <net/if.h>
+#include <netinet/in.h>
+#include <stdlib.h>
+#include <sys/socket.h>
+
+struct ifaddrs {
+    struct ifaddrs* ifa_next;
+    char* ifa_name;
+    unsigned int ifa_flags;
+    struct sockaddr* ifa_addr;
+    struct sockaddr* ifa_netmask;
+    struct sockaddr* ifa_broadaddr;
+    void* ifa_data;
+};
+
+namespace {
+struct IfEntry {
+    struct ifaddrs ifa;
+    char name[16];
+    struct sockaddr_in addr, mask;
+};
+IfEntry* make_if(const char* name, unsigned int flags, uint32_t addr, uint32_t mask) {
+    auto* e = static_cast<IfEntry*>(calloc(1, sizeof(IfEntry)));
+    if (!e) return nullptr;
+    strncpy(e->name, name, sizeof(e->name) - 1);
+    e->addr.sin_family = AF_INET;
+    e->addr.sin_addr.s_addr = addr;
+    e->mask.sin_family = AF_INET;
+    e->mask.sin_addr.s_addr = mask;
+    e->ifa.ifa_name = e->name;
+    e->ifa.ifa_flags = flags;
+    e->ifa.ifa_addr = reinterpret_cast<struct sockaddr*>(&e->addr);
+    e->ifa.ifa_netmask = reinterpret_cast<struct sockaddr*>(&e->mask);
+    return e;
+}
+}
+
+EXPORT int getifaddrs(struct ifaddrs** list) {
+    IfEntry* lo = make_if("lo", IFF_UP | IFF_RUNNING | IFF_LOOPBACK, htonl(INADDR_LOOPBACK), htonl(0xff000000));
+    if (!lo) {
+        errno = ENOMEM;
+        return -1;
+    }
+    const int s = socket(AF_INET, SOCK_DGRAM, 0);
+    if (s >= 0) {
+        struct sockaddr_in to {}, own {};
+        to.sin_family = AF_INET;
+        to.sin_port = htons(9);
+        to.sin_addr.s_addr = htonl(0x08080808);
+        socklen_t len = sizeof(own);
+        if (connect(s, reinterpret_cast<struct sockaddr*>(&to), sizeof(to)) == 0 &&
+            getsockname(s, reinterpret_cast<struct sockaddr*>(&own), &len) == 0 && own.sin_addr.s_addr != 0 &&
+            own.sin_addr.s_addr != htonl(INADDR_LOOPBACK)) {
+            if (IfEntry* eth = make_if("eth0", IFF_UP | IFF_RUNNING | IFF_BROADCAST | IFF_MULTICAST, own.sin_addr.s_addr,
+                                       htonl(0xffffff00))) {
+                lo->ifa.ifa_next = &eth->ifa;
+            }
+        }
+        close(s);
+    }
+    *list = &lo->ifa;
+    return 0;
+}
+
+EXPORT void freeifaddrs(struct ifaddrs* list) {
+    while (list) {
+        struct ifaddrs* next = list->ifa_next;
+        free(list);   // the entry starts with its ifaddrs
+        list = next;
+    }
+}

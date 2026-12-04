@@ -24,6 +24,8 @@ struct InstantosSysdepTags :
 	PrepareStack,
 	Clone,
 	ThreadSetname,
+	GetPriority,
+	SetPriority,
 	ThreadGetname,
 	GetSchedparam,
 	SetSchedparam,

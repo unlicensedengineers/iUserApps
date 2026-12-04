@@ -1362,6 +1362,18 @@ int Sysdeps<ThreadSetname>::operator()(void*, const char*) {
     return 0;
 }
 
+// getpriority / setpriority: there is no nice value (the scheduler has its own
+// three queues), so every process reads as 0 and a new value is accepted and
+// forgotten (V8 sets its worker threads' priorities).
+int Sysdeps<GetPriority>::operator()(int, id_t, int* value) {
+    *value = 0;
+    return 0;
+}
+
+int Sysdeps<SetPriority>::operator()(int, id_t, int) {
+    return 0;
+}
+
 int Sysdeps<ThreadGetname>::operator()(void*, char* name, size_t size) {
     if (size == 0) {
         return ERANGE;
@@ -1723,6 +1735,20 @@ int Sysdeps<Dup2>::operator()(int fd, int, int newfd) {
     if (!targetSlot) return ENOMEM;
     long targetHandle = __atomic_load_n(targetSlot, __ATOMIC_ACQUIRE);
     long ret;
+    // The kernel puts a copy in a given slot only when the handle types match,
+    // and slots 0-2 hold files only. Anything else (a socket onto stdin, as
+    // libuv gives a child its stdio) gets a fresh handle, the fd's old one closed.
+    const unsigned long srcType = static_cast<unsigned long>(handle) >> 48;
+    const unsigned long dstType = targetHandle > 2 ? static_cast<unsigned long>(targetHandle) >> 48
+                                                   : 1 /* File */;
+    const bool sameHandle = targetHandle == handle || (newfd < 3 && handle == newfd && targetHandle == 0);
+    if (handle > 2 && srcType != dstType && !sameHandle && (targetHandle != 0 || newfd < 3)) {
+        ret = __do_syscall1(INSTANTOS_SYS_DUP, handle);
+        if (int e = sc_error(ret); e) return e;
+        __do_syscall1(INSTANTOS_SYS_CLOSE, targetHandle ? targetHandle : newfd);
+        register_fd_at(newfd, ret);
+        return 0;
+    }
     if (targetHandle != 0 || newfd < 3) {
         ret = __do_syscall2(INSTANTOS_SYS_DUP2, handle, targetHandle ? targetHandle : newfd);
     } else {
@@ -2166,7 +2192,34 @@ int Sysdeps<Symlink>::operator()(const char* target_path, const char* link_path)
     return sc_error(ret);
 }
 
+extern "C" unsigned long getauxval(unsigned long type);   // mlibc's (its header is not on this build's path)
+
 int Sysdeps<Readlink>::operator()(const char* path, void* buffer, size_t max_size, ssize_t* length) {
+#ifndef MLIBC_BUILDING_RTLD
+    // There is no /proc, but programs ask it for their own path (Rust's
+    // current_exe, libuv's uv_exepath): the path exec was given (AT_EXECFN),
+    // made absolute with the working directory.
+    if (path && (!strcmp(path, "/proc/self/exe") || !strcmp(path, "/proc/curproc/file"))) {
+        const char* exe = reinterpret_cast<const char*>(getauxval(31 /* AT_EXECFN */));
+        if (!exe || !*exe) return ENOENT;
+        char full[512];
+        size_t n = 0;
+        if (exe[0] != '/') {
+            if (!getcwd(full, sizeof(full) - 2)) return ENOENT;
+            n = strlen(full);
+            if (n == 0 || full[n - 1] != '/') full[n++] = '/';
+            if (exe[0] == '.' && exe[1] == '/') exe += 2;
+        }
+        const size_t len = strlen(exe);
+        if (n + len >= sizeof(full)) return ENAMETOOLONG;
+        memcpy(full + n, exe, len);
+        n += len;
+        if (n > max_size) n = max_size;
+        memcpy(buffer, full, n);
+        *length = static_cast<ssize_t>(n);
+        return 0;
+    }
+#endif
     long ret = __do_syscall3(INSTANTOS_SYS_READLINK, reinterpret_cast<long>(path),
                              reinterpret_cast<long>(buffer), static_cast<long>(max_size));
     if (int e = sc_error(ret); e) return e;
@@ -3123,6 +3176,34 @@ extern "C" [[gnu::visibility("default")]] int sched_getaffinity(pid_t pid, size_
     return 0;
 }
 
+extern "C" [[gnu::visibility("default")]] int sched_setaffinity(pid_t pid, size_t size, const cpu_set_t* set) {
+    if (!set || size < 8) {
+        errno = EINVAL;
+        return -1;
+    }
+    unsigned long mask = 0;
+    memcpy(&mask, set, sizeof(mask));
+    if (int e = sc_error(__do_syscall3(INSTANTOS_SYS_SCHED_SETAFFINITY, pid, 8, reinterpret_cast<long>(&mask))); e) {
+        errno = e;
+        return -1;
+    }
+    return 0;
+}
+
+// A thread's own mask (the kernel keeps one per thread); these return the error.
+extern "C" [[gnu::visibility("default")]] int pthread_getaffinity_np(pthread_t thread, size_t size, cpu_set_t* set) {
+    const int saved = errno;
+    const int r = sched_getaffinity(reinterpret_cast<Tcb*>(thread)->tid, size, set) == 0 ? 0 : errno;
+    errno = saved;
+    return r;
+}
+extern "C" [[gnu::visibility("default")]] int pthread_setaffinity_np(pthread_t thread, size_t size, const cpu_set_t* set) {
+    const int saved = errno;
+    const int r = sched_setaffinity(reinterpret_cast<Tcb*>(thread)->tid, size, set) == 0 ? 0 : errno;
+    errno = saved;
+    return r;
+}
+
 // A thread's stack: mlibc's own threads know theirs; the main thread's is the
 // kernel's (32 pages under 0x7FFFFFFFE000 and an 8 MiB demand-zero reserve).
 extern "C" [[gnu::visibility("default")]] int pthread_getattr_np(pthread_t thread, pthread_attr_t* attr) {
@@ -3226,5 +3307,85 @@ extern "C" [[gnu::visibility("default")]] char* catgets(nl_catd, int, int, const
 extern "C" [[gnu::visibility("default")]] int catclose(nl_catd) {
     errno = EBADF;
     return -1;
+}
+// epoll and eventfd (the kernel's Epoll and EventFd syscalls; the headers are
+// tools/ladybird-port/include/sys/epoll.h and eventfd.h). libuv (Node.js) and
+// Chromium build their event loops on them.
+struct epoll_event;
+extern "C" [[gnu::visibility("default")]] int epoll_create1(int flags) {
+    const long r = __do_syscall2(INSTANTOS_SYS_EPOLL, 0, flags);
+    if (int e = sc_error(r); e) {
+        errno = e;
+        return -1;
+    }
+    const int fd = register_fd(r);
+    if (fd < 0) {
+        __do_syscall1(INSTANTOS_SYS_CLOSE, r);
+        errno = EMFILE;
+        return -1;
+    }
+    return fd;
+}
+extern "C" [[gnu::visibility("default")]] int epoll_create(int size) {
+    if (size <= 0) {
+        errno = EINVAL;
+        return -1;
+    }
+    return epoll_create1(0);
+}
+extern "C" [[gnu::visibility("default")]] int epoll_ctl(int epfd, int op, int fd, struct epoll_event* event) {
+    const long ep = handle_for_fd(epfd);
+    long handle = handle_for_fd(fd);
+    if (handle == 0 && fd >= 0 && fd <= 2) handle = fd;   // the console's own descriptors
+    if (ep < 0 || handle < 0) {
+        errno = EBADF;
+        return -1;
+    }
+    if (int e = sc_error(__do_syscall5(INSTANTOS_SYS_EPOLL, 1, ep, op, handle, reinterpret_cast<long>(event))); e) {
+        errno = e;
+        return -1;
+    }
+    return 0;
+}
+extern "C" [[gnu::visibility("default")]] int epoll_pwait(int epfd, struct epoll_event* events, int max, int timeout,
+                                                          const sigset_t* mask) {
+    const long ep = handle_for_fd(epfd);
+    if (ep < 0) {
+        errno = EBADF;
+        return -1;
+    }
+    sigset_t old;
+    if (mask) pthread_sigmask(SIG_SETMASK, mask, &old);
+    const long r = __do_syscall5(INSTANTOS_SYS_EPOLL, 2, ep, reinterpret_cast<long>(events), max,
+                                 timeout < 0 ? -1L : static_cast<long>(timeout));
+    if (mask) pthread_sigmask(SIG_SETMASK, &old, nullptr);
+    if (int e = sc_error(r); e) {
+        errno = e;
+        return -1;
+    }
+    return static_cast<int>(r);
+}
+extern "C" [[gnu::visibility("default")]] int epoll_wait(int epfd, struct epoll_event* events, int max, int timeout) {
+    return epoll_pwait(epfd, events, max, timeout, nullptr);
+}
+extern "C" [[gnu::visibility("default")]] int eventfd(unsigned int initial, int flags) {
+    const long r = __do_syscall2(INSTANTOS_SYS_EVENTFD, initial, flags);
+    if (int e = sc_error(r); e) {
+        errno = e;
+        return -1;
+    }
+    const int fd = register_fd(r);
+    if (fd < 0) {
+        __do_syscall1(INSTANTOS_SYS_CLOSE, r);
+        errno = EMFILE;
+        return -1;
+    }
+    return fd;
+}
+extern "C" [[gnu::visibility("default")]] int eventfd_read(int fd, uint64_t* value) {
+    return read(fd, value, sizeof(*value)) == sizeof(*value) ? 0 : -1;
+}
+extern "C" [[gnu::visibility("default")]] int eventfd_write(int fd, uint64_t value) {
+    return write(fd, &value, sizeof(value)) == sizeof(value) ? 0 : -1;
 }
 #endif  // !MLIBC_BUILDING_RTLD
