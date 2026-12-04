@@ -1,0 +1,15 @@
+// The NetSurf browser, /Apps/NetSurf (plans/layout.md): the taskbar's Web
+// tile when Ladybird is not installed.
+{
+	"name": "NetSurf",
+	"description": {
+		"default": "A small web browser",
+		"fr-FR": "Un petit navigateur web",
+	},
+	"launch": "netsurf.app",
+	"icon": "netsurf.svg",
+	"keywords": ["browser", "web", "internet", "www"],
+	"extra": {
+		"window": "NetSurf",
+	},
+}

@@ -65,6 +65,39 @@ void format_ip(char* out, std::size_t size, std::uint32_t network_order)
     snprintf(out, size, "%u.%u.%u.%u", b[0], b[1], b[2], b[3]);
 }
 
+// The name servers set by hand (`netcfg dns`, kept on the disk in /network.cfg
+// as "dns ADDRESS..."), as resolv.conf lines. How many bytes, 0 for none.
+std::size_t configured_name_servers(char* out, std::size_t size)
+{
+    char text[256] = {};
+    const std::FileHandle fd = std::open("/network.cfg", 0, 0);
+    if (fd == fail) {
+        return 0;
+    }
+    const std::uint64_t got = std::read(fd, text, sizeof(text) - 1);
+    std::close(fd);
+    if (syscall_failed(got) || std::strncmp(text, "dns ", 4) != 0) {
+        return 0;
+    }
+    std::size_t used = 0;
+    const char* at = text + 4;
+    for (std::uint32_t count = 0; count < std::NET_CONFIG_MAX_DNS; ++count) {
+        while (*at == ' ') {
+            ++at;
+        }
+        char address[16] = {};
+        std::size_t length = 0;
+        while (((*at >= '0' && *at <= '9') || *at == '.') && length < sizeof(address) - 1) {
+            address[length++] = *at++;
+        }
+        if (length == 0 || used + length + 13 > size) {
+            break;
+        }
+        used += snprintf(out + used, size - used, "nameserver %s\n", address);
+    }
+    return used;
+}
+
 // /etc/resolv.conf and /etc/hosts follow the interface: the name servers and
 // domain from the lease, and the host name on the leased address.
 void apply_config(const std::NetConfig& config)
@@ -74,7 +107,9 @@ void apply_config(const std::NetConfig& config)
     if (config.domain[0] != '\0') {
         used += snprintf(resolv + used, sizeof(resolv) - used, "search %s\n", config.domain);
     }
-    for (std::uint32_t i = 0; i < config.dnsCount && i < std::NET_CONFIG_MAX_DNS; ++i) {
+    const std::size_t by_hand = configured_name_servers(resolv + used, sizeof(resolv) - used);
+    used += by_hand;
+    for (std::uint32_t i = 0; by_hand == 0 && i < config.dnsCount && i < std::NET_CONFIG_MAX_DNS; ++i) {
         char ip[16];
         format_ip(ip, sizeof(ip), config.dns[i]);
         used += snprintf(resolv + used, sizeof(resolv) - used, "nameserver %s\n", ip);

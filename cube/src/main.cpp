@@ -1,12 +1,14 @@
 #include <cstdint.hpp>
+#include <ui/theme.hpp>
 #include <ui/window.hpp>
 
 namespace {
 
 constexpr int kFrameIntervalMs = 16;
-constexpr ui::Color kColorBackground = ui::rgb(0x091218);
-constexpr ui::Color kColorCube = ui::rgb(0x3ba4d8);
-constexpr ui::Color kColorCubeBright = ui::rgb(0xd7f2e6);
+// The theme's "cube/bg", "cube/edge" and "cube/front" (the four nearer edges).
+ui::Color cube_colour(const char* token, ui::Color fallback) {
+    return ui::theme().color(token, fallback);
+}
 
 constexpr int kFixedShift = 14;
 constexpr int kFixedOne = 1 << kFixedShift;
@@ -91,7 +93,7 @@ class CubeWindow : public ui::Window {
 
     void on_paint(ui::Canvas& canvas, const ui::Rect&) override {
         const ui::Size size = client_size();
-        canvas.fill({ 0, 0, size.width, size.height }, kColorBackground);
+        canvas.fill({ 0, 0, size.width, size.height }, cube_colour("cube/bg", ui::theme().window));
 
         constexpr int s = 120;
         const Vec3 vertices[8] = {
@@ -109,7 +111,7 @@ class CubeWindow : public ui::Window {
             projected[i] = project_vertex(rotate_vertex(vertices[i], rotation_), size);
         }
         for (int i = 0; i < 12; ++i) {
-            canvas.line(projected[edges[i][0]], projected[edges[i][1]], i < 4 ? kColorCubeBright : kColorCube);
+            canvas.line(projected[edges[i][0]], projected[edges[i][1]], i < 4 ? cube_colour("cube/front", ui::theme().text) : cube_colour("cube/edge", ui::theme().accent));
         }
     }
 };

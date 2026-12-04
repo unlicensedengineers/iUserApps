@@ -52,6 +52,7 @@ struct InstantosSysdepTags :
 	Ftruncate,
 	Fadvise,
 	Fcntl,
+	Flock,
 	Dup,
 	Dup2,
 	Mkdir,

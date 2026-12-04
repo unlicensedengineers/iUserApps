@@ -2,6 +2,7 @@
 #include <cstdint.hpp>
 #include <cstring.hpp>
 #include <fcntl.h>
+#include <instantos/paths.h>
 #include <math.h>
 #include <new.hpp>
 #include <service_protocol.hpp>
@@ -85,7 +86,7 @@ static double stbtt_local_acos(double value) {
 
 namespace {
 constexpr std::uint64_t fail = static_cast<std::uint64_t>(-1);
-constexpr char kFontPath[] = "/bin/JetBrainsMono-Regular.ttf";
+constexpr char kFontPath[] = INSTANTOS_FONTS_DIR "JetBrainsMono-Regular.ttf";
 constexpr char kFontFamily[] = "JetBrains Mono";
 
 struct LoadedFont {

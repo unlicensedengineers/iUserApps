@@ -132,7 +132,7 @@ static bool load_icon(ui::Image* icon, const char* path, int size, const char* n
 }
 
 
-// A /bin/icons line icon at `size`, in `color`.
+// A /System/Assets/icons line icon at `size`, in `color`.
 static bool load_line_icon(ui::Image* image, const char* name, int size, ui::Color color) {
     char path[96] = {};
     std::size_t length = 0;
@@ -152,37 +152,61 @@ static bool load_line_icon(ui::Image* image, const char* name, int size, ui::Col
     return true;
 }
 
+bool IconPair::load(const char* name, int size) {
+    const ui::Theme& t = ui::theme();
+    return load_line_icon(&normal, name, size, t.text) && load_line_icon(&accent, name, size, t.accent);
+}
+
 bool TaskbarAssets::load() {
     const ui::Theme& t = ui::theme();
-    static const char* const kApps[kTitleIconCount] = { "terminal", "folder", "image", "cube", "globe", "notepad", "app" };
+    static const char* const kApps[kTitleIconCount] = { "terminal", "folder", "image", "cube", "globe", "notepad", "activity", "settings", "download", "store", "app" };
     bool ok = true;
     for (int a = 0; a < kTitleIconCount; ++a) {
-        ok = load_line_icon(&apps[a][0], kApps[a], kTileIconSize, t.text) && ok;
-        ok = load_line_icon(&apps[a][1], kApps[a], kTileIconSize, t.kindFile) && ok;
+        ok = apps[a].load(kApps[a], kTileIconSize) && ok;
     }
-    ok = load_line_icon(&wifi, "wifi", kTrayIconSize, t.kindFile) && ok;
-    ok = load_line_icon(&wifiOff, "wifi-off", kTrayIconSize, t.kindFile) && ok;
-    ok = load_line_icon(&volumeOff, "volume-x", kTrayIconSize, t.kindFile) && ok;
-    if (!startFont.load_em(kNotchBoldFontPath, 14.0f)) {
-        write_str("[graphics.compositor] start button font load failed\n");
-        ok = false;
+    for (int slot = 0; slot < kPinnedCount; ++slot) {
+        const char* path = taskbar_slot_icon(slot);
+        pinnedValid[slot] = path[0] != '\0' && pinned[slot].normal.load_svg(path, kTileIconSize, kTileIconSize) &&
+                            pinned[slot].accent.load_svg(path, kTileIconSize, kTileIconSize);
+        if (pinnedValid[slot]) {
+            pinned[slot].normal.tint(t.text);
+            pinned[slot].accent.tint(t.accent);
+        }
     }
+    ok = load_line_icon(&startMark, "instantos-mark", kStartMarkSize, t.startMark) && ok;
+    ok = network.load("network", kTrayIconSize) && ok;
+    ok = networkOff.load("network-off", kTrayIconSize) && ok;
+    ok = volumeOff.load("volume-x", kTrayIconSize) && ok;
+    ok = volumeLow.load("volume-1", kTrayIconSize) && ok;
+    ok = volumeHigh.load("volume-2", kTrayIconSize) && ok;
+    ok = load_line_icon(&soundButton[0], "volume-x", 16, t.text) && ok;
+    ok = load_line_icon(&soundButton[1], "volume-1", 16, t.text) && ok;
+    ok = load_line_icon(&soundButton[2], "volume-2", 16, t.text) && ok;
+    ok = speaker.load("speaker", 16) && ok;
+    ok = headphones.load("headphones", 16) && ok;
+    ok = headset.load("headset", 16) && ok;
+    ok = plug.load("plug", 16) && ok;
+    ok = load_line_icon(&chevronDown, "chevron-down", 16, t.textDim) && ok;
+    ok = load_line_icon(&chevronUp, "chevron-up", 16, t.textDim) && ok;
+    ok = load_line_icon(&chevronRight, "chevron", 16, t.textDim) && ok;
+    ok = load_line_icon(&check, "check", 16, t.accent) && ok;
+    ok = load_line_icon(&networkRow, "network", 16, t.accent) && ok;
     return ok;
 }
 
 bool WindowControlAssets::load() {
     const ui::Theme& t = ui::theme();
     static const char* const kGlyphs[4] = { "win-close", "win-maximize", "win-minimize", "win-restore" };
-    static const char* const kApps[kTitleIconCount] = { "terminal", "folder", "image", "cube", "globe", "notepad", "app" };
+    static const char* const kApps[kTitleIconCount] = { "terminal", "folder", "image", "cube", "globe", "notepad", "activity", "settings", "download", "store", "app" };
     bool ok = true;
     for (int g = 0; g < 4; ++g) {
-        ok = load_line_icon(&glyphs[g][0], kGlyphs[g], kControlGlyphSize, t.text) && ok;
-        ok = load_line_icon(&glyphs[g][1], kGlyphs[g], kControlGlyphSize, t.textUnfocused) && ok;
-        ok = load_line_icon(&glyphs[g][2], kGlyphs[g], kControlGlyphSize, t.accentText) && ok;
+        ok = load_line_icon(&glyphs[g][0], kGlyphs[g], kControlGlyphSize, t.textDim) && ok;
+        ok = load_line_icon(&glyphs[g][1], kGlyphs[g], kControlGlyphSize, t.text) && ok;
+        ok = load_line_icon(&glyphs[g][2], kGlyphs[g], kControlGlyphSize, t.closeGlyph) && ok;
     }
     for (int a = 0; a < kTitleIconCount; ++a) {
-        ok = load_line_icon(&apps[a][0], kApps[a], kTitleIconSize, t.accentLight) && ok;
-        ok = load_line_icon(&apps[a][1], kApps[a], kTitleIconSize, t.textUnfocused) && ok;
+        ok = load_line_icon(&apps[a][0], kApps[a], kTitleIconSize, t.appMarkGlyph) && ok;
+        ok = load_line_icon(&apps[a][1], kApps[a], kTitleIconSize, t.appMarkGlyph) && ok;
     }
     return ok;
 }

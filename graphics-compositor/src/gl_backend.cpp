@@ -100,14 +100,17 @@ const char* kVertexShader =
     "uniform vec4 u_quad;\n"     // x, y, width, height in screen pixels
     "uniform vec4 u_uv;\n"       // u0, v0, u1, v1
     "uniform vec2 u_screen;\n"
+    "uniform vec4 u_move;\n"     // motion: dx, dy, scale (about u_pivot)
+    "uniform vec2 u_pivot;\n"
     "out vec2 v_pixel;\n"
     "out vec2 v_uv;\n"
     "void main() {\n"
     "    vec2 p = u_quad.xy + corner * u_quad.zw;\n"
-    "    v_pixel = p;\n"
+    "    v_pixel = p;\n"           // shapes are tested where things are at rest
     "    v_uv = mix(u_uv.xy, u_uv.zw, corner);\n"
+    "    vec2 q = u_pivot + (p - u_pivot) * u_move.z + u_move.xy;\n"
     // Screen row 0 is the target's first row in memory (GL's y = 0).
-    "    gl_Position = vec4(p / u_screen * 2.0 - 1.0, 0.0, 1.0);\n"
+    "    gl_Position = vec4(q / u_screen * 2.0 - 1.0, 0.0, 1.0);\n"
     "}\n";
 
 const char* kFragmentShader =
@@ -124,6 +127,7 @@ const char* kFragmentShader =
     "uniform vec4 u_radii;\n"     // top left, top right, bottom right, bottom left
     "uniform float u_ring;\n"     // > 0: only a band this wide inside the shape
     "uniform vec2 u_shadow;\n"    // max alpha (0..1), reach
+    "uniform float u_fade;\n"     // motion: the opacity of what is drawn
     "out vec4 fragColor;\n"
     "float rounded(vec2 p, vec4 rect, vec4 radii, float inset) {\n"
     "    vec2 half_ = rect.zw * 0.5 - inset;\n"
@@ -138,7 +142,8 @@ const char* kFragmentShader =
     "    if (u_mode == 3) {\n"
     "        float d = rounded(v_pixel, u_shape, u_radii, 0.0);\n"
     "        float t = d <= 0.0 ? 1.0 : clamp(1.0 - d / u_shadow.y, 0.0, 1.0);\n"
-    "        colour = vec4(0.0, 0.0, 0.0, u_shadow.x * t * t);\n"
+    "        float a = u_shadow.x * t * t;\n"
+    "        colour = vec4(u_color.rgb * a, a);\n"
     "    } else {\n"
     "        float cover = clamp(0.5 - rounded(v_pixel, u_shape, u_radii, 0.0), 0.0, 1.0);\n"
     "        if (u_ring > 0.0) {\n"
@@ -154,7 +159,7 @@ const char* kFragmentShader =
     "            colour = vec4(texel.rgb * a, a);\n"
     "        }\n"
     "    }\n"
-    "    fragColor = u_outBgra != 0 ? colour.bgra : colour;\n"
+    "    fragColor = (u_outBgra != 0 ? colour.bgra : colour) * u_fade;\n"
     "}\n";
 
 GLuint compile(GLenum type, const char* source) {
@@ -175,7 +180,7 @@ GLuint compile(GLenum type, const char* source) {
 }
 
 struct Uniforms {
-    GLint quad, uv, screen, mode, color, tex, bgra, outBgra, shape, radii, ring, shadow;
+    GLint quad, uv, screen, mode, color, tex, bgra, outBgra, shape, radii, ring, shadow, move, pivot, fade;
 };
 
 // One texture of the CPU's drawing or a window's pixels.
@@ -439,6 +444,10 @@ private:
         u_.radii = p_glGetUniformLocation(program_, "u_radii");
         u_.ring = p_glGetUniformLocation(program_, "u_ring");
         u_.shadow = p_glGetUniformLocation(program_, "u_shadow");
+        u_.move = p_glGetUniformLocation(program_, "u_move");
+        u_.pivot = p_glGetUniformLocation(program_, "u_pivot");
+        u_.fade = p_glGetUniformLocation(program_, "u_fade");
+        setMotion(nullptr, {});
         p_glUniform2f(u_.screen, static_cast<float>(width_), static_cast<float>(height_));
         p_glUniform1i(u_.tex, 0);
         p_glUniform1i(u_.outBgra, readBack_ ? 1 : 0);
@@ -502,6 +511,29 @@ private:
         out[1] = c.g / 255.0f;
         out[2] = c.b / 255.0f;
         out[3] = c.a / 255.0f;
+    }
+
+    // What follows is drawn at `m` (opacity, offset, scale about the middle
+    // of `around`), or as it is (null).
+    void setMotion(const Motion* m, const Rect& around) {
+        if (!m) {
+            p_glUniform1f(u_.fade, 1.0f);
+            p_glUniform4f(u_.move, 0.0f, 0.0f, 1.0f, 0.0f);
+            p_glUniform2f(u_.pivot, 0.0f, 0.0f);
+            return;
+        }
+        const float fade = m->opacity < 0.0f ? 0.0f : m->opacity > 1.0f ? 1.0f : m->opacity;
+        p_glUniform1f(u_.fade, fade);
+        p_glUniform4f(u_.move, m->dx, m->dy, m->scale, 0.0f);
+        p_glUniform2f(u_.pivot, around.x + around.width * 0.5f, around.y + around.height * 0.5f);
+    }
+
+    // A closed popup still fading (its texture as last drawn).
+    bool popupGhost(MotionPopup popup, MotionGhost* out) {
+        for (int g = 0; g < motion_ghost_count(); ++g) {
+            if (motion_ghost(g, out) && !out->window && out->popup == popup) return true;
+        }
+        return false;
     }
 
     void shape(const Rect& r, float tl, float tr, float br, float bl, float ring = 0.0f) {
@@ -676,12 +708,24 @@ private:
     }
 
     // The frame ------------------------------------------------------------------
-    void drawFrame() {
+    // `capture`: a screenshot's frame, without the pointer or the selection.
+    void drawFrame(bool capture = false) {
         ++frameNumber_;
         const ui::Theme& t = ui::theme();
         p_glClearColor(0, 0, 0, 1);
         p_glClear(GL_COLOR_BUFFER_BIT);
         const Rect screen = {0, 0, width_, height_};
+        if (!capture && screenshot_selecting() && screenshot_frozen()) {
+            drawSelection(t);
+            drawCursor();
+            return;
+        }
+        if (greeter_active()) {
+            drawGreeter(screen);
+            drawBootFade();
+            if (!capture) drawCursor();
+            return;
+        }
 
         // The wallpaper, again only when it changed.
         if (background_ && background_->ready && background_->pixels) {
@@ -698,17 +742,120 @@ private:
         const std::uint64_t count = *windowCount_;
         for (std::uint64_t i = 0; i < count; ++i) {
             const std::WindowInfo& window = windows_[i];
-            if (!is_window_visible(window)) {
-                continue;
+            if (!is_window_visible(window) || motion_hides(window)) {
+                continue;   // (a minimized one still moving goes over the others, below)
             }
-            drawWindow(window, t);
+            Motion m;
+            if (motion_window(window, &m)) {
+                setMotion(&m, window_frame_rect(window));
+                drawWindow(window, t);
+                setMotion(nullptr, {});
+            } else {
+                drawWindow(window, t);
+            }
+        }
+        // Windows on their way to the taskbar, and closed ones fading out
+        // (from the textures they left), over the others.
+        for (std::uint64_t i = 0; i < count; ++i) {
+            Motion m;
+            if (motion_draws_hidden(windows_[i]) && motion_window(windows_[i], &m)) {
+                setMotion(&m, window_frame_rect(windows_[i]));
+                drawWindow(windows_[i], t);
+                setMotion(nullptr, {});
+            }
+        }
+        MotionGhost ghost;
+        for (int g = 0; g < motion_ghost_count(); ++g) {
+            if (motion_ghost(g, &ghost) && ghost.window) {
+                setMotion(&ghost.motion, window_frame_rect(ghost.info));
+                drawWindow(ghost.info, t);
+                setMotion(nullptr, {});
+            }
         }
         drawTaskbar(t);
-        drawCursor();
+        drawStartMenu(t);
+        drawClipboardPopup(t);
+        drawBootFade();
+        if (!capture) {
+            drawCursor();
+        }
         forgetUnseen();
     }
 
+    // Selecting a screenshot's area: the frozen screen, dimmed around the
+    // selection, its outline and the hint.
+    void drawSelection(const ui::Theme& t) {
+        const Rect screen = {0, 0, width_, height_};
+        if (frozenGeneration_ != screenshot_frozen_generation() || frozen_.name == 0) {
+            upload(&frozen_, screenshot_frozen(), width_, width_, height_);
+            frozenGeneration_ = screenshot_frozen_generation();
+        }
+        shape(screen, 0, 0, 0, 0);
+        textured(frozen_, screen, 0, 0, 1, true);
+        const ui::Color scrim = ui::rgba(0x000000, 140);
+        const Rect sel = screenshot_selection();
+        if (sel.empty()) {
+            fill(screen, scrim, 0);
+        } else {
+            fill({0, 0, width_, sel.y}, scrim, 0);
+            fill({0, sel.bottom(), width_, height_ - sel.bottom()}, scrim, 0);
+            fill({0, sel.y, sel.x, sel.height}, scrim, 0);
+            fill({sel.right(), sel.y, width_ - sel.right(), sel.height}, scrim, 0);
+            fill({sel.x - 1, sel.y - 1, sel.width + 2, sel.height + 2}, t.accent, 0, 1.0f);
+        }
+        const Rect hint = screenshot_hint_rect().intersect(screen);
+        if (!hint.empty()) {
+            if (!hintUploaded_) {
+                ui::Canvas side = sideCanvas().clipped(hint);
+                side.fill(hint, ui::Color{t.tooltip.b, t.tooltip.g, t.tooltip.r, 255});
+                draw_screenshot_hint(side);
+                uploadSide(&hintTexture_, hint);
+                hintUploaded_ = true;
+            }
+            shape(hint, 8, 8, 8, 8);
+            textured(hintTexture_, hint, 0, 0, 1, true);
+        }
+    }
+
+public:
+    // A frame of the scene without the pointer drawn into a target of our own
+    // and read back as BGRA (as the emulation's frames are).
+    bool capture(std::uint32_t* out) {
+        if (!windows_) {
+            return false;
+        }
+        if (captureFramebuffer_ == 0) {
+            GLuint renderbuffer = 0;
+            p_glGenRenderbuffers(1, &renderbuffer);
+            p_glBindRenderbuffer(GL_RENDERBUFFER, renderbuffer);
+            p_glRenderbufferStorage(GL_RENDERBUFFER, GL_RGBA8, width_, height_);
+            p_glGenFramebuffers(1, &captureFramebuffer_);
+            p_glBindFramebuffer(GL_FRAMEBUFFER, captureFramebuffer_);
+            p_glFramebufferRenderbuffer(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_RENDERBUFFER, renderbuffer);
+            if (p_glCheckFramebufferStatus(GL_FRAMEBUFFER) != GL_FRAMEBUFFER_COMPLETE) {
+                write_str("[graphics.compositor] gl: the screenshot target is incomplete\n");
+                return false;
+            }
+        }
+        p_glBindFramebuffer(GL_FRAMEBUFFER, captureFramebuffer_);
+        p_glViewport(0, 0, width_, height_);
+        p_glUniform1i(u_.outBgra, 1);
+        drawFrame(true);
+        p_glFinish();
+        p_glPixelStorei(GL_PACK_ROW_LENGTH, 0);
+        p_glReadPixels(0, 0, width_, height_, GL_RGBA, GL_UNSIGNED_BYTE, out);
+        p_glUniform1i(u_.outBgra, readBack_ ? 1 : 0);
+        pending_ = true;   // the next pass draws the screen again
+        return true;
+    }
+
+private:
+
     void drawWindow(const std::WindowInfo& window, const ui::Theme& t) {
+        if (is_fullscreen(window)) {
+            drawContent(window, false);
+            return;
+        }
         const bool focused = (window.state & std::WindowStateFocused) != 0;
         const Rect frame = {window.x, window.y, frame_width(window), frame_height(window)};
         const float radius = static_cast<float>(kWindowCornerRadius);
@@ -717,15 +864,19 @@ private:
 
         // The shadow, outside the frame (the body covers the rest).
         const Rect shadowShape = frame.offset(0, kShadowOffsetY);
+        float ink[4];
+        colourOf(t.shadow, ink);
         p_glUniform1i(u_.mode, 3);
-        p_glUniform2f(u_.shadow, (focused ? 120.0f : 70.0f) / 255.0f, static_cast<float>(kShadowBlur));
+        p_glUniform4f(u_.color, ink[0], ink[1], ink[2], 1.0f);
+        p_glUniform2f(u_.shadow, static_cast<float>(focused ? kShadowAlphaFocused : kShadowAlphaUnfocused) / 255.0f,
+                      static_cast<float>(kShadowBlur));
         shape(shadowShape, radius, radius, radius, radius);
         quad({shadowShape.x - kShadowBlur, shadowShape.y - kShadowBlur, shadowShape.width + 2 * kShadowBlur,
               shadowShape.height + 2 * kShadowBlur});
 
         // The body and its border.
         fill(frame, t.window, radius);
-        fill(frame, ui::rgba(0xffffff, focused ? 26 : 15), radius, 1.0f);
+        fill(frame, t.windowBorder, radius, 1.0f);
 
         // The title bar, drawn by the CPU over the window colour.
         const Rect titleRect = Rect{inner.x, inner.y, inner.width, kTitleBarHeight - kBorder}.intersect(
@@ -752,9 +903,16 @@ private:
             }
         }
 
-        // The contents, cut to the rounded bottom corners.
+        drawContent(window, true);
+    }
+
+    // The window's contents: cut to the frame's rounded bottom corners, or
+    // square (fullscreen).
+    void drawContent(const std::WindowInfo& window, bool framed) {
+        const float innerRadius = framed ? static_cast<float>(kWindowCornerRadius - kBorder) : 0.0f;
         const SurfaceCacheEntry* entry = find_surface_cache(cache_, window.surfaceID);
         if (!entry || !entry->valid || entry->info.width == 0 || entry->info.height == 0) {
+            drawLeftContent(window, innerRadius);
             return;
         }
         SurfaceTexture* surface = surfaceTexture(*entry);
@@ -780,6 +938,21 @@ private:
         textured(surface->texture, content, 0, 0, 1, surface->shared);
     }
 
+    // A closed window's contents as its texture last held them.
+    void drawLeftContent(const std::WindowInfo& window, float innerRadius) {
+        for (SurfaceTexture& surface : surfaces_) {
+            if (surface.id != window.surfaceID || surface.id == 0 || surface.texture.name == 0) continue;
+            surface.seen = true;
+            const int w = surface.texture.width < window.width ? surface.texture.width : window.width;
+            const int h = surface.texture.height < window.height ? surface.texture.height : window.height;
+            const Rect content = {window.x + kBorder, window.y + kTitleBarHeight, w, h};
+            const Rect innerShape = {window.x + kBorder, window.y + kBorder, window.width, frame_height(window) - 2 * kBorder};
+            shape(innerShape, 0, 0, innerRadius, innerRadius);
+            textured(surface.texture, content, 0, 0, 1, surface.shared);
+            return;
+        }
+    }
+
     void drawTaskbar(const ui::Theme& t) {
         const std::uint64_t count = *windowCount_;
         const TaskbarLayout layout =
@@ -792,6 +965,7 @@ private:
             const std::Time::DateTime now = std::Time::now();
             Fingerprint key;
             key.add(bar.x).add(bar.y).add(bar.width).add(bar.height).add(gTaskbarHover).add(gNetworkOnline ? 1 : 0);
+            key.add(sound_generation()).add(gSoundPopup ? 1 : 0).add(start_menu_open() ? 1 : 0);
             key.add(reinterpret_cast<std::intptr_t>(background_ ? background_->barBlur : nullptr));
             key.add(now.year).add(now.month).add(now.day).add(now.hour).add(now.minute);
             for (std::uint64_t i = 0; i < count; ++i) {
@@ -817,10 +991,152 @@ private:
                 side.fill(tip, ui::Color{t.tooltip.b, t.tooltip.g, t.tooltip.r, 255});
                 draw_taskbar(side, windows_, count, taskbar_, background_);
                 uploadSide(&tooltipTexture_, tip);
-                shape(tip, 8, 8, 8, 8);
+                const float tr = static_cast<float>(t.radius);
+                shape(tip, tr, tr, tr, tr);
                 textured(tooltipTexture_, tip, 0, 0, 1, true);
             }
         }
+        // The sound popup, over the windows (drawn again when it changes);
+        // closed, it may still be fading out.
+        MotionGhost soundGhost;
+        if (!gSoundPopup && soundPopupTexture_.name != 0 && popupGhost(MotionPopup::Sound, &soundGhost)) {
+            const Rect card = soundGhost.rect.intersect({0, 0, width_, height_});
+            setMotion(&soundGhost.motion, soundGhost.rect);
+            const float cr = static_cast<float>(t.cardRadius);
+            shape(card, cr, cr, cr, cr);
+            textured(soundPopupTexture_, card, 0, 0, 1, true);
+            setMotion(nullptr, {});
+        }
+        if (gSoundPopup) {
+            const Rect card = sound_popup_layout(layout).card.intersect({0, 0, width_, height_});
+            if (!card.empty()) {
+                Fingerprint popupKey;
+                popupKey.add(card.x).add(card.y).add(card.width).add(card.height).add(sound_generation());
+                if (popupKey.value != soundPopupKey_ || soundPopupTexture_.name == 0) {
+                    ui::Canvas side = sideCanvas().clipped(card);
+                    side.fill(card, ui::Color{t.window.b, t.window.g, t.window.r, 255});
+                    draw_sound_popup(side, layout, taskbar_);
+                    uploadSide(&soundPopupTexture_, card);
+                    soundPopupKey_ = popupKey.value;
+                }
+                const float cr = static_cast<float>(t.cardRadius);
+                Motion m;
+                const bool moving = motion_popup(MotionPopup::Sound, &m);
+                if (moving) setMotion(&m, card);
+                shape(card, cr, cr, cr, cr);
+                textured(soundPopupTexture_, card, 0, 0, 1, true);
+                if (moving) setMotion(nullptr, {});
+            }
+        }
+    }
+
+    // The sign-in or lock screen: drawn by the CPU (wallpaper and all) into
+    // the side buffer, up again only when it changed.
+    void drawGreeter(const Rect& screen) {
+        Fingerprint key;
+        key.add(static_cast<std::int64_t>(greeter_generation())).add(width_).add(height_);
+        if (key.value != greeterKey_ || greeterTexture_.name == 0) {
+            ui::Canvas side = sideCanvas().clipped(screen);
+            draw_greeter(side, background_);
+            uploadSide(&greeterTexture_, screen);
+            greeterKey_ = key.value;
+        }
+        shape(screen, 0, 0, 0, 0);
+        textured(greeterTexture_, screen, 0, 0, 1, true);
+    }
+
+    // The boot screen fading out over the first frames (its picture goes up
+    // once).
+    void drawBootFade() {
+        MotionGhost ghost;
+        if (!popupGhost(MotionPopup::Boot, &ghost) || !ghost.pixels) {
+            return;
+        }
+        if (bootTexture_.name == 0) {
+            upload(&bootTexture_, ghost.pixels, ghost.rect.width, ghost.rect.width, ghost.rect.height);
+        }
+        setMotion(&ghost.motion, ghost.rect);
+        shape(ghost.rect, 0, 0, 0, 0);
+        textured(bootTexture_, ghost.rect, 0, 0, 1, true);
+        setMotion(nullptr, {});
+    }
+
+    // The start menu, over the windows and the taskbar.
+    void drawStartMenu(const ui::Theme& t) {
+        if (!start_menu_open()) {
+            MotionGhost ghost;
+            if (startTexture_.name != 0 && popupGhost(MotionPopup::Start, &ghost)) {
+                const Rect card = ghost.rect.intersect({0, 0, width_, height_});
+                const float r = static_cast<float>(t.windowRadius);
+                setMotion(&ghost.motion, ghost.rect);
+                shape(card, r, r, r, r);
+                textured(startTexture_, card, 0, 0, 1, true);
+                setMotion(nullptr, {});
+            }
+            return;
+        }
+        const TaskbarLayout layout = taskbar_layout(static_cast<std::uint32_t>(width_), static_cast<std::uint32_t>(height_),
+                                                    windows_, *windowCount_);
+        const Rect card = start_menu_rect(layout, static_cast<std::uint32_t>(width_), static_cast<std::uint32_t>(height_))
+                              .intersect({0, 0, width_, height_});
+        if (card.empty()) {
+            return;
+        }
+        Fingerprint key;
+        key.add(card.x).add(card.y).add(card.width).add(card.height).add(static_cast<std::int64_t>(start_menu_generation()));
+        if (key.value != startKey_ || startTexture_.name == 0) {
+            ui::Canvas side = sideCanvas().clipped(card);
+            side.fill(card, ui::Color{t.window.b, t.window.g, t.window.r, 255});
+            draw_start_menu(side, layout, static_cast<std::uint32_t>(width_), static_cast<std::uint32_t>(height_));
+            uploadSide(&startTexture_, card);
+            startKey_ = key.value;
+        }
+        const float r = static_cast<float>(t.windowRadius);
+        Motion m;
+        const bool moving = motion_popup(MotionPopup::Start, &m);
+        if (moving) setMotion(&m, card);
+        shape(card, r, r, r, r);
+        textured(startTexture_, card, 0, 0, 1, true);
+        if (moving) setMotion(nullptr, {});
+    }
+
+    // The clipboard's history (Super+V), over everything but the pointer.
+    void drawClipboardPopup(const ui::Theme& t) {
+        if (!clipboard_popup_open()) {
+            MotionGhost ghost;
+            if (clipboardTexture_.name != 0 && popupGhost(MotionPopup::Clipboard, &ghost)) {
+                const Rect card = ghost.rect.intersect({0, 0, width_, height_});
+                const float cr = static_cast<float>(t.cardRadius);
+                setMotion(&ghost.motion, ghost.rect);
+                shape(card, cr, cr, cr, cr);
+                textured(clipboardTexture_, card, 0, 0, 1, true);
+                setMotion(nullptr, {});
+            }
+            return;
+        }
+        const TaskbarLayout layout = taskbar_layout(static_cast<std::uint32_t>(width_), static_cast<std::uint32_t>(height_),
+                                                    windows_, *windowCount_);
+        const Rect card = clipboard_popup_rect(layout, static_cast<std::uint32_t>(width_), static_cast<std::uint32_t>(height_))
+                              .intersect({0, 0, width_, height_});
+        if (card.empty()) {
+            return;
+        }
+        Fingerprint key;
+        key.add(card.x).add(card.y).add(card.width).add(card.height).add(static_cast<std::int64_t>(clipboard_popup_generation()));
+        if (key.value != clipboardKey_ || clipboardTexture_.name == 0) {
+            ui::Canvas side = sideCanvas().clipped(card);
+            side.fill(card, ui::Color{t.window.b, t.window.g, t.window.r, 255});
+            draw_clipboard_popup(side, layout, static_cast<std::uint32_t>(width_), static_cast<std::uint32_t>(height_));
+            uploadSide(&clipboardTexture_, card);
+            clipboardKey_ = key.value;
+        }
+        const float cr = static_cast<float>(t.cardRadius);
+        Motion m;
+        const bool moving = motion_popup(MotionPopup::Clipboard, &m);
+        if (moving) setMotion(&m, card);
+        shape(card, cr, cr, cr, cr);
+        textured(clipboardTexture_, card, 0, 0, 1, true);
+        if (moving) setMotion(nullptr, {});
     }
 
     void drawCursor() {
@@ -881,8 +1197,22 @@ private:
     Texture taskbarTexture_;
     std::uint64_t taskbarKey_ = 0;
     Texture tooltipTexture_;
+    Texture soundPopupTexture_;
+    std::uint64_t soundPopupKey_ = 0;
+    Texture clipboardTexture_;
+    std::uint64_t clipboardKey_ = 0;
+    Texture startTexture_;
+    std::uint64_t startKey_ = 0;
+    Texture greeterTexture_;
+    std::uint64_t greeterKey_ = 0;
     Texture cursorTexture_;
     bool cursorUploaded_ = false;
+    GLuint captureFramebuffer_ = 0;
+    Texture frozen_;
+    std::uint32_t frozenGeneration_ = 0;
+    Texture hintTexture_;
+    bool hintUploaded_ = false;
+    Texture bootTexture_;
     SurfaceTexture surfaces_[kMaxTextures];
     TitleTexture titles_[kMaxTextures];
 };
@@ -899,6 +1229,10 @@ void gl_backend_set_scene(const std::WindowInfo* windows, const std::uint64_t* c
                           const DesktopBackground* background, const TaskbarAssets* taskbar,
                           const WindowControlAssets* controls) {
     g_gl.setScene(windows, count, cache, background, taskbar, controls);
+}
+
+bool gl_backend_capture(std::uint32_t* out) {
+    return g_gl.capture(out);
 }
 
 #endif  // INSTANTOS_COMPOSITOR_GL

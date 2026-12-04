@@ -7,6 +7,8 @@
 #include <stdint.h>
 
 enum {
+    INSTANTOS_SYS_SETUID = 26,
+    INSTANTOS_SYS_SETGID = 27,
     INSTANTOS_SYS_NET_GET_MAC = 67,
     INSTANTOS_SYS_NET_LINK_STATUS = 70,
     INSTANTOS_SYS_NET_GET_CONFIG = 141,
@@ -17,6 +19,9 @@ enum {
     INSTANTOS_SYS_PARTITION_LIST = 165,
     INSTANTOS_SYS_PARTITION_SET_TYPE = 166,
     INSTANTOS_SYS_PARTITION_MOUNT = 167,
+    INSTANTOS_SYS_PROFILE = 180,
+    INSTANTOS_SYS_EFI_VARIABLE = 187,
+    INSTANTOS_SYS_PARTITION_INFO = 188,
 };
 
 // PartitionList's records (instant-install), mirrored from struct
@@ -32,7 +37,33 @@ struct partition_record {
     uint32_t flags;
     uint32_t reserved;
 };
-enum { PARTITION_INSTANTOS = 1u << 0, PARTITION_ESP = 1u << 1, PARTITION_MOUNTED = 1u << 2 };
+enum {
+    PARTITION_INSTANTOS = 1u << 0,
+    PARTITION_ESP = 1u << 1,
+    PARTITION_MOUNTED = 1u << 2,        // the root, or mounted by PartitionMount
+    PARTITION_READ_ONLY_MOUNT = 1u << 3,   // mounted read-only under /XTDrives
+};
+enum { PARTITION_CLAIM = 1 };   // PartitionSetType: another system's partition too
+
+// PartitionInfo's answer, mirrored from struct PartitionDetails.
+struct partition_details {
+    char fs_type[24];
+    char label[64];
+    char mount_path[96];
+    uint32_t flags;
+    uint32_t reserved;
+};
+
+// EfiVariable's request, mirrored from struct EfiVariableRequest.
+enum { EFI_VAR_STATUS = 0, EFI_VAR_GET = 1, EFI_VAR_SET = 2, EFI_VAR_NEXT_NAME = 3 };
+struct efi_variable_request {
+    uint16_t name[128];
+    uint8_t guid[16];
+    uint32_t attributes;
+    uint32_t reserved;
+    uint64_t data;
+    uint64_t size;
+};
 
 // ModuleList's records (lsmod), mirrored from struct ModuleInfo in
 // include/cpu/syscall/syscall.hpp.

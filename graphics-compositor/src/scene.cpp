@@ -2,6 +2,132 @@
 
 int gTaskbarHover = -1;
 
+// ---- motion in the software backends ------------------------------------------
+// A moving thing is drawn into a scratch copy of the frame's area and
+// blended back at its opacity, at its offset (the scale is left out).
+
+namespace {
+
+std::uint32_t* gScratch = nullptr;
+int gScratchWidth = 0;
+int gScratchHeight = 0;
+
+// A canvas like `canvas` (the scene: origin 0) over the scratch pixels.
+bool scratch_for(const ui::Canvas& canvas, ui::Canvas* out) {
+    const int w = canvas.width(), h = canvas.height();
+    if (!gScratch || gScratchWidth != w || gScratchHeight != h) {
+        delete[] gScratch;
+        gScratch = new (std::nothrow) std::uint32_t[static_cast<std::size_t>(w) * h];
+        gScratchWidth = gScratch ? w : 0;
+        gScratchHeight = gScratch ? h : 0;
+        if (!gScratch) return false;
+    }
+    *out = ui::Canvas(gScratch, w, h, w);
+    return true;
+}
+
+inline std::uint32_t mix(std::uint32_t dst, std::uint32_t src, std::uint32_t a) {
+    const std::uint32_t na = 256 - a;
+    const std::uint32_t rb = (((dst & 0xff00ffu) * na + (src & 0xff00ffu) * a) >> 8) & 0xff00ffu;
+    const std::uint32_t g = (((dst & 0x00ff00u) * na + (src & 0x00ff00u) * a) >> 8) & 0x00ff00u;
+    return 0xff000000u | rb | g;
+}
+
+std::uint32_t alpha_of(float opacity) {
+    const float a = opacity < 0.0f ? 0.0f : opacity > 1.0f ? 1.0f : opacity;
+    return static_cast<std::uint32_t>(a * 256.0f + 0.5f);
+}
+
+int round_px(float v) {
+    return static_cast<int>(v < 0.0f ? v - 0.5f : v + 0.5f);
+}
+
+// Inside the rounded rectangle (only the corners need the test).
+inline bool inside_rounded(const Rect& r, int radius, int x, int y) {
+    if (radius <= 0) return true;
+    const bool cornerX = x < r.x + radius || x >= r.right() - radius;
+    const bool cornerY = y < r.y + radius || y >= r.bottom() - radius;
+    return !(cornerX && cornerY) || ui::in_rounded_rect(r, radius, x, y);
+}
+
+// `scratch`'s `area` over the canvas's at `opacity`.
+void blend_back(ui::Canvas& canvas, const ui::Canvas& scratch, const Rect& area, std::uint32_t a) {
+    for (int y = area.y; y < area.bottom(); ++y) {
+        std::uint32_t* dst = canvas.pixels() + static_cast<std::size_t>(y) * canvas.pitch();
+        const std::uint32_t* src = scratch.pixels() + static_cast<std::size_t>(y) * scratch.pitch();
+        for (int x = area.x; x < area.right(); ++x) {
+            dst[x] = mix(dst[x], src[x], a);
+        }
+    }
+}
+
+void copy_to_scratch(const ui::Canvas& canvas, ui::Canvas& scratch, const Rect& area) {
+    for (int y = area.y; y < area.bottom(); ++y) {
+        const std::uint32_t* src = canvas.pixels() + static_cast<std::size_t>(y) * canvas.pitch();
+        std::uint32_t* dst = scratch.pixels() + static_cast<std::size_t>(y) * scratch.pitch();
+        std::memcpy(dst + area.x, src + area.x, static_cast<std::size_t>(area.width) * 4);
+    }
+}
+
+void draw_moving_window(ui::Canvas& canvas, const std::WindowInfo& window, const SurfaceCacheEntry* entry,
+                        const WindowControlAssets* controls, const Motion& m) {
+    const std::uint32_t a = alpha_of(m.opacity);
+    if (a == 0) return;
+    std::WindowInfo moved = window;
+    moved.x += round_px(m.dx);
+    moved.y += round_px(m.dy);
+    moved.state &= ~static_cast<std::uint32_t>(std::WindowStateMinimized);
+    const Rect area = window_damage_rect(moved).intersect(canvas.clip());
+    ui::Canvas scratch;
+    if (area.empty() || !scratch_for(canvas, &scratch)) return;
+    copy_to_scratch(canvas, scratch, area);
+    ui::Canvas clipped = scratch.clipped(area);
+    draw_window_frame(clipped, moved, controls);
+    blit_window_surface(clipped, moved, entry);
+    blend_back(canvas, scratch, area, a);
+}
+
+// A picture (`pixels`, rect-sized) at its offset and opacity, cut round.
+void draw_ghost_picture(ui::Canvas& canvas, const Rect& rect, int radius, const std::uint32_t* pixels, const Motion& m) {
+    const std::uint32_t a = alpha_of(m.opacity);
+    if (a == 0 || !pixels) return;
+    const Rect at = rect.offset(round_px(m.dx), round_px(m.dy));
+    const Rect area = at.intersect(canvas.clip());
+    for (int y = area.y; y < area.bottom(); ++y) {
+        std::uint32_t* dst = canvas.pixels() + static_cast<std::size_t>(y) * canvas.pitch();
+        const std::uint32_t* src = pixels + static_cast<std::size_t>(y - at.y) * rect.width - at.x;
+        for (int x = area.x; x < area.right(); ++x) {
+            if (inside_rounded(at, radius, x, y)) dst[x] = mix(dst[x], src[x], a);
+        }
+    }
+}
+
+// A popup drawn by `draw` (at its place, into the scratch) shown at its
+// motion: its card's pixels at the offset and opacity.
+template <class Draw>
+void draw_moving_popup(ui::Canvas& canvas, const Rect& card, int radius, const Motion& m, Draw draw) {
+    ui::Canvas scratch;
+    const Rect source = card.intersect({ 0, 0, canvas.width(), canvas.height() });
+    if (source.empty() || !scratch_for(canvas, &scratch)) return;
+    copy_to_scratch(canvas, scratch, source);
+    ui::Canvas clipped = scratch.clipped(source);
+    draw(clipped);
+    const std::uint32_t a = alpha_of(m.opacity);
+    if (a == 0) return;
+    const int dx = round_px(m.dx), dy = round_px(m.dy);
+    const Rect at = card.offset(dx, dy);
+    const Rect area = at.intersect(canvas.clip()).intersect(source.offset(dx, dy));
+    for (int y = area.y; y < area.bottom(); ++y) {
+        std::uint32_t* dst = canvas.pixels() + static_cast<std::size_t>(y) * canvas.pitch();
+        const std::uint32_t* src = scratch.pixels() + static_cast<std::size_t>(y - dy) * scratch.pitch() - dx;
+        for (int x = area.x; x < area.right(); ++x) {
+            if (inside_rounded(at, radius, x, y)) dst[x] = mix(dst[x], src[x], a);
+        }
+    }
+}
+
+}  // namespace
+
 Rect taskbar_bar_rect(std::uint32_t screenWidth, std::uint32_t screenHeight) {
     return { kTaskbarMargin, static_cast<int>(screenHeight) - kTaskbarMargin - kTaskbarHeight,
              static_cast<int>(screenWidth) - 2 * kTaskbarMargin, kTaskbarHeight };
@@ -15,7 +141,7 @@ namespace {
 
 int pinned_slot_of(const char* title) {
     for (int slot = 0; slot < kPinnedCount; ++slot) {
-        if (std::strncmp(title, taskbar_slot_window_title(slot), sizeof(std::WindowInfo::title)) == 0) {
+        if (title_is_slot(title, slot)) {
             return slot;
         }
     }
@@ -23,7 +149,7 @@ int pinned_slot_of(const char* title) {
 }
 
 bool is_open(const std::WindowInfo& window) {
-    return (window.state & std::WindowStateClosed) == 0;
+    return (window.state & std::WindowStateClosed) == 0 && session_owns(window);
 }
 
 bool is_active(const std::WindowInfo& window) {
@@ -57,13 +183,26 @@ const char* tile_label(const TaskbarTile& tile, const std::WindowInfo* window) {
     return tile.slot >= 0 ? taskbar_slot_label(tile.slot) : "Window";
 }
 
-// "29 Oct 2026".
+// "Fri 27 Nov".
 void format_date(const std::Time::DateTime& now, char* out, std::size_t size) {
     static const char* const kMonths[12] = { "Jan", "Feb", "Mar", "Apr", "May", "Jun",
                                              "Jul", "Aug", "Sep", "Oct", "Nov", "Dec" };
+    static const char* const kDays[7] = { "Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat" };
     const char* month = now.month >= 1 && now.month <= 12 ? kMonths[now.month - 1] : "";
+    // The weekday (Sakamoto's method).
+    static const int kOffsets[12] = { 0, 3, 2, 5, 0, 3, 5, 1, 4, 6, 2, 4 };
+    int year = now.year;
+    if (now.month < 3) {
+        --year;
+    }
+    const int monthIndex = now.month >= 1 && now.month <= 12 ? now.month - 1 : 0;
+    const int weekday = (year + year / 4 - year / 100 + year / 400 + kOffsets[monthIndex] + now.day) % 7;
     char buffer[24] = {};
     std::size_t n = 0;
+    for (std::size_t i = 0; kDays[weekday][i] != '\0'; ++i) {
+        buffer[n++] = kDays[weekday][i];
+    }
+    buffer[n++] = ' ';
     if (now.day >= 10) {
         buffer[n++] = static_cast<char>('0' + now.day / 10);
     }
@@ -71,16 +210,6 @@ void format_date(const std::Time::DateTime& now, char* out, std::size_t size) {
     buffer[n++] = ' ';
     for (std::size_t i = 0; month[i] != '\0'; ++i) {
         buffer[n++] = month[i];
-    }
-    buffer[n++] = ' ';
-    char year[6] = {};
-    int y = now.year;
-    for (int d = 3; d >= 0; --d) {
-        year[d] = static_cast<char>('0' + y % 10);
-        y /= 10;
-    }
-    for (int d = 0; d < 4; ++d) {
-        buffer[n++] = year[d];
     }
     buffer[n] = '\0';
     std::strncpy(out, buffer, size - 1);
@@ -115,8 +244,16 @@ void draw_bar_backdrop(ui::Canvas& canvas, const Rect& bar, const DesktopBackgro
 TaskbarLayout taskbar_layout(std::uint32_t screenWidth, std::uint32_t screenHeight,
                              const std::WindowInfo* windows, std::uint64_t windowCount) {
     TaskbarLayout layout = {};
+    if (fullscreen_on_top(windows, windowCount)) {
+        return layout;   // hidden under a fullscreen window: nothing to draw or hit
+    }
     layout.bar = taskbar_bar_rect(screenWidth, screenHeight);
     layout.start = { layout.bar.x + 8, layout.bar.y + (kTaskbarHeight - kStartSize) / 2, kStartSize, kStartSize };
+    // The tray's buttons left of the clock (Figma 01: 36x36, 160 and 120
+    // from the bar's right edge).
+    const int trayY = layout.bar.y + (kTaskbarHeight - kTrayButtonSize) / 2;
+    layout.sound = { layout.bar.right() - 120, trayY, kTrayButtonSize, kTrayButtonSize };
+    layout.network = { layout.sound.x - 4 - kTrayButtonSize, trayY, kTrayButtonSize, kTrayButtonSize };
 
     for (int slot = 0; slot < kPinnedCount; ++slot) {
         layout.tiles[layout.tileCount++] = { {}, slot, 0 };
@@ -153,6 +290,9 @@ TaskbarHit taskbar_hit(const TaskbarLayout& layout, int x, int y) {
     if (layout.start.contains(x, y)) {
         return { TaskbarHitKind::Start, -1 };
     }
+    if (layout.sound.contains(x, y) || layout.network.contains(x, y)) {
+        return { TaskbarHitKind::Sound, -1 };
+    }
     for (int i = 0; i < layout.tileCount; ++i) {
         if (layout.tiles[i].rect.contains(x, y)) {
             return { TaskbarHitKind::Tile, i };
@@ -167,7 +307,7 @@ Rect taskbar_tooltip_rect(const TaskbarLayout& layout, int tile, const std::Wind
         return { 0, 0, 0, 0 };
     }
     const TaskbarTile& t = layout.tiles[tile];
-    const ui::Font& font = ui::theme().fontSmall();
+    const ui::Font& font = ui::theme().fontSmallMedium();
     const int width = font.width(tile_label(t, tile_window(t, windows, windowCount))) + 20;
     int x = t.rect.x + t.rect.width / 2 - width / 2;
     if (x < layout.bar.x) {
@@ -205,71 +345,94 @@ void draw_taskbar(ui::Canvas& canvas, const std::WindowInfo* windows, std::uint6
     const TaskbarLayout layout = taskbar_layout(static_cast<std::uint32_t>(canvas.width()),
                                                 static_cast<std::uint32_t>(canvas.height()), windows, windowCount);
     const Rect& bar = layout.bar;
+    if (bar.empty()) {
+        return;   // a fullscreen window is on top
+    }
 
     draw_bar_backdrop(canvas, bar, background);
-    canvas.fill_rounded(bar, kTaskbarRadius, ui::rgba(0x0e131b, 219));
-    canvas.frame(bar, t.border, 1, kTaskbarRadius);
+    canvas.fill_rounded(bar, kTaskbarRadius, t.taskbar);
+    canvas.frame(bar, t.taskbarBorder, 1, kTaskbarRadius);
 
-    // Start button and wordmark.
-    canvas.fill_rounded(layout.start, kStartRadius, t.accent);
-    const ui::Font& startFont = assets && assets->startFont.valid() ? assets->startFont : t.fontMedium();
-    canvas.text(layout.start, "IO", startFont, t.accentText, ui::AlignCenter | ui::AlignMiddle);
-    canvas.text({ layout.start.right() + 10, bar.y, 120, bar.height }, "InstantOS", t.fontMedium(), t.text,
+    // Start button (the InstantOS mark) and wordmark.
+    canvas.fill_rounded(layout.start, kStartRadius, start_menu_open() ? t.accentPressed : t.startButton);
+    if (assets && assets->startMark.valid()) {
+        canvas.image(assets->startMark, ui::Point { layout.start.x + (kStartSize - kStartMarkSize) / 2,
+                                                    layout.start.y + (kStartSize - kStartMarkSize) / 2 });
+    }
+    canvas.text({ layout.start.right() + 10, bar.y, 120, bar.height }, "InstantOS", t.fontTitle(), t.text,
                 ui::AlignLeft | ui::AlignMiddle);
 
-    // App tiles: a running app has a dot, the focused one a light tile and
-    // an accent bar.
+    // App tiles: a running app has a dot under it; the focused one a soft
+    // accent tile, its icon in the accent and a 16x3 accent bar.
     for (int i = 0; i < layout.tileCount; ++i) {
         const TaskbarTile& tile = layout.tiles[i];
         const std::WindowInfo* window = tile_window(tile, windows, windowCount);
         const bool active = window && is_active(*window);
         if (active) {
-            canvas.fill_rounded(tile.rect, kTileRadius, ui::rgba(0xffffff, 26));
+            canvas.fill_rounded(tile.rect, kTileRadius, t.tileActive);
         } else if (i == gTaskbarHover) {
-            canvas.fill_rounded(tile.rect, kTileRadius, ui::rgba(0xffffff, 15));
+            canvas.fill_rounded(tile.rect, kTileRadius, t.tileHover);
         }
-        const int icon = tile.slot >= 0 ? tile.slot : title_icon_index(window ? window->title : "");
-        const ui::Image* image = assets ? &assets->apps[icon][window ? 0 : 1] : nullptr;
+        const ui::Image* image = nullptr;
+        if (assets) {
+            const int icon = tile.slot >= 0 ? tile.slot : title_icon_index(window ? window->title : "");
+            image = tile.slot >= 0 && assets->pinnedValid[tile.slot] ? &assets->pinned[tile.slot].pick(active)
+                                                                      : &assets->apps[icon].pick(active);
+        }
         if (image && image->valid()) {
             canvas.image(*image, ui::Point { tile.rect.x + (kTileSize - kTileIconSize) / 2,
-                                             tile.rect.y + (kTileSize - kTileIconSize) / 2 - 1 });
+                                             tile.rect.y + (kTileSize - kTileIconSize) / 2 });
         }
         if (active) {
-            canvas.fill_rounded({ tile.rect.x + (kTileSize - 16) / 2, tile.rect.bottom() - 4, 16, 3 }, 2, t.accentLight);
+            canvas.fill_rounded({ tile.rect.x + (kTileSize - 16) / 2, tile.rect.bottom() - 4, 16, 3 }, 2, t.accent);
         } else if (window) {
-            canvas.fill_rounded({ tile.rect.x + (kTileSize - 6) / 2, tile.rect.bottom() - 4, 6, 3 }, 2, t.textDim);
+            canvas.fill_rounded({ tile.rect.x + (kTileSize - 6) / 2, tile.rect.bottom() - 4, 6, 3 }, 2, t.running);
         }
     }
 
-    // Tray: network, sound, then the clock.
-    const int trayY = bar.y + (kTaskbarHeight - kTrayIconSize) / 2;
+    // Tray: network and sound (either opens the popup, which then marks
+    // both), then the clock.
     if (assets) {
-        const ui::Image& network = gNetworkOnline ? assets->wifi : assets->wifiOff;
-        if (network.valid()) {
-            canvas.image(network, ui::Point { bar.right() - 168, trayY });
-        }
-        if (assets->volumeOff.valid()) {
-            canvas.image(assets->volumeOff, ui::Point { bar.right() - 138, trayY });
+        auto tray = [&](const Rect& button, const IconPair& icon) {
+            if (gSoundPopup) {
+                canvas.fill_rounded(button, t.radius, t.tileActive);
+            }
+            const ui::Image& image = icon.pick(gSoundPopup);
+            if (image.valid()) {
+                canvas.image(image, ui::Point { button.x + (button.width - kTrayIconSize) / 2,
+                                                button.y + (button.height - kTrayIconSize) / 2 });
+            }
+        };
+        tray(layout.network, gNetworkOnline ? assets->network : assets->networkOff);
+        if (const IconPair* sound = sound_tray_icon(assets, sound_state())) {
+            tray(layout.sound, *sound);
         }
     }
-    canvas.fill({ bar.right() - 108, bar.y + 14, 1, kTaskbarHeight - 28 }, t.border);
     const std::Time::DateTime now = std::Time::now();
     const std::Time::TimeString timeText = std::Time::time_string(now);
     char dateText[24] = {};
     format_date(now, dateText, sizeof(dateText));
-    canvas.text({ bar.right() - 104, bar.y + 7, 88, 20 }, timeText.value, t.fontMedium(), t.text,
+    canvas.text({ bar.right() - 16 - 72, bar.y + 8, 72, 18 }, timeText.value, t.fontMedium(), t.text,
                 ui::AlignRight | ui::AlignMiddle);
-    canvas.text({ bar.right() - 104, bar.y + 26, 88, 18 }, dateText, t.fontSmall(), t.textDim,
+    canvas.text({ bar.right() - 16 - 72, bar.y + 27, 72, 16 }, dateText, t.fontSmall(), t.textDim,
                 ui::AlignRight | ui::AlignMiddle);
 
     // The hovered tile's tooltip.
     if (gTaskbarHover >= 0 && gTaskbarHover < layout.tileCount) {
         const TaskbarTile& tile = layout.tiles[gTaskbarHover];
         const Rect tip = taskbar_tooltip_rect(layout, gTaskbarHover, windows, windowCount);
-        canvas.fill_rounded(tip, 8, t.tooltip);
-        canvas.frame(tip, t.border, 1, 8);
-        canvas.text(tip, tile_label(tile, tile_window(tile, windows, windowCount)), t.fontSmall(), t.text,
+        canvas.fill_rounded(tip, t.radius, t.tooltip);
+        canvas.text(tip, tile_label(tile, tile_window(tile, windows, windowCount)), t.fontSmallMedium(), t.tooltipText,
                     ui::AlignCenter | ui::AlignMiddle);
+    }
+    if (gSoundPopup) {
+        Motion m;
+        if (motion_popup(MotionPopup::Sound, &m)) {
+            draw_moving_popup(canvas, sound_popup_layout(layout).card, t.cardRadius, m,
+                              [&](ui::Canvas& c) { draw_sound_popup(c, layout, assets); });
+        } else {
+            draw_sound_popup(canvas, layout, assets);
+        }
     }
 }
 
@@ -278,6 +441,16 @@ void draw_taskbar(ui::Canvas& canvas, const std::WindowInfo* windows, std::uint6
 static void draw_scene(ui::Canvas& canvas, const std::WindowInfo* windows, std::uint64_t windowCount,
                        SurfaceCacheEntry* cache, const DesktopBackground* background,
                        const TaskbarAssets* taskbar, const WindowControlAssets* controls) {
+    if (greeter_active()) {
+        draw_greeter(canvas, background);   // the sign-in or lock screen, over nothing else
+        MotionGhost boot;                   // (the boot screen fading out over it)
+        for (int g = 0; g < motion_ghost_count(); ++g) {
+            if (motion_ghost(g, &boot) && !boot.window && boot.popup == MotionPopup::Boot) {
+                draw_ghost_picture(canvas, boot.rect, boot.radius, boot.pixels, boot.motion);
+            }
+        }
+        return;
+    }
     const std::uint64_t redrawStart = std::gettime();
     std::uint64_t phaseStart = std::gettime();
     draw_background(canvas, background);
@@ -285,7 +458,13 @@ static void draw_scene(ui::Canvas& canvas, const std::WindowInfo* windows, std::
 
     const Rect clip = canvas.clip();
     for (std::uint64_t i = 0; i < windowCount; ++i) {
-        if (!is_window_visible(windows[i])) {
+        // (a minimized one still moving goes over the others, below)
+        if (!is_window_visible(windows[i]) || motion_hides(windows[i])) {
+            continue;
+        }
+        Motion motion;
+        if (motion_window(windows[i], &motion)) {
+            draw_moving_window(canvas, windows[i], find_surface_cache(cache, windows[i].surfaceID), controls, motion);
             continue;
         }
 
@@ -301,7 +480,49 @@ static void draw_scene(ui::Canvas& canvas, const std::WindowInfo* windows, std::
         add_elapsed(phaseStart, &gTiming.surfaceBlitMs);
     }
 
+    // Windows on their way to the taskbar and closed ones fading out, over
+    // the others.
+    for (std::uint64_t i = 0; i < windowCount; ++i) {
+        Motion motion;
+        if (motion_draws_hidden(windows[i]) && motion_window(windows[i], &motion)) {
+            draw_moving_window(canvas, windows[i], find_surface_cache(cache, windows[i].surfaceID), controls, motion);
+        }
+    }
+    MotionGhost ghost;
+    for (int g = 0; g < motion_ghost_count(); ++g) {
+        if (motion_ghost(g, &ghost) && ghost.window) {
+            draw_ghost_picture(canvas, ghost.rect, ghost.radius, ghost.pixels, ghost.motion);
+        }
+    }
+
     draw_taskbar(canvas, windows, windowCount, taskbar, background);
+    const std::uint32_t w = static_cast<std::uint32_t>(canvas.width()), h = static_cast<std::uint32_t>(canvas.height());
+    if (start_menu_open()) {
+        const TaskbarLayout layout = taskbar_layout(w, h, windows, windowCount);
+        Motion m;
+        if (motion_popup(MotionPopup::Start, &m)) {
+            draw_moving_popup(canvas, start_menu_rect(layout, w, h), ui::theme().windowRadius, m,
+                              [&](ui::Canvas& c) { draw_start_menu(c, layout, w, h); });
+        } else {
+            draw_start_menu(canvas, layout, w, h);
+        }
+    }
+    if (clipboard_popup_open()) {
+        const TaskbarLayout layout = taskbar_layout(w, h, windows, windowCount);
+        Motion m;
+        if (motion_popup(MotionPopup::Clipboard, &m)) {
+            draw_moving_popup(canvas, clipboard_popup_rect(layout, w, h), ui::theme().cardRadius, m,
+                              [&](ui::Canvas& c) { draw_clipboard_popup(c, layout, w, h); });
+        } else {
+            draw_clipboard_popup(canvas, layout, w, h);
+        }
+    }
+    // Closed popups fading out, over everything.
+    for (int g = 0; g < motion_ghost_count(); ++g) {
+        if (motion_ghost(g, &ghost) && !ghost.window) {
+            draw_ghost_picture(canvas, ghost.rect, ghost.radius, ghost.pixels, ghost.motion);
+        }
+    }
     add_elapsed(redrawStart, &gTiming.sceneRedrawMs);
 }
 

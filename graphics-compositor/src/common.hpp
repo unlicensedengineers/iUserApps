@@ -7,6 +7,9 @@
 #include <resizer.hpp>
 #include <emmintrin.h>
 #include <fcntl.h>
+#include <instantos/paths.h>
+#include <instantos/settings.h>
+#include <instantos/accounts.h>
 #include <math.h>
 #include <new.hpp>
 #include <service_protocol.hpp>
@@ -26,21 +29,26 @@ constexpr std::uint32_t kCompositorBufferCount = 3;
 constexpr std::uint32_t kBackground = 0x00101820;
 constexpr std::uint32_t kBackgroundBottom = 0x001d2b3a;
 constexpr std::uint32_t kTitleText = 0x00f2f5f7;
-// Window frames (CLAUDE.md "Base program style"): one rounded surface with a
-// hairline border, a 40 px title bar holding the app's icon and name, the
-// controls on the right, and a soft shadow reaching kShadowMargin past it.
+// Window frames (Aster, plans/aster.md): one rounded surface with a
+// hairline border, a 40 px title bar holding the app's mark (its icon on a
+// soft accent tile) and name, the 46x40 controls flush right, and a soft
+// shadow in the theme's shadow colour reaching kShadowMargin past it.
 constexpr int kBorder = 1;
 constexpr int kTitleBarHeight = 40;
-constexpr int kWindowCornerRadius = 12;
+constexpr int kWindowCornerRadius = 16;
 constexpr int kControlWidth = 46;
 constexpr int kControlGlyphSize = 12;
+constexpr int kAppMarkSize = 24;
+constexpr int kAppMarkX = 12;
+constexpr int kAppMarkRadius = 6;
 constexpr int kTitleIconSize = 16;
-constexpr int kTitleIconX = 14;
-constexpr int kTitleTextX = 38;
-constexpr int kShadowBlur = 24;
-constexpr int kShadowOffsetY = 10;
+constexpr int kTitleTextX = 46;
+constexpr int kShadowBlur = 36;
+constexpr int kShadowOffsetY = 14;
+constexpr int kShadowAlphaFocused = 46;     // of 255, at the frame's edge
+constexpr int kShadowAlphaUnfocused = 24;
 constexpr int kShadowMargin = kShadowBlur + kShadowOffsetY;
-constexpr int kTitleIconCount = 7;   // terminal, folder, image, cube, globe, notepad, app
+constexpr int kTitleIconCount = 11;   // terminal, folder, image, cube, globe, notepad, activity, settings, download (the installer), store, app
 
 // The taskbar: one floating bar kTaskbarMargin from the screen's sides and
 // bottom. Start button on the left, app tiles centred (the pinned apps, then
@@ -53,22 +61,24 @@ constexpr int kWorkAreaGap = 12;
 constexpr int kStartSize = 36;
 constexpr int kStartRadius = 10;
 constexpr int kTileSize = 44;
-constexpr int kTileGap = 6;
+constexpr int kTileGap = 4;
 constexpr int kTileRadius = 10;
 constexpr int kTileIconSize = 22;
-constexpr int kTrayIconSize = 18;
+constexpr int kTrayIconSize = 20;
+constexpr int kTrayButtonSize = 36;
+constexpr int kStartMarkSize = 20;
 constexpr int kTooltipHeight = 26;
 constexpr int kPinnedCount = 5;
 constexpr int kMaxTiles = 16;
 constexpr int kBarBlurRadius = 10;
-constexpr char kNotchBoldFontPath[] = "/bin/StackSansNotch-Bold.ttf";
+constexpr char kNotchBoldFontPath[] = INSTANTOS_FONTS_DIR "StackSansNotch-Bold.ttf";
 constexpr int kResizeGripSize = 14;
 constexpr std::uint64_t kMaxWindows = 64;
 constexpr std::uint64_t kMaxSurfaceCache = 64;
-constexpr char kBackgroundDirectory[] = "/bin/backgrounds";
-constexpr char kDefaultBackground[] = "/bin/backgrounds/instantos_2.png";
-constexpr char kDefaultCursorPath[] = "/bin/cursors/default.png";
-constexpr char kIconDirectory[] = "/bin/icons/";
+constexpr char kBackgroundDirectory[] = INSTANTOS_BACKGROUNDS_DIR;
+constexpr char kDefaultBackground[] = INSTANTOS_BACKGROUNDS_DIR "/instantos_2.png";
+constexpr char kDefaultCursorPath[] = INSTANTOS_CURSORS_DIR "default.png";
+constexpr char kIconDirectory[] = INSTANTOS_ICONS_DIR;
 constexpr int kMaxCursorSize = 24;
 
 struct CursorState {
@@ -89,11 +99,13 @@ struct TaskbarTile {
 struct TaskbarLayout {
     Rect bar;
     Rect start;
+    Rect network; // the tray's buttons; either opens the tray popup
+    Rect sound;
     int tileCount;
     TaskbarTile tiles[kMaxTiles];
 };
 
-enum class TaskbarHitKind { None, Bar, Start, Tile };
+enum class TaskbarHitKind { None, Bar, Start, Tile, Sound };
 
 struct TaskbarHit {
     TaskbarHitKind kind;
@@ -140,21 +152,49 @@ struct CursorImage {
 enum WindowControl { kControlClose = 0, kControlMaximize = 1, kControlMinimize = 2, kControlRestore = 3 };
 
 struct WindowControlAssets {
-    // glyphs[control][0 focused, 1 unfocused, 2 white on the red close].
+    // glyphs[control][0 resting, 1 pointed at, 2 on the red close].
     ui::Image glyphs[4][3];
-    // The app icon a title bar shows, picked by title: [icon][0 focused, 1 unfocused].
+    // The app icon a title bar's mark shows, picked by title: [icon][0 focused, 1 unfocused].
     ui::Image apps[kTitleIconCount][2];
 
     bool load();
 };
 
+// Two tints of one icon: [0] the text colour, [1] the accent (focused,
+// open, chosen).
+struct IconPair {
+    ui::Image normal;
+    ui::Image accent;
+    const ui::Image& pick(bool accented) const { return accented ? accent : normal; }
+    bool load(const char* name, int size);
+};
+
 struct TaskbarAssets {
-    // The app icons at tile size: [icon][0 open, 1 not running].
-    ui::Image apps[kTitleIconCount][2];
-    ui::Image wifi;
-    ui::Image wifiOff;
-    ui::Image volumeOff;
-    ui::Font startFont;   // the start button's "IO"
+    // The app icons at tile size, picked by title, and the pinned apps' own
+    // (their bundles'; apps[slot] stands in when one has none).
+    IconPair apps[kTitleIconCount];
+    IconPair pinned[kPinnedCount];
+    bool pinnedValid[kPinnedCount];
+    ui::Image startMark;          // the InstantOS mark on the start button
+    // The tray's buttons.
+    IconPair network;
+    IconPair networkOff;
+    IconPair volumeOff;
+    IconPair volumeLow;
+    IconPair volumeHigh;
+    // The tray popup at 16 px: the mute button [0 muted, 1 low, 2 high],
+    // the outputs' kinds, the picker's and rows' chevrons, the chosen
+    // output's check, the network row's icon.
+    ui::Image soundButton[3];
+    IconPair speaker;
+    IconPair headphones;
+    IconPair headset;
+    IconPair plug;
+    ui::Image chevronDown;
+    ui::Image chevronUp;
+    ui::Image chevronRight;
+    ui::Image check;
+    ui::Image networkRow;
 
     bool load();
 };
@@ -238,20 +278,178 @@ bool launch_cube();
 bool launch_background_switcher();
 bool launch_terminal();
 bool launch_browser();
-// The taskbar's centre slots, left to right, their labels, and the title of
-// the window each one's app opens (to mark the ones running).
+// The taskbar's centre slots, left to right: the pinned apps, each the
+// first of its choices with a bundle in /Apps or ~/Apps (platform.cpp), their
+// names, the title of the windows each one's app opens (to mark the ones
+// running) and its icon file.
 const char* taskbar_slot_label(int slot);
 const char* taskbar_slot_window_title(int slot);
+const char* taskbar_slot_icon(int slot);
+bool title_is_slot(const char* title, int slot);
 // Whether the interface has an address (kept by a thread following
 // NetGetConfig); the taskbar shows the "no internet" icon only when not.
+// The tray popup's network row shows the rest.
 extern volatile bool gNetworkOnline;
+extern volatile bool gNetworkPresent;      // there is a NIC
+extern volatile bool gNetworkLinkUp;       // its cable is in
+extern volatile std::uint32_t gNetworkAddress;
+// Opens Settings at `page` ("sound", "ethernet", ...) when it is installed.
+bool launch_settings(const char* page);
+// Opens the Task Manager (Ctrl+Shift+Esc) when it is installed.
+bool launch_task_manager();
 void start_network_watch(std::Handle wakeQueue);
+
+// The tray's sound (sound.cpp): audio-manager's master volume and mute and
+// the output's name, polled by a thread, set by the popup, the wheel over
+// the icon and the volume keys.
+struct SoundState {
+    bool available;          // audio-manager answers and has an output
+    bool muted;
+    bool automatic;          // the output is auto (the device plugged in last)
+    std::uint32_t volume;    // 0..100
+    std::uint32_t device;    // the output's device slot
+    char label[64];          // the output's name
+    char driver[16];         // its driver ("hda", "usb-audio")
+    std::uint32_t jacks;     // 1 headphone, 2 line-out
+};
+SoundState sound_state();
+std::uint32_t sound_generation();   // changes whenever the state does
+void start_sound_watch(std::Handle wakeQueue);
+// The volume keys (Press/Repeat), and Escape while the popup is open;
+// whether the event was one. *dirty grows by what to redraw.
+bool sound_key(const std::Event& event, const TaskbarLayout& layout, Rect* dirty);
+// The clipboard's history (Super+V; clipboard_ui.cpp): a card above the
+// taskbar. While it is open it takes the keys (the keyboard is grabbed) and
+// the pointer.
+bool clipboard_popup_open();
+// The theme was read again: its icons in the new colours.
+void clipboard_theme_changed();
+// Super+V opens (or closes) it; while open, every key is its. True: the key
+// was its; `dirty` grows by what to repaint.
+bool clipboard_key(const std::Event& event, const TaskbarLayout& layout, std::uint32_t screenW, std::uint32_t screenH,
+                   Rect* dirty);
+// The pointer while it is open (true: always, then).
+bool clipboard_pointer(const std::Event& event, std::uint16_t previousButtons, const TaskbarLayout& layout,
+                       std::uint32_t screenW, std::uint32_t screenH, Rect* dirty);
+// An entry was chosen: true once, and the focused window is to get Ctrl+V.
+bool clipboard_take_paste();
+// The clipboard changed while it is open (another program copied): reread.
+bool clipboard_refresh(const TaskbarLayout& layout, std::uint32_t screenW, std::uint32_t screenH, Rect* dirty);
+Rect clipboard_popup_rect(const TaskbarLayout& layout, std::uint32_t screenW, std::uint32_t screenH);
+void draw_clipboard_popup(ui::Canvas& canvas, const TaskbarLayout& layout, std::uint32_t screenW, std::uint32_t screenH);
+// Changes whenever what the card shows does (the GL backend's texture key).
+std::uint64_t clipboard_popup_generation();
+
+// The start menu (start.cpp; plans/start-menu.md): the start button, a tap
+// of Super or Ctrl+Esc opens it. While it is open it has the keyboard
+// (grabbed) and the pointer over it; a press elsewhere closes it.
+bool start_menu_open();
+void start_menu_toggle();
+void start_menu_close();
+// Super's tap, Ctrl+Esc, and every key while it is open. True: the key was
+// its; `dirty` grows by what to repaint.
+bool start_key(const std::Event& event, const TaskbarLayout& layout, std::uint32_t screenW, std::uint32_t screenH,
+               Rect* dirty);
+// The pointer while it is open. True: taken (false: the press was on the
+// taskbar's tiles or tray, which act on it as usual; the menu closed).
+bool start_pointer(const std::Event& event, std::uint16_t previousButtons, const TaskbarLayout& layout,
+                   std::uint32_t screenW, std::uint32_t screenH, Rect* dirty);
+Rect start_menu_rect(const TaskbarLayout& layout, std::uint32_t screenW, std::uint32_t screenH);
+void draw_start_menu(ui::Canvas& canvas, const TaskbarLayout& layout, std::uint32_t screenW, std::uint32_t screenH);
+// Changes whenever what the menu shows does (the GL texture key).
+std::uint64_t start_menu_generation();
+// The theme was read again: the menu's icons are made again when next drawn.
+void start_menu_theme_changed();
+
+// The sign-in, lock and first-start screens and the sessions (greeter.cpp).
+// `enabled`: login started the compositor with --greeter.
+void greeter_start(bool enabled, std::uint32_t width, std::uint32_t height);
+void start_greeter_ticker(std::Handle wakeQueue);
+// The signed-in account's wallpaper (or the theme's).
+void load_session_background(DesktopBackground* background, std::uint32_t width, std::uint32_t height);
+bool greeter_enabled();
+// A screen covers the desktop: it takes every key and the pointer.
+bool greeter_active();
+bool greeter_key(const std::Event& event, Rect* dirty);
+bool greeter_pointer(const std::Event& event, std::uint16_t previousButtons, Rect* dirty);
+void draw_greeter(ui::Canvas& canvas, const DesktopBackground* background);
+std::uint64_t greeter_generation();
+// Once a pass: the lock screen's clock, the wait after wrong passwords.
+void greeter_tick();
+// Someone signed in or out: the wallpaper is theirs (true once).
+bool greeter_take_wallpaper();
+void session_lock();
+void session_switch_user();
+void session_sign_out();
+// The signed-in account (null without the greeter or before anyone signs in).
+const struct ac_account* session_account();
+// Its home folder, whose .config/theme.json the desktop follows (null: $HOME).
+const char* session_home();
+// The theme was read again: the screens' icons in the new colours.
+void greeter_theme_changed();
+// Sends an empty message to the queue whenever a setting changes.
+void start_settings_watch(std::Handle wakeQueue);
+// Its name, "" for root or none: apps start as it, its settings are its own.
+const char* session_user();
+// The window belongs to whoever is on screen (always, without the greeter).
+bool session_owns(const std::WindowInfo& window);
+// A setting's key for the signed-in account ("user.NAME.KEY"; KEY for root).
+void user_key(char* out, std::size_t size, const char* key);
+// Starts a program as the signed-in account (argv[0] is the program).
+bool spawn_in_session(const char* program, const char* const* argv);
+
+// Whether the sound popup is open.
+extern bool gSoundPopup;
+struct SoundPopupLayout {
+    Rect card;
+    Rect title;
+    Rect picker;    // the output picker, grown around its list while open
+    int rows;       // the list's rows (Auto, then each device) while open
+    Rect mute;      // the mute button
+    Rect track;     // the slider's track
+    Rect slider;    // where a press moves the slider
+    Rect percent;
+    Rect network;   // the network row (opens Settings)
+};
+// The picker's row `i` (0 = Auto) and its "More sound settings" line.
+Rect sound_picker_row(const SoundPopupLayout& popup, int i);
+Rect sound_picker_more(const SoundPopupLayout& popup);
+SoundPopupLayout sound_popup_layout(const TaskbarLayout& layout);
+// The popup's part of a pointer event: the icon (opens/closes it), the
+// wheel over the icon or popup, presses and drags in it, a press outside
+// (closes it). True when it took the event; *dirty grows by what to redraw.
+bool sound_pointer(const std::Event& event, const TaskbarLayout& layout, std::uint16_t previousButtons, Rect* dirty);
+// Whether (x, y) is on the open popup (its input is not the windows').
+bool sound_popup_contains(const TaskbarLayout& layout, int x, int y);
+void draw_sound_popup(ui::Canvas& canvas, const TaskbarLayout& layout, const TaskbarAssets* assets);
+// The tray icon for the state.
+const IconPair* sound_tray_icon(const TaskbarAssets* assets, const SoundState& state);
+// Screenshots (screenshot.cpp): PrintScreen saves the screen, Shift+PrintScreen
+// freezes it and saves the area dragged, as ~/Pictures/screenshot_DATE[_N].png.
+// A capture fills `out` (width x height, BGRA, no pointer); false if it cannot.
+using ScreenCapture = bool (*)(std::uint32_t* out, void* context);
+void screenshot_init(std::uint32_t width, std::uint32_t height);
+// Keys: PrintScreen, and every key while selecting. True when it took the event.
+bool screenshot_key(const std::Event& event, ScreenCapture capture, void* context, bool* fullRedraw);
+// The pointer while selecting (all of it); *dirty grows by what to redraw.
+bool screenshot_pointer(const std::Event& event, std::uint16_t previousButtons, Rect* dirty, bool* fullRedraw);
+bool screenshot_selecting();
+const std::uint32_t* screenshot_frozen();          // the screen the selection is over
+std::uint32_t screenshot_frozen_generation();      // changes with each new frozen screen
+Rect screenshot_selection();                       // empty until a drag starts
+Rect screenshot_hint_rect();
+void draw_screenshot_hint(ui::Canvas& canvas);
+// The CPU path: the frozen screen, dimmed but for the selection, over `area`.
+void draw_screenshot_overlay(ui::Canvas& canvas, const Rect& area);
 bool decode_event_message(const std::IPCMessage& message, std::Event* event);
 bool has_png_suffix(const char* name);
 void append_text(char* buffer, std::size_t capacity, const char* text);
 
 void present_texel_row_to_framebuffer(const std::uint32_t* srcWords, std::uint32_t* dst, std::uint32_t count);
 
+// `path` is a PNG/JPEG, or kThemeWallpaper: the theme's own, drawn from its
+// wallpaper tokens at the screen's size (the default).
+constexpr char kThemeWallpaper[] = "theme:";
 bool load_background(DesktopBackground* background, std::uint32_t width, std::uint32_t height, const char* path);
 bool load_first_available_background(DesktopBackground* background, std::uint32_t width, std::uint32_t height);
 void draw_background(ui::Canvas& canvas, const DesktopBackground* background);
@@ -304,6 +502,11 @@ void route_pointer_to_window(const std::Event& event, const std::WindowInfo* win
                              std::uint32_t screenWidth, std::uint32_t screenHeight,
                              const DragState& drag, PointerRoute* route);
 const std::WindowInfo* window_by_id(const std::WindowInfo* windows, std::uint64_t count, std::uint64_t id);
+// A window the compositor put over the whole screen (WindowStateFullscreen):
+// its content at the screen's origin, no frame, shadow or title bar.
+bool is_fullscreen(const std::WindowInfo& window);
+// The topmost visible window is fullscreen: the taskbar hides.
+bool fullscreen_on_top(const std::WindowInfo* windows, std::uint64_t count);
 Rect window_frame_rect(const std::WindowInfo& window);
 // The frame and its shadow: what must be repainted when the window moves.
 Rect window_damage_rect(const std::WindowInfo& window);
@@ -318,3 +521,54 @@ void begin_move(DragState* drag, const std::WindowInfo& window, int pointerX, in
 void begin_resize(DragState* drag, const std::WindowInfo& window, int pointerX, int pointerY);
 void clear_drag(DragState* drag);
 bool handle_pointer_event(const std::Event& event, const std::WindowInfo* windows, std::uint64_t windowCount, std::uint32_t screenWidth, std::uint32_t screenHeight, DragState* drag, std::uint16_t* buttons, Rect* windowDirty);
+
+// ---- motion (motion.cpp) -------------------------------------------------------
+// What a moving thing looks like this frame: its opacity (0..1), an offset
+// and a scale about its middle (the software backends leave the scale out).
+struct Motion {
+    float opacity;
+    float dx;
+    float dy;
+    float scale;
+};
+enum class MotionPopup : std::uint8_t { Start, Clipboard, Sound, Boot };
+// Something gone that fades out: a closed window (its last WindowInfo) or a
+// closed popup, with a picture of it from the last frame (software backends;
+// null for the GL backend, which draws it from its textures).
+struct MotionGhost {
+    bool window;
+    std::WindowInfo info;
+    MotionPopup popup;
+    Rect rect;
+    int radius;
+    const std::uint32_t* pixels;
+    Motion motion;
+};
+// Copies `rect` of the last frame into `out` (rect.width x rect.height).
+using MotionCapture = bool (*)(const Rect& rect, std::uint32_t* out, void* context);
+void motion_set_capture(MotionCapture capture, void* context);
+// A thread that wakes the event loop (an empty message) while things move.
+void motion_start_ticker(std::Handle wakeQueue);
+// Once a pass, before drawing: the windows as they are now (new, gone,
+// minimized, restored) and each popup's state.
+void motion_track_windows(const std::WindowInfo* windows, std::uint64_t count, SurfaceCacheEntry* cache);
+void motion_track_popup(MotionPopup popup, bool open, const Rect& card, int radius);
+// After drawing: animations that ended are logged and dropped.
+void motion_end_pass();
+// The boot screen (the framebuffer as the kernel left it, `pixels` copied:
+// width x height) fading out over the first frames.
+void motion_boot_fade(std::uint32_t* pixels, int width, int height);
+bool motion_active();
+// What moving things cover this frame.
+Rect motion_dirty();
+// A window's motion (false: drawn as it is).
+bool motion_window(const std::WindowInfo& window, Motion* out);
+// A minimized window still on its way out (drawn although not visible).
+bool motion_draws_hidden(const std::WindowInfo& window);
+// A new window still waiting for its first frame (not drawn yet).
+bool motion_hides(const std::WindowInfo& window);
+// An open popup's motion (false: drawn as it is).
+bool motion_popup(MotionPopup popup, Motion* out);
+// The fading ghosts: indices 0 .. motion_ghost_count()-1, false for unused.
+int motion_ghost_count();
+bool motion_ghost(int index, MotionGhost* out);

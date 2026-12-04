@@ -5,6 +5,8 @@
 //   netcfg renew                            renew the current lease
 //   netcfg static ADDR/PREFIX [GW [DNS...]] set an address by hand (DHCP off)
 //   netcfg down                             no address
+//   netcfg dns ADDR... | auto               use these name servers, also after a
+//                                           restart (/network.cfg), or DHCP's
 // Changing it needs root. dhcp, renew and static wait (up to -w seconds,
 // default 10) until the kernel reports the new configuration.
 #include <arpa/inet.h>
@@ -41,6 +43,74 @@ static int prefix_length(uint32_t mask_net) {
     return n;
 }
 
+static const char kConfigFile[] = "/network.cfg";
+
+// The name servers programs use now: those of /etc/resolv.conf.
+static int resolver_servers(char out[][INET_ADDRSTRLEN], int max) {
+    FILE* f = fopen("/etc/resolv.conf", "r");
+    char line[128];
+    int n = 0;
+    while (f && n < max && fgets(line, sizeof(line), f)) {
+        if (sscanf(line, "nameserver %15s", out[n]) == 1) n++;
+    }
+    if (f) fclose(f);
+    return n;
+}
+
+// /etc/resolv.conf with these name servers, keeping its other lines.
+static int write_resolver(char* const* servers, int count) {
+    char rest[512] = "", line[128];
+    FILE* f = fopen("/etc/resolv.conf", "r");
+    while (f && fgets(line, sizeof(line), f)) {
+        if (strncmp(line, "nameserver", 10) != 0 && strlen(rest) + strlen(line) < sizeof(rest)) strcat(rest, line);
+    }
+    if (f) fclose(f);
+    f = fopen("/etc/resolv.conf", "w");
+    if (!f) {
+        perror("netcfg: /etc/resolv.conf");
+        return -1;
+    }
+    fputs(rest, f);
+    for (int i = 0; i < count; i++) fprintf(f, "nameserver %s\n", servers[i]);
+    return fclose(f) == 0 ? 0 : -1;
+}
+
+static int set_dns(int count, char** servers) {
+    struct net_config c;
+    char names[NET_CONFIG_MAX_DNS][INET_ADDRSTRLEN];
+    char* list[NET_CONFIG_MAX_DNS];
+    if (count == 1 && strcmp(servers[0], "auto") == 0) {
+        if (remove(kConfigFile) != 0 && errno != ENOENT) perror("netcfg: /network.cfg");
+        if (get_config(&c, 0, 0) != 0) return -1;
+        int n = 0;
+        for (uint32_t i = 0; i < c.dns_count && i < NET_CONFIG_MAX_DNS; i++, n++) {
+            inet_ntop(AF_INET, &c.dns[i], names[n], INET_ADDRSTRLEN);
+            list[n] = names[n];
+        }
+        return write_resolver(list, n);
+    }
+    if (count > NET_CONFIG_MAX_DNS) {
+        fprintf(stderr, "netcfg: at most %d name servers\n", (int)NET_CONFIG_MAX_DNS);
+        return -1;
+    }
+    for (int i = 0; i < count; i++) {
+        struct in_addr a;
+        if (inet_pton(AF_INET, servers[i], &a) != 1) {
+            fprintf(stderr, "netcfg: %s is not an IPv4 address\n", servers[i]);
+            return -1;
+        }
+    }
+    FILE* f = fopen(kConfigFile, "w");
+    if (f) {
+        fputs("dns", f);
+        for (int i = 0; i < count; i++) fprintf(f, " %s", servers[i]);
+        fputs("\n", f);
+        if (fclose(f) != 0) f = NULL;
+    }
+    if (!f) fprintf(stderr, "netcfg: cannot keep it in %s (%s): set until the restart only\n", kConfigFile, strerror(errno));
+    return write_resolver(servers, count);
+}
+
 static void show(void) {
     struct net_config c;
     if (get_config(&c, 0, 0) != 0) exit(1);
@@ -62,8 +132,15 @@ static void show(void) {
            (c.flags & NET_CONFIG_DHCP) ? "dhcp" : "static");
     printf("  netmask  %s\n", ip(c.netmask, a));
     printf("  gateway  %s\n", c.gateway ? ip(c.gateway, a) : "none");
-    for (uint32_t i = 0; i < c.dns_count && i < NET_CONFIG_MAX_DNS; i++) {
-        printf("  dns      %s\n", ip(c.dns[i], a));
+    char servers[NET_CONFIG_MAX_DNS][INET_ADDRSTRLEN];
+    int count = resolver_servers(servers, NET_CONFIG_MAX_DNS);
+    for (int i = 0; i < count; i++) {
+        printf("  dns      %s\n", servers[i]);
+    }
+    if (count == 0) {
+        for (uint32_t i = 0; i < c.dns_count && i < NET_CONFIG_MAX_DNS; i++) {
+            printf("  dns      %s\n", ip(c.dns[i], a));
+        }
     }
     if (c.ntp_server) {
         printf("  ntp      %s\n", ip(c.ntp_server, a));
@@ -113,7 +190,8 @@ static int wait_for(uint64_t generation, uint32_t want, double seconds) {
 
 static void usage(void) {
     fprintf(stderr,
-            "usage: netcfg [-w seconds] [dhcp | renew | down | static ADDR/PREFIX [GATEWAY [DNS...]]]\n");
+            "usage: netcfg [-w seconds] [dhcp | renew | down | static ADDR/PREFIX [GATEWAY [DNS...]]]\n"
+            "       netcfg dns ADDR... | auto\n");
     exit(2);
 }
 
@@ -144,6 +222,8 @@ int main(int argc, char** argv) {
         if (wait_for(before.generation, NET_CONFIG_UP | NET_CONFIG_DHCP, wait) != 0) return 1;
     } else if (strcmp(cmd, "down") == 0 && i == argc) {
         if (set_config(NULL, NET_CONFIG_DOWN) != 0) return 1;
+    } else if (strcmp(cmd, "dns") == 0 && i < argc) {
+        if (set_dns(argc - i, argv + i) != 0) return 1;
     } else if (strcmp(cmd, "static") == 0 && i < argc) {
         struct net_config c;
         memset(&c, 0, sizeof(c));

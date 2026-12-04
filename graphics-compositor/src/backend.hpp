@@ -47,6 +47,8 @@ CompositorBackend* compositor_backend_select(const FramebufferView& target, int 
 // gl_backend.cpp. `acceptEmulation` also takes the kernel's emulated display
 // (QEMU: frames read back); otherwise only the Intel display's dma-bufs.
 CompositorBackend* gl_backend_start(bool acceptEmulation);
+// The scene without the pointer, read back into `out` (width x height, BGRA).
+bool gl_backend_capture(std::uint32_t* out);
 void gl_backend_set_scene(const std::WindowInfo* windows, const std::uint64_t* count, SurfaceCacheEntry* cache,
                           const DesktopBackground* background, const TaskbarAssets* taskbar,
                           const WindowControlAssets* controls);

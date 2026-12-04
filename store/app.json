@@ -1,0 +1,15 @@
+// Store, /Apps/Store (plans/store.md). `store.app PAGE` opens a page
+// (home, apps, dev, themes, drivers, library) or an item by its id.
+{
+	"name": "Store",
+	"description": {
+		"default": "Get apps, developer tools, themes and drivers",
+		"fr-FR": "Applications, outils de développement, thèmes et pilotes",
+	},
+	"launch": "store.app",
+	"icon": "store.svg",
+	"keywords": ["apps", "install", "download", "software", "packages", "updates", "drivers", "themes"],
+	"extra": {
+		"window": "Store",
+	},
+}

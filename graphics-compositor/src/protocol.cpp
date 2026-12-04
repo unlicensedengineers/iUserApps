@@ -34,6 +34,9 @@ bool build_background_reply(
     if (request.path[0] != '\0' && load_background(background, width, height, request.path)) {
         reply->status = std::services::STATUS_OK;
         *sceneDirty = true;
+        char key[96];
+        user_key(key, sizeof(key), "desktop.wallpaper");
+        is_set(key, request.path);   // kept (settings-manager), the signed-in account's
     }
     return true;
 }

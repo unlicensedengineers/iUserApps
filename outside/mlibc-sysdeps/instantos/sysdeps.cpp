@@ -997,6 +997,14 @@ int Sysdeps<Fcntl>::operator()(int fd, int request, va_list args, int* result) {
     return 0;
 }
 
+// flock is an fcntl of our own.
+int Sysdeps<Flock>::operator()(int fd, int options) {
+    const long handle = handle_for_fd(fd);
+    if (handle < 0) return EBADF;
+    const long ret = __do_syscall3(INSTANTOS_SYS_FCNTL, handle, 0x494f4c4b, options);
+    return sc_error(ret);
+}
+
 [[noreturn]] void Sysdeps<Exit>::operator()(int status) {
     __do_syscall1(INSTANTOS_SYS_EXIT, status);
     __builtin_unreachable();
@@ -1157,6 +1165,78 @@ int Sysdeps<Brk>::operator()(void**) {
     return ENOMEM;
 }
 
+// The kernel's time page (include/time/time_page.hpp in the kernel): the
+// clock without a syscall, exactly what GetTimeNs/GetUnixTimeNs answer.
+#ifndef MLIBC_BUILDING_RTLD
+extern "C" uintptr_t* __dlapi_entrystack();
+#endif
+
+namespace {
+
+struct InstantosTimePage {
+    uint32_t magic;
+    volatile uint32_t sequence;   // odd while the kernel changes it
+    uint64_t bootTsc;
+    uint64_t cyclesPerMs;         // 0: no TSC clock
+    uint64_t wallOffsetNs;
+};
+
+const InstantosTimePage* instantos_time_page() {
+#ifdef MLIBC_BUILDING_RTLD
+    return nullptr;   // ld.so asks the kernel (it cannot call into itself through its PLT)
+#else
+    static const InstantosTimePage* page = nullptr;
+    static bool looked = false;
+    if (!looked) {
+        // The auxiliary vector, past argc, the arguments and the environment
+        // (mlibc's getauxval is in its LSB option, which this build leaves out).
+        uintptr_t* aux = __dlapi_entrystack();
+        aux += *aux + 2;
+        while (*aux) aux++;
+        aux++;
+        uintptr_t address = 0;
+        for (; aux[0]; aux += 2) {
+            if (aux[0] == 0x7001) address = aux[1];
+        }
+        auto* p = reinterpret_cast<const InstantosTimePage*>(address);
+        page = p && p->magic == 0x54494D45 ? p : nullptr;
+        looked = true;
+    }
+    return page;
+#endif
+}
+
+// Nanoseconds since boot (or Unix time with `wall`); false: ask the kernel.
+bool time_from_page(bool wall, long* out) {
+    const InstantosTimePage* p = instantos_time_page();
+    if (!p) {
+        return false;
+    }
+    for (;;) {
+        const uint32_t sequence = __atomic_load_n(&p->sequence, __ATOMIC_ACQUIRE);
+        if (sequence & 1) {
+            continue;
+        }
+        const uint64_t cyclesPerMs = p->cyclesPerMs;
+        if (!cyclesPerMs) {
+            return false;
+        }
+        uint32_t lo, hi;
+        asm volatile("rdtsc" : "=a"(lo), "=d"(hi));
+        const uint64_t cycles = ((static_cast<uint64_t>(hi) << 32) | lo) - p->bootTsc;
+        const uint64_t ns = (cycles / cyclesPerMs) * 1000000ULL + (cycles % cyclesPerMs) * 1000000ULL / cyclesPerMs;
+        const uint64_t offset = p->wallOffsetNs;
+        __atomic_thread_fence(__ATOMIC_ACQUIRE);
+        if (__atomic_load_n(&p->sequence, __ATOMIC_RELAXED) != sequence) {
+            continue;
+        }
+        *out = static_cast<long>(ns + (wall ? offset : 0));
+        return true;
+    }
+}
+
+}  // namespace
+
 int Sysdeps<ClockGet>::operator()(int clock, time_t* secs, long* nanos) {
     // CLOCK_REALTIME (0) and CLOCK_TAI must be wall-clock time (seconds since
     // the Unix epoch) so time()/clock_gettime() and tools like uptime/date work.
@@ -1164,7 +1244,13 @@ int Sysdeps<ClockGet>::operator()(int clock, time_t* secs, long* nanos) {
     constexpr int kClockMonotonic = 1;
     constexpr int kClockMonotonicRaw = 4;
     constexpr int kClockBoottime = 7;
-    if (clock == kClockMonotonic || clock == kClockMonotonicRaw || clock == kClockBoottime) {
+    const bool monotonic = clock == kClockMonotonic || clock == kClockMonotonicRaw || clock == kClockBoottime;
+    if (long fromPage = 0; time_from_page(!monotonic, &fromPage)) {
+        *secs = fromPage / 1000000000L;
+        *nanos = fromPage % 1000000000L;
+        return 0;
+    }
+    if (monotonic) {
         // Nanoseconds from the TSC (GetTimeNs); ms from the tick counter on
         // a kernel without it.
         long ns = __do_syscall0(INSTANTOS_SYS_GETTIME_NS);
@@ -1222,7 +1308,15 @@ void Sysdeps<Yield>::operator()() {
 }
 
 int Sysdeps<Sleep>::operator()(time_t* secs, long* nanos) {
-    // At least as long as asked: the kernel sleeps whole milliseconds.
+    // To the nanosecond (SleepNs); an older kernel sleeps whole milliseconds.
+    const unsigned long ns = static_cast<unsigned long>(*secs) * 1000000000UL + static_cast<unsigned long>(*nanos);
+    long nsRet = __do_syscall1(INSTANTOS_SYS_SLEEP_NS, static_cast<long>(ns));
+    if (nsRet != -ENOSYS && nsRet != -EINVAL) {
+        if (int e = sc_error(nsRet); e) return e;
+        *secs = 0;
+        *nanos = 0;
+        return 0;
+    }
     long ms = (*secs * 1000) + (*nanos + 999999) / 1000000;
     long ret = __do_syscall1(INSTANTOS_SYS_SLEEP, ms);
     if (int e = sc_error(ret); e) return e;
@@ -1431,6 +1525,23 @@ int Sysdeps<Ioctl>::operator()(int fd, unsigned long request, void* arg, int* re
     const unsigned nr = request & 0xFF;
     auto* bytes = static_cast<unsigned char*>(arg);
 
+    // The file descriptor ioctls every program (Rust's std among them) uses, on
+    // any fd: the fcntl they stand for.
+    constexpr unsigned long kFionbio = 0x5421, kFionclex = 0x5450, kFioclex = 0x5451;
+    if (request == kFionbio && bytes) {
+        int on = 0;
+        memcpy(&on, bytes, sizeof(on));
+        const long flags = __do_syscall3(INSTANTOS_SYS_FCNTL, handle, F_GETFL, 0);
+        if (int e = sc_error(flags); e) return e;
+        const long next = on ? (flags | O_NONBLOCK) : (flags & ~static_cast<long>(O_NONBLOCK));
+        if (result) *result = 0;
+        return sc_error(__do_syscall3(INSTANTOS_SYS_FCNTL, handle, F_SETFL, next));
+    }
+    if (request == kFioclex || request == kFionclex) {
+        if (result) *result = 0;
+        return sc_error(__do_syscall3(INSTANTOS_SYS_FCNTL, handle, F_SETFD, request == kFioclex ? FD_CLOEXEC : 0));
+    }
+
     // In-fds become slots for the call.
     int32_t saved[2] = {0, 0};
     int savedCount = 0;
@@ -1622,9 +1733,9 @@ int Sysdeps<Dup2>::operator()(int fd, int, int newfd) {
     return 0;
 }
 
-int Sysdeps<Pipe>::operator()(int* fds, int) {
+int Sysdeps<Pipe>::operator()(int* fds, int flags) {
     long handles[2];
-    long ret = __do_syscall1(INSTANTOS_SYS_PIPE, reinterpret_cast<long>(handles));
+    long ret = __do_syscall2(INSTANTOS_SYS_PIPE2, reinterpret_cast<long>(handles), flags);
     if (int e = sc_error(ret); e) return e;
     int r = register_fd(handles[0]);
     int w = register_fd(handles[1]);
@@ -2558,7 +2669,6 @@ int Sysdeps<Listen>::operator()(int fd, int backlog) {
 
 int Sysdeps<Accept>::operator()(int fd, int* newfd, struct sockaddr* addr_ptr,
                                 socklen_t* addr_length, int flags) {
-    (void)flags;
     long handle = handle_for_fd(fd);
     if (handle < 0) return EBADF;
 
@@ -2570,6 +2680,12 @@ int Sysdeps<Accept>::operator()(int fd, int* newfd, struct sockaddr* addr_ptr,
                              reinterpret_cast<long>(addr_length));
     if (int e = sc_error(ret); e) return e;
 
+    // accept4's flags.
+    if (flags & SOCK_NONBLOCK) {
+        const long now = __do_syscall3(INSTANTOS_SYS_FCNTL, ret, F_GETFL, 0);
+        if (!sc_error(now)) __do_syscall3(INSTANTOS_SYS_FCNTL, ret, F_SETFL, now | O_NONBLOCK);
+    }
+    if (flags & SOCK_CLOEXEC) __do_syscall3(INSTANTOS_SYS_FCNTL, ret, F_SETFD, FD_CLOEXEC);
     int localFd = register_fd(ret);
     if (localFd < 0) {
         __do_syscall1(INSTANTOS_SYS_CLOSE, ret);
@@ -2917,6 +3033,8 @@ long linux_futex(long uaddr, long op, long val, long timeoutPtr, long val3) {
 
 // syscall(2) with Linux's numbers: the few std makes directly. The rest are
 // ENOSYS, from which std falls back (statx, clone3, pidfd_*, copy_file_range).
+extern "C" int madvise(void* addr, size_t length, int advice);
+#include <sys/mman.h>
 extern "C" [[gnu::visibility("default")]] long syscall(long number, ...) {
     va_list ap;
     va_start(ap, number);
@@ -2924,6 +3042,19 @@ extern "C" [[gnu::visibility("default")]] long syscall(long number, ...) {
     for (long& v : a) v = va_arg(ap, long);
     va_end(ap);
     switch (number) {
+    case 0:     // read
+        return read(static_cast<int>(a[0]), reinterpret_cast<void*>(a[1]), static_cast<size_t>(a[2]));
+    case 1:     // write
+        return write(static_cast<int>(a[0]), reinterpret_cast<const void*>(a[1]), static_cast<size_t>(a[2]));
+    case 3:     // close
+        return close(static_cast<int>(a[0]));
+    case 9:     // mmap
+        return reinterpret_cast<long>(mmap(reinterpret_cast<void*>(a[0]), static_cast<size_t>(a[1]), static_cast<int>(a[2]),
+                                           static_cast<int>(a[3]), static_cast<int>(a[4]), static_cast<off_t>(a[5])));
+    case 11:    // munmap
+        return munmap(reinterpret_cast<void*>(a[0]), static_cast<size_t>(a[1]));
+    case 28:    // madvise
+        return madvise(reinterpret_cast<void*>(a[0]), static_cast<size_t>(a[1]), static_cast<int>(a[2]));
     case 202:   // futex
         return linux_futex(a[0], a[1], a[2], a[3], a[5]);
     case 318: {   // getrandom(buf, len, flags)
@@ -3002,12 +3133,98 @@ extern "C" [[gnu::visibility("default")]] int pthread_getattr_np(pthread_t threa
         attr->__mlibc_stacksize = tcb->stackSize;
     } else {
         constexpr unsigned long kTop = 0x00007FFFFFFFE000UL;
-        constexpr unsigned long kSize = 32 * 4096UL + 8 * 1024 * 1024UL;
+        constexpr unsigned long kSize = 8 * 1024 * 1024UL;
         attr->__mlibc_stackaddr = reinterpret_cast<void*>(kTop - kSize);
         attr->__mlibc_stacksize = kSize;
     }
     attr->__mlibc_guardsize = tcb->guardSize;
     attr->__mlibc_detachstate = tcb->isJoinable ? PTHREAD_CREATE_JOINABLE : PTHREAD_CREATE_DETACHED;
     return 0;
+}
+
+#include <sys/mman.h>
+// prctl: what only names or marks a process does nothing (there is no /proc,
+// no dump, no new privileges); PR_SET_PDEATHSIG is accepted and not honoured.
+extern "C" [[gnu::visibility("default")]] int prctl(int option, ...) {
+    switch (option) {
+    case 1:    // PR_SET_PDEATHSIG
+    case 4:    // PR_SET_DUMPABLE
+    case 15:   // PR_SET_NAME
+    case 38:   // PR_SET_NO_NEW_PRIVS
+    case 41:   // PR_SET_THP_DISABLE
+    case 0x53564d41:   // PR_SET_VMA
+        return 0;
+    case 3:    // PR_GET_DUMPABLE
+        return 1;
+    default:
+        errno = EINVAL;
+        return -1;
+    }
+}
+// (struct sysinfo is tools/ladybird-port/include/sys/sysinfo.h's, which the ports see.)
+struct sysinfo {
+    long uptime;
+    unsigned long loads[3];
+    unsigned long totalram, freeram, sharedram, bufferram, totalswap, freeswap;
+    unsigned short procs, pad;
+    unsigned long totalhigh, freehigh;
+    unsigned int mem_unit;
+    char _f[20 - 2 * sizeof(long) - sizeof(int)];
+};
+// sysinfo(2): what memory there is and what is free, and the uptime.
+extern "C" [[gnu::visibility("default")]] int sysinfo(struct sysinfo* info) {
+    memset(info, 0, sizeof(*info));
+    const long page = sysconf(_SC_PAGESIZE);
+    info->totalram = static_cast<unsigned long>(sysconf(_SC_PHYS_PAGES)) * page;
+    info->freeram = static_cast<unsigned long>(sysconf(_SC_AVPHYS_PAGES)) * page;
+    info->mem_unit = 1;
+    info->uptime = __do_syscall0(INSTANTOS_SYS_GETTIME) / 1000;
+    return 0;
+}
+extern "C" [[gnu::visibility("default")]] int get_nprocs(void) {
+    return static_cast<int>(sysconf(_SC_NPROCESSORS_ONLN));
+}
+extern "C" [[gnu::visibility("default")]] int get_nprocs_conf(void) {
+    return static_cast<int>(sysconf(_SC_NPROCESSORS_CONF));
+}
+// glibc's malloc extras.
+extern "C" [[gnu::visibility("default")]] void* memalign(size_t alignment, size_t size) {
+    void* p = nullptr;
+    if (alignment < sizeof(void*)) alignment = sizeof(void*);
+    return posix_memalign(&p, alignment, size) == 0 ? p : nullptr;
+}
+extern "C" [[gnu::visibility("default")]] int malloc_trim(size_t) {
+    return 0;   // nothing is given back
+}
+// The CPU the calling thread runs on.
+extern "C" [[gnu::visibility("default")]] int sched_getcpu(void) {
+    return static_cast<int>(__do_syscall0(INSTANTOS_SYS_GETCPU));
+}
+// madvise(2): DONTNEED/FREE drop private pages (they read as zeros again).
+extern "C" [[gnu::visibility("default")]] int madvise(void* addr, size_t length, int advice) {
+    const long r = __do_syscall3(INSTANTOS_SYS_MADVISE, reinterpret_cast<long>(addr), static_cast<long>(length), advice);
+    if (int e = sc_error(r); e) {
+        errno = e;
+        return -1;
+    }
+    return 0;
+}
+// No mapping can be moved: callers fall back to mmap and copy.
+extern "C" [[gnu::visibility("default")]] void* mremap(void*, size_t, size_t, int, ...) {
+    errno = ENOSYS;
+    return reinterpret_cast<void*>(-1);   // MAP_FAILED
+}
+#include <nl_types.h>
+// Message catalogues: none here.
+extern "C" [[gnu::visibility("default")]] nl_catd catopen(const char*, int) {
+    errno = ENOENT;
+    return reinterpret_cast<nl_catd>(-1);
+}
+extern "C" [[gnu::visibility("default")]] char* catgets(nl_catd, int, int, const char* text) {
+    return const_cast<char*>(text);
+}
+extern "C" [[gnu::visibility("default")]] int catclose(nl_catd) {
+    errno = EBADF;
+    return -1;
 }
 #endif  // !MLIBC_BUILDING_RTLD

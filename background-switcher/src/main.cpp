@@ -1,5 +1,6 @@
 #include <cstdint.hpp>
 #include <cstring.hpp>
+#include <instantos/paths.h>
 #include <service_protocol.hpp>
 #include <syscall.hpp>
 #include <ui/ui.hpp>
@@ -8,7 +9,7 @@ namespace {
 constexpr std::uint64_t fail = static_cast<std::uint64_t>(-1);
 constexpr std::uint64_t kApplyCooldownMs = 250;
 constexpr std::uint32_t kMaxEntries = 32;
-constexpr char kBackgroundDirectory[] = "/bin/backgrounds";
+constexpr char kBackgroundDirectory[] = INSTANTOS_BACKGROUNDS_DIR;
 
 
 struct BackgroundEntry {
@@ -89,17 +90,22 @@ class BackgroundSwitcher : public ui::Window {
     std::uint32_t entryCount_ = 0;
     std::uint64_t lastApplyMs_ = 0;
 
-    void set_status(const char* text, ui::Color color) {
+    void set_status(const char* text, ui::ThemeColor color) {
         status_.set_text(text).set_color(color);
     }
 
     void load_backgrounds() {
         const ui::Theme& t = ui::theme();
         entryCount_ = 0;
+        // The theme's own wallpaper first (drawn by the compositor at the
+        // screen's size from the theme's wallpaper colours).
+        BackgroundEntry& themed = entries_[entryCount_++];
+        std::strncpy(themed.name, "Theme wallpaper", sizeof(themed.name) - 1);
+        std::strncpy(themed.path, "theme:", sizeof(themed.path) - 1);
         std::DirEntry found[kMaxEntries] = {};
         const std::uint64_t count = std::readdir(kBackgroundDirectory, found, kMaxEntries);
         if (count == fail) {
-            set_status("Failed to read /bin/backgrounds", t.danger);
+            set_status("Failed to read " INSTANTOS_BACKGROUNDS_DIR, &ui::Theme::danger);
             return;
         }
         for (std::uint64_t index = 0; index < count && entryCount_ < kMaxEntries; ++index) {
@@ -113,7 +119,7 @@ class BackgroundSwitcher : public ui::Window {
             append_text(entry.path, sizeof(entry.path), "/");
             append_text(entry.path, sizeof(entry.path), found[index].name);
         }
-        for (std::uint32_t i = 0; i < entryCount_; ++i) {
+        for (std::uint32_t i = 1; i < entryCount_; ++i) {
             for (std::uint32_t j = i + 1; j < entryCount_; ++j) {
                 if (std::strcmp(entries_[j].name, entries_[i].name) < 0) {
                     const BackgroundEntry temp = entries_[i];
@@ -124,11 +130,8 @@ class BackgroundSwitcher : public ui::Window {
         }
         list_.set_count(static_cast<int>(entryCount_));
         list_.set_selected(entryCount_ > 0 ? 0 : -1);
-        if (entryCount_ == 0) {
-            set_status("No PNG files found in /bin/backgrounds", t.danger);
-            return;
-        }
-        set_status("Enter or a double click applies the selected background", t.textDim);
+
+        set_status("Enter or a double click applies the selected background", &ui::Theme::textDim);
     }
 
     void apply() {
@@ -140,9 +143,9 @@ class BackgroundSwitcher : public ui::Window {
         }
         lastApplyMs_ = now;
         if (apply_background(entries_[selected].path)) {
-            set_status("Background updated", t.success);
+            set_status("Background updated", &ui::Theme::success);
         } else {
-            set_status("Failed to update background", t.danger);
+            set_status("Failed to update background", &ui::Theme::danger);
         }
     }
 

@@ -45,7 +45,10 @@ static bool ensureGraphicsCompositor() {
         return true;
     }
 
-    if (std::spawn("/bin/graphics-compositor") == static_cast<std::uint64_t>(-1)) {
+    // --greeter: the sign-in and lock screens (accounts); test images whose
+    // /bin/login starts the compositor themselves get the desktop as root.
+    const char* const argv[] = { "/bin/graphics-compositor", "--greeter", nullptr };
+    if (std::spawn("/bin/graphics-compositor", argv) == static_cast<std::uint64_t>(-1)) {
         writeStr("Failed to start graphics-compositor.\n");
         return false;
     }

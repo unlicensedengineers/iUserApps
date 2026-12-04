@@ -1,0 +1,15 @@
+// Settings, /Apps/Settings (plans/settings-app.md). `settings.app PAGE`
+// opens a page (display, sound, ethernet, ...).
+{
+	"name": "Settings",
+	"description": {
+		"default": "Sound, network, display, date and time, and more",
+		"fr-FR": "Son, réseau, affichage, date et heure, et plus",
+	},
+	"launch": "settings.app",
+	"icon": "settings.svg",
+	"keywords": ["preferences", "control panel", "options", "configuration", "system"],
+	"extra": {
+		"window": "Settings",
+	},
+}

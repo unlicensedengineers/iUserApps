@@ -1,4 +1,6 @@
 #include "common.hpp"
+
+#include <ui/app.hpp>
 #ifdef INSTANTOS_MLIBC
 #include <pthread.h>
 #endif
@@ -60,55 +62,233 @@ void report_timing_if_needed() {
     write_str("ms\n");
 }
 
-bool launch_file_browser() {
-    return std::spawn("/bin/file-browser") != fail;
+// The pinned apps, in the taskbar's order (Super+T/F/B/C/W): each slot is
+// the first of its choices whose bundle is in /Apps or ~/Apps (ui/app.hpp),
+// else whose old program is still there (an installed system not updated
+// yet has /opt/ladybird). The defaults stand in for what app.json leaves out.
+namespace {
+struct PinnedChoice {
+    const char* bundle;
+    const char* legacy;   // the program before bundles
+    const char* window;   // the title of its windows
+    const char* icon;     // a line icon of /System/Assets/icons
+};
+struct PinnedSlot {
+    PinnedChoice choices[2];
+    int count;
+};
+constexpr PinnedSlot kPinnedSlots[kPinnedCount] = {
+    { { { "Terminal", "/bin/terminal", "Terminal", "terminal" } }, 1 },
+    { { { "Files", "/bin/file-browser", "File Browser", "folder" } }, 1 },
+    { { { "Wallpapers", "/bin/background-switcher", "Background Switcher", "image" } }, 1 },
+    { { { "Cube", "/bin/cube", "Cube", "cube" } }, 1 },
+    // The Web slot: Ladybird when it is installed, else NetSurf (part of the system image).
+    { { { "Ladybird", "/opt/ladybird/bin/ladybird", "Ladybird", "globe" },
+        { "NetSurf", "/bin/netsurf", "NetSurf", "globe" } }, 2 },
+};
+
+struct PinnedApp {
+    char label[64];
+    char launch[256];
+    char window[64];
+    char icon[256];
+};
+PinnedApp gPinned[kPinnedCount];
+bool gPinnedResolved = false;
+
+void copy_text(char* out, std::size_t capacity, const char* a, const char* b = "", const char* c = "") {
+    std::size_t n = 0;
+    const char* const parts[3] = { a, b, c };
+    for (const char* part : parts) {
+        for (std::size_t i = 0; part[i] != '\0' && n + 1 < capacity; ++i) {
+            out[n++] = part[i];
+        }
+    }
+    out[n] = '\0';
 }
 
-bool launch_cube() {
-    return std::spawn("/bin/cube") != fail;
-}
-
-bool launch_background_switcher() {
-    return std::spawn("/bin/background-switcher") != fail;
-}
-
-bool launch_terminal() {
-    return std::spawn("/bin/terminal") != fail;
-}
-
-bool launch_browser() {
-    return std::spawn("/bin/netsurf") != fail;
-}
-
-bool launch_taskbar_slot(int slot) {
-    switch (slot) {
-        case 0:
-            return launch_terminal();
-        case 1:
-            return launch_file_browser();
-        case 2:
-            return launch_background_switcher();
-        case 3:
-            return launch_cube();
-        case 4:
-            return launch_browser();
-        default:
-            return false;
+void resolve_slot(int slot) {
+    PinnedApp& app = gPinned[slot];
+    const PinnedSlot& choices = kPinnedSlots[slot];
+    static ui::AppManifest manifest;
+    for (int i = 0; i < choices.count; ++i) {
+        const PinnedChoice& choice = choices.choices[i];
+        if (ui::find_app(choice.bundle, manifest)) {
+            copy_text(app.label, sizeof(app.label), manifest.name);
+            copy_text(app.launch, sizeof(app.launch), manifest.launch);
+            copy_text(app.window, sizeof(app.window), manifest.window);
+            if (manifest.icon[0] != '\0') {
+                copy_text(app.icon, sizeof(app.icon), manifest.icon);
+            } else {
+                copy_text(app.icon, sizeof(app.icon), kIconDirectory, choice.icon, ".svg");
+            }
+            write_str("[graphics.compositor] pinned ");
+            write_str(manifest.name);
+            write_str(": ");
+            write_str(manifest.dir);
+            if (manifest.error[0] != '\0') {
+                write_str(" (");
+                write_str(manifest.error);
+                write_str(")");
+            }
+            write_str("\n");
+            return;
+        }
+        if (manifest.error[0] != '\0' && manifest.name[0] == '\0') {
+            write_str("[graphics.compositor] bundle ");
+            write_str(choice.bundle);
+            write_str(": ");
+            write_str(manifest.error);
+            write_str("\n");
+        }
+        std::Stat found = {};
+        if (std::stat(choice.legacy, &found) == 0 || i == choices.count - 1) {
+            copy_text(app.label, sizeof(app.label), choice.bundle);
+            copy_text(app.launch, sizeof(app.launch), choice.legacy);
+            copy_text(app.window, sizeof(app.window), choice.window);
+            copy_text(app.icon, sizeof(app.icon), kIconDirectory, choice.icon, ".svg");
+            return;
+        }
     }
 }
 
+void resolve_pinned() {
+    if (gPinnedResolved) {
+        return;
+    }
+    gPinnedResolved = true;
+    for (int slot = 0; slot < kPinnedCount; ++slot) {
+        resolve_slot(slot);
+    }
+}
+
+// `title` is `window`, or ends in " - `window`" ("Page - Ladybird").
+bool title_names(const char* title, const char* window) {
+    if (window[0] == '\0') {
+        return false;
+    }
+    if (std::strcmp(title, window) == 0) {
+        return true;
+    }
+    const std::size_t length = std::strlen(title);
+    const std::size_t windowLength = std::strlen(window);
+    return length > windowLength + 3 && std::strcmp(title + length - windowLength, window) == 0 &&
+           std::strncmp(title + length - windowLength - 3, " - ", 3) == 0;
+}
+}  // namespace
+
+bool launch_taskbar_slot(int slot) {
+    if (slot < 0 || slot >= kPinnedCount) {
+        return false;
+    }
+    resolve_pinned();
+    const char* argv[] = { gPinned[slot].launch, nullptr };
+    if (spawn_in_session(gPinned[slot].launch, argv)) {
+        return true;
+    }
+    resolve_slot(slot);   // installed or removed since
+    argv[0] = gPinned[slot].launch;
+    return spawn_in_session(gPinned[slot].launch, argv);
+}
+
+bool launch_terminal() {
+    return launch_taskbar_slot(0);
+}
+
+bool launch_file_browser() {
+    return launch_taskbar_slot(1);
+}
+
+bool launch_background_switcher() {
+    return launch_taskbar_slot(2);
+}
+
+bool launch_cube() {
+    return launch_taskbar_slot(3);
+}
+
+bool launch_browser() {
+    return launch_taskbar_slot(4);
+}
+
 const char* taskbar_slot_label(int slot) {
-    static const char* const labels[kPinnedCount] = { "Terminal", "Files", "Wallpapers", "Cube", "Web" };
-    return slot >= 0 && slot < kPinnedCount ? labels[slot] : "";
+    resolve_pinned();
+    return slot >= 0 && slot < kPinnedCount ? gPinned[slot].label : "";
 }
 
 const char* taskbar_slot_window_title(int slot) {
-    static const char* const titles[kPinnedCount] = {
-        "Terminal", "File Browser", "Background Switcher", "Cube", "NetSurf" };
-    return slot >= 0 && slot < kPinnedCount ? titles[slot] : "";
+    resolve_pinned();
+    return slot >= 0 && slot < kPinnedCount ? gPinned[slot].window : "";
+}
+
+const char* taskbar_slot_icon(int slot) {
+    resolve_pinned();
+    return slot >= 0 && slot < kPinnedCount ? gPinned[slot].icon : "";
+}
+
+// A window belongs to the app its title names: the slot's app, or any of the
+// slot's other choices (NetSurf started by hand while Ladybird is pinned).
+bool title_is_slot(const char* title, int slot) {
+    if (slot < 0 || slot >= kPinnedCount) {
+        return false;
+    }
+    resolve_pinned();
+    if (title_names(title, gPinned[slot].window)) {
+        return true;
+    }
+    for (int i = 0; i < kPinnedSlots[slot].count; ++i) {
+        if (title_names(title, kPinnedSlots[slot].choices[i].window)) {
+            return true;
+        }
+    }
+    return false;
 }
 
 volatile bool gNetworkOnline = false;
+volatile bool gNetworkPresent = true;
+volatile bool gNetworkLinkUp = false;
+volatile std::uint32_t gNetworkAddress = 0;
+
+bool launch_task_manager() {
+    ui::AppManifest manifest;
+    if (!ui::find_app("TaskManager", manifest)) {
+        write_str("[graphics.compositor] no Task Manager to open\n");
+        return false;
+    }
+    const char* argv[] = { manifest.launch, nullptr };
+    return spawn_in_session(manifest.launch, argv);
+}
+
+bool launch_settings(const char* page) {
+    ui::AppManifest manifest;
+    if (!ui::find_app("Settings", manifest)) {
+        write_str("[graphics.compositor] no Settings app to open\n");
+        return false;
+    }
+    // One Settings window (plans/settings-app.md §2.1): when it runs, it is
+    // brought forward and reads the page from /tmp/settings.open when it
+    // gets the focus.
+    std::WindowInfo windows[64];
+    const std::uint64_t count = fetch_windows(windows, 64);
+    for (std::uint64_t i = 0; i < count; ++i) {
+        if ((windows[i].state & std::WindowStateClosed) != 0 || std::strcmp(windows[i].title, manifest.window) != 0 ||
+            !session_owns(windows[i])) {
+            continue;
+        }
+        if (page && page[0]) {
+            const std::FileHandle file = std::open("/tmp/settings.open", O_WRONLY | O_CREAT | O_TRUNC, 0644);
+            if (file != fail) {
+                std::write(file, page, std::strlen(page));
+                std::close(file);
+            }
+        }
+        std::compositor_focus_window(windows[i].id);
+        write_str("[graphics.compositor] settings: brought forward\n");
+        return true;
+    }
+    const char* argv[] = { manifest.launch, page, nullptr };
+    return spawn_in_session(manifest.launch, argv);
+}
 
 namespace {
 std::Handle gNetworkWakeQueue = fail;
@@ -123,15 +303,22 @@ void watch_network(void*) {
             reinterpret_cast<std::uint64_t>(&config), generation, static_cast<std::uint64_t>(-1));
         if (result >= static_cast<std::uint64_t>(-4095)) {
             if (result == static_cast<std::uint64_t>(-2)) {
-                return;   // no network device
+                gNetworkPresent = false;   // no network device
+                std::IPCMessage wake = {};
+                std::queue_send(gNetworkWakeQueue, &wake, false);
+                return;
             }
             std::sleep(1000);
             continue;
         }
         generation = config.generation;
         const bool online = (config.flags & std::NetConfigUp) != 0;
-        if (online != gNetworkOnline) {
+        const bool link = config.linkUp != 0;
+        const std::uint32_t address = online ? config.address : 0;
+        if (online != gNetworkOnline || link != gNetworkLinkUp || address != gNetworkAddress) {
             gNetworkOnline = online;
+            gNetworkLinkUp = link;
+            gNetworkAddress = address;
             std::IPCMessage wake = {};   // neither event nor request: just wakes the loop
             std::queue_send(gNetworkWakeQueue, &wake, false);
         }

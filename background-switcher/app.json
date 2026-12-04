@@ -1,0 +1,14 @@
+// The wallpaper picker, /Apps/Wallpapers (plans/layout.md).
+{
+	"name": "Wallpapers",
+	"description": {
+		"default": "Choose the desktop background",
+		"fr-FR": "Choisir le fond du bureau",
+	},
+	"launch": "wallpapers.app",
+	"icon": "wallpapers.svg",
+	"keywords": ["wallpaper", "background", "desktop", "personalize"],
+	"extra": {
+		"window": "Background Switcher",
+	},
+}

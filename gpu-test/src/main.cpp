@@ -150,7 +150,7 @@ bool flip(std::uint64_t seconds) {
 }
 
 void usage() {
-    out("usage: gpu-test info | gtt | flip [seconds] | engine | hang | render | irq [times] | ppgtt | gem [times|cpu-only] | ctx | fence | uapi [cpu-only] | sync [cpu-only] | dev [cpu-only] | window [frames] [cpu-only] | state | all\n");
+    out("usage: gpu-test info | gtt | flip [seconds] | engine | hang | render | irq [times] | ppgtt | gem [times|cpu-only] | ctx | fence | uapi [cpu-only] | sync [cpu-only] | dev [cpu-only] | window [frames] [cpu-only] | state | clock [auto|max|min] | all\n");
 }
 
 } // namespace
@@ -213,6 +213,18 @@ int main(int argc, char** argv) {
         gem_flush();
     } else if (std::strcmp(what, "state") == 0) {
         ok = run(std::GpuTestCommand::DrmState);
+    } else if (std::strcmp(what, "clock") == 0) {
+        const char* mode = argc > 2 ? argv[2] : "auto";
+        if (std::strcmp(mode, "max") == 0) {
+            ok = run(std::GpuTestCommand::ClockMax);
+        } else if (std::strcmp(mode, "min") == 0) {
+            ok = run(std::GpuTestCommand::ClockMin);
+        } else if (std::strcmp(mode, "auto") == 0) {
+            ok = run(std::GpuTestCommand::ClockAuto);
+        } else {
+            usage();
+            return 2;
+        }
     } else if (std::strcmp(what, "all") == 0) {
         const bool info = run(std::GpuTestCommand::Info);
         const bool gtt = info && run(std::GpuTestCommand::Gtt);

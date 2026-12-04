@@ -17,10 +17,16 @@ rtld_include_dirs += include_directories('include')
 # stacks) once RAM in use passes 1 GiB: exec faulted zeroing a page table.
 internal_conf.set10('MLIBC_MMAP_ALLOCATE_DSO', true)
 
+# Libraries are mapped rather than read: the kernel keeps a file's pages once for
+# every process that maps it (src/memory/file_cache.cpp). Read, each process had
+# a copy of its own (Ladybird: 200 MB in each of its processes).
+internal_conf.set10('MLIBC_MAP_DSO_SEGMENTS', true)
+
 libc_sources += files(
   'builtins.c',
   'entry.cpp',
   'inline-emitter.cpp',
+  'linux_compat.cpp',
   'syscall.cpp',
   'sysdeps.cpp',
 )

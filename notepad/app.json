@@ -1,0 +1,14 @@
+// Notepad, /Apps/Notepad (plans/layout.md).
+{
+	"name": "Notepad",
+	"description": {
+		"default": "Edit text files",
+		"fr-FR": "Modifier des fichiers texte",
+	},
+	"launch": "notepad.app",
+	"icon": "notepad.svg",
+	"keywords": ["editor", "text", "txt", "code", "write"],
+	"extra": {
+		"window": "Notepad",   // also "FILE - Notepad"
+	},
+}

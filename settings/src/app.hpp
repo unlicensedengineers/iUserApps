@@ -1,0 +1,245 @@
+#pragma once
+// The Settings window: the shell (nav pane, header, search, history) in
+// main.cpp, the pages in pages.cpp.
+#include "settings.hpp"
+
+#include <instantos/audio.h>
+
+namespace settings {
+
+class NavList;
+class SearchResults;
+
+// A dialog of up to four labelled fields (passwords as dots), an optional
+// Standard/Administrator choice, an error line, Cancel and OK.
+class FormSheet : public ui::Sheet {
+public:
+    explicit FormSheet(ui::Window* window);
+    void begin(const char* title, const char* subtitle, const char* ok);
+    void add_field(const char* label, bool password, const char* text = "");
+    void add_type_choice(bool admin);
+    void show();
+    // Keeps it open with `text` under the fields; `field` (or -1) in red.
+    void set_error(const char* text, int field);
+    void close();
+    const char* field(int i) const;
+    bool admin() const;
+
+    ui::Callback<void()> on_ok;
+
+protected:
+    void place() override;
+
+private:
+    int height() const;
+
+    ui::Label title_;
+    ui::Label subtitle_;
+    ui::Label labels_[4];
+    ui::TextBox boxes_[4];
+    ui::Label typeLabel_;
+    ui::RadioButton standard_;
+    ui::RadioButton admin_;
+    ui::Label error_;
+    ui::Button cancel_;
+    ui::Button ok_;
+    int count_ = 0;
+    bool withType_ = false;
+};
+
+class SettingsApp : public ui::Window {
+public:
+    SettingsApp();
+    ~SettingsApp() override;
+
+    // Goes to a page (by id; an unknown one opens Home with a note).
+    // `remember`: put the current one on the back stack.
+    void navigate(const char* id, bool remember = true, const char* highlight = nullptr);
+    void back();
+    void forward();
+    // Builds the current page again (after a change), keeping the scroll.
+    void rebuild();
+    const PageInfo* current() const { return page_; }
+
+    // ---- the pages (pages.cpp) ----
+    void build_home();
+    void build_category();
+    void build_unavailable();
+    void build_display();
+    void build_sound();
+    void build_power();
+    void build_storage();
+    void build_clipboard();
+    void build_about();
+    void build_network();
+    void build_ethernet();
+    void build_network_advanced();
+    void build_background();
+    void build_colors();
+    void build_start();
+    void build_visual_effects();
+    void build_apps();
+    void build_your_info();
+    void build_signin();
+    void build_users();
+    // A setting's key for this account ("user.NAME.KEY"; KEY for root).
+    void user_key(char* out, std::size_t size, const char* key);
+    void build_datetime();
+
+    // A number that changes when what the current page shows does (polled
+    // each second; the page is built again when it moves).
+    std::uint64_t page_stamp();
+    // Each second: what changes without a rebuild (the clock).
+    void page_tick();
+
+protected:
+    void on_create() override;
+    void on_size(ui::Size size) override;
+    void on_paint(ui::Canvas& canvas, const Rect& dirty) override;
+    bool on_key_down(const ui::KeyEvent& key) override;
+    void on_mouse_down(const ui::MouseEvent& mouse) override;
+    void on_timer(int id) override;
+    void on_focus(bool focused) override;
+    void on_theme_changed() override;
+
+private:
+    friend class NavList;
+    friend class SearchResults;
+
+    // ---- the page builder ----
+    void clear_page();
+    template <class T> T* own(T* control) {
+        if (ownedCount_ < kMaxOwned) {
+            owned_[ownedCount_++] = control;
+        }
+        return control;
+    }
+    ui::Control* content();
+    int column_x() const { return columnX_; }
+    int column_width() const { return columnWidth_; }
+    void space(int px) { y_ += px; }
+    void heading(const char* text);
+    void note(const char* text, Color color);
+    void banner(const char* text, const char* icon, Color fill, Color edge, Color ink);
+    StatusCard* status(const char* iconName, Color tile, Color glyph, const char* headline, const char* detail,
+                       int height = 96);
+    Card* begin_card();
+    Row* row(const char* iconName, const char* title, const char* description = nullptr);
+    void end_card();
+    // Puts `control` at the right of `row` (width x height), centred.
+    template <class T> T* at_right(Row* row, T* control, int width, int height) {
+        place_right(row, control, width, height);
+        return control;
+    }
+    void place_right(Row* row, ui::Control* control, int width, int height);
+    // Rows of the right side, from the right: the next control goes left of it.
+    void reset_right() { rightEdge_ = 0; }
+    ui::Button* button(Row* row, const char* text, ui::Button::Style style = ui::Button::Style::Standard);
+    ui::Select* select(Row* row, int width = 240);
+    void link(Row* row, const char* page);
+    void unavailable(Row* row, const char* reason);
+    void finish_page();
+    void layout_shell();
+    void update_header();
+    void show_search(bool show);
+    void run_search(const char* query);
+    void open_result(int index);
+    void flash(const char* title);
+    // A question in a sheet; `then` gets the button (0: yes).
+    template <class F> void ask(const char* title, const char* message, const char* yes, const char* no, F then) {
+        sheetThen_ = then;
+        sheet_.show(title, message, yes, no);
+    }
+
+    // Pages' own helpers (pages.cpp).
+    void read_sound();
+    void set_volume(int volume, int mute);
+    void read_network();
+    bool apply_static(std::uint32_t address, std::uint32_t netmask, std::uint32_t gateway);
+    void start_sync();
+    void check_sync();
+
+    static constexpr int kMaxOwned = 320;
+    static constexpr int kNavWidth = 280;
+    static constexpr int kHeaderHeight = 92;
+
+    // ---- shell ----
+    ui::Font titleFont_;        // the page title (SemiBold 28)
+    ui::Font clockFont_;        // Date & time's clock (SemiBold 44)
+    ui::TextBox search_;
+    NavList* nav_ = nullptr;
+    ui::Button backButton_;
+    ui::Button crumb_;          // the parent page in the breadcrumb
+    ui::Label title_;
+    ui::ScrollView view_;
+    SearchResults* results_ = nullptr;
+    FormSheet form_;
+    ui::MessageSheet sheet_;    // last member: drawn over the rest
+
+    const PageInfo* page_ = nullptr;
+    char pageArg_[48] = {};     // the id asked for when it was unknown
+    const char* history_[32] = {};
+    int historyCount_ = 0;
+    const char* future_[32] = {};
+    int futureCount_ = 0;
+    ui::Control* owned_[kMaxOwned] = {};
+    int ownedCount_ = 0;
+    Row* rows_[160] = {};        // every row of the page (search highlights one)
+    int rowCount_ = 0;
+    Card* card_ = nullptr;
+    int cardY_ = 0;
+    int cardRows_ = 0;
+    int y_ = 0;
+    int columnX_ = 0;
+    int columnWidth_ = 0;
+    int rightEdge_ = 0;
+    Row* lastRow_ = nullptr;
+    int liveTimer_ = 0;
+    int flashTimer_ = 0;
+    Row* flashed_ = nullptr;
+    char pendingFlash_[96] = {};
+    std::uint64_t stamp_ = 0;
+    ui::Callback<void(int)> sheetThen_;
+    bool restoringScroll_ = false;
+    int savedScroll_ = 0;
+
+    // ---- state the pages keep ----
+public:
+    struct SoundInfo {
+        bool ok;
+        ia_reply reply;
+        char label[64];
+        int count;                 // outputs
+        std::uint32_t slots[8];
+        char names[8][64];
+    } sound_ = {};
+    std::NetConfig net_ = {};
+    bool netOk_ = false;
+    std::uint8_t mac_[6] = {};
+    bool hasMac_ = false;
+    bool editingIp_ = false;
+    bool editingDns_ = false;
+    bool manualIp_ = false;
+    bool manualDns_ = false;
+    char ipText_[40] = {};
+    char gatewayText_[20] = {};
+    char dnsText_[64] = {};
+    char formError_[96] = {};
+    std::NetConfig revertTo_ = {};
+    int revertSeconds_ = 0;
+    int revertTimer_ = 0;
+    std::uint64_t syncPid_ = 0;
+    char syncStatus_[96] = {};
+    std::uint64_t syncStarted_ = 0;
+    char wallpaper_[160] = {};
+    ui::Label* clock_ = nullptr;
+    ui::Label* clockDate_ = nullptr;
+    ui::Label* volumeText_ = nullptr;
+    ui::Slider* volume_ = nullptr;
+    ui::Image thumbs_[12];
+    char thumbPaths_[12][160] = {};
+    int thumbCount_ = 0;
+    char saveError_[128] = {};
+};
+
+}  // namespace settings

@@ -28,12 +28,53 @@ bool ensure_background_storage(DesktopBackground* background, std::uint32_t widt
     return true;
 }
 
+ui::Color mix(ui::Color a, ui::Color b, int weight, int total) {
+    auto channel = [&](std::uint8_t x, std::uint8_t y) {
+        return static_cast<std::uint8_t>((x * (total - weight) + y * weight) / total);
+    };
+    return { channel(a.b, b.b), channel(a.g, b.g), channel(a.r, b.r), 255 };
+}
+
+// The theme's wallpaper (Aster: Figma 01's), at any size: a diagonal
+// gradient of three stops, then two wide rounded shapes, an arc and a fold,
+// placed as on the 1440x1000 frame and scaled to the screen.
+void draw_theme_wallpaper(ui::Canvas& canvas) {
+    const ui::Theme& t = ui::theme();
+    const int w = canvas.width();
+    const int h = canvas.height();
+    // Top-left to bottom-right: the middle stop at 55%.
+    const int span = w + h;
+    const int middle = span * 55 / 100;
+    // A pixel's colour depends on x + y alone: one table, each row a slice.
+    std::uint32_t* ramp = new (std::nothrow) std::uint32_t[static_cast<std::size_t>(span)];
+    if (!ramp) {
+        canvas.gradient({ 0, 0, w, h }, t.wallpaperTop, t.wallpaperBottom);
+    } else {
+        for (int d = 0; d < span; ++d) {
+            const ui::Color c = d < middle ? mix(t.wallpaperTop, t.wallpaperMiddle, d, middle)
+                                           : mix(t.wallpaperMiddle, t.wallpaperBottom, d - middle, span - middle);
+            ramp[d] = c.word();
+        }
+        for (int y = 0; y < h; ++y) {
+            canvas.copy(ramp, span, { y, 0, w, 1 }, { 0, y });
+        }
+        delete[] ramp;
+    }
+    auto shape = [&](int x, int y, int width, int height, int radius, ui::Color colour) {
+        const Rect r = { x * w / 1440, y * h / 1000, width * w / 1440, height * h / 1000 };
+        const int scaledRadius = radius * (w < h * 1440 / 1000 ? w * 1000 / 1440 : h) / 1000;
+        canvas.fill_rounded(r, scaledRadius, colour);
+    };
+    shape(-260, 380, 1860, 900, 450, t.wallpaperArc);
+    shape(-80, 560, 1720, 520, 260, t.wallpaperFold);
+}
+
 // The image fitted into the screen (nearest pixel, aspect kept) over the
-// default gradient, which shows in the bars it leaves.
+// theme's wallpaper, which shows in the bars it leaves.
 void scale_background_image(DesktopBackground* background, const ui::Image& image) {
     ui::Canvas canvas(background->pixels, static_cast<int>(background->width),
                       static_cast<int>(background->height), static_cast<int>(background->width));
-    canvas.gradient({ 0, 0, canvas.width(), canvas.height() }, ui::rgb(kBackground), ui::rgb(kBackgroundBottom));
+    draw_theme_wallpaper(canvas);
 
     const int imageWidth = image.width();
     const int imageHeight = image.height();
@@ -139,11 +180,16 @@ bool load_background(DesktopBackground* background, std::uint32_t width, std::ui
         return false;
     }
 
-    ui::Image image;
-    if (!image.load(path)) {
-        return false;
+    if (std::strcmp(path, kThemeWallpaper) == 0) {
+        ui::Canvas canvas(background->pixels, static_cast<int>(width), static_cast<int>(height), static_cast<int>(width));
+        draw_theme_wallpaper(canvas);
+    } else {
+        ui::Image image;
+        if (!image.load(path)) {
+            return false;
+        }
+        scale_background_image(background, image);
     }
-    scale_background_image(background, image);
 
     std::strncpy(background->currentPath, path, sizeof(background->currentPath) - 1);
     background->currentPath[sizeof(background->currentPath) - 1] = '\0';
@@ -152,8 +198,34 @@ bool load_background(DesktopBackground* background, std::uint32_t width, std::ui
     return true;
 }
 
+void load_session_background(DesktopBackground* background, std::uint32_t width, std::uint32_t height) {
+    char key[96];
+    user_key(key, sizeof(key), "desktop.wallpaper");
+    char saved[IS_VALUE_MAX] = {};
+    if (is_get(key, saved, sizeof(saved)) > 0 && load_background(background, width, height, saved)) {
+        write_str("[graphics.compositor] wallpaper: restored ");
+        write_str(saved);
+        write_str("\n");
+        return;
+    }
+    if (!load_background(background, width, height, kThemeWallpaper)) {
+        load_background(background, width, height, kDefaultBackground);
+    }
+}
+
 bool load_first_available_background(DesktopBackground* background, std::uint32_t width, std::uint32_t height) {
-    if (load_background(background, width, height, kDefaultBackground)) {
+    // The one chosen before the last restart (settings-manager).
+    char saved[IS_VALUE_MAX] = {};
+    if (is_get("desktop.wallpaper", saved, sizeof(saved)) > 0) {
+        if (load_background(background, width, height, saved)) {
+            write_str("[graphics.compositor] wallpaper: restored ");
+            write_str(saved);
+            write_str("\n");
+            return true;
+        }
+    }
+    if (load_background(background, width, height, kThemeWallpaper) ||
+        load_background(background, width, height, kDefaultBackground)) {
         return true;
     }
 
@@ -186,7 +258,7 @@ void draw_background(ui::Canvas& canvas, const DesktopBackground* background) {
     if (!background || !background->pixels || !background->ready ||
         background->width != static_cast<std::uint32_t>(canvas.width()) ||
         background->height != static_cast<std::uint32_t>(canvas.height())) {
-        canvas.gradient(screen, ui::rgb(kBackground), ui::rgb(kBackgroundBottom));
+        canvas.gradient(screen, ui::theme().wallpaperTop, ui::theme().wallpaperBottom);
         return;
     }
     canvas.copy(background->pixels, static_cast<int>(background->width), screen, { 0, 0 });

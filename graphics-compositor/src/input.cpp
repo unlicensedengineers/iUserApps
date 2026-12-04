@@ -32,7 +32,8 @@ const std::WindowInfo* top_window_at(const std::WindowInfo* windows, std::uint64
             continue;
         }
 
-        if (ui::in_rounded_rect(window_frame_rect(window), kWindowCornerRadius, x, y)) {
+        if (is_fullscreen(window) ? window_frame_rect(window).contains(x, y)
+                                  : ui::in_rounded_rect(window_frame_rect(window), kWindowCornerRadius, x, y)) {
             return &window;
         }
     }
@@ -65,7 +66,8 @@ void route_pointer_to_window(const std::Event& event, const std::WindowInfo* win
         route->grabWindowId = 0;
         // The taskbar is drawn over the windows, so it is the taskbar's.
         const TaskbarLayout layout = taskbar_layout(screenWidth, screenHeight, windows, count);
-        if (taskbar_hit(layout, event.pointer.x, event.pointer.y).kind != TaskbarHitKind::None) {
+        if (taskbar_hit(layout, event.pointer.x, event.pointer.y).kind != TaskbarHitKind::None ||
+            sound_popup_contains(layout, event.pointer.x, event.pointer.y)) {
             return;
         }
         const std::WindowInfo* top = top_window_at(windows, count, event.pointer.x, event.pointer.y);
@@ -89,11 +91,17 @@ void route_pointer_to_window(const std::Event& event, const std::WindowInfo* win
 }
 
 Rect window_frame_rect(const std::WindowInfo& window) {
+    if (is_fullscreen(window)) {
+        return { window.x + kBorder, window.y + kTitleBarHeight, window.width, window.height };
+    }
     return { window.x, window.y, frame_width(window), frame_height(window) };
 }
 
 Rect window_damage_rect(const std::WindowInfo& window) {
     const Rect frame = window_frame_rect(window);
+    if (is_fullscreen(window)) {
+        return frame;   // no shadow around it
+    }
     return { frame.x - kShadowMargin, frame.y - kShadowMargin, frame.width + 2 * kShadowMargin,
              frame.height + 2 * kShadowMargin };
 }
@@ -167,6 +175,9 @@ static void update_control_hover(const std::Event& event, const std::WindowInfo*
 }
 
 bool pointer_on_resize_grip(const std::WindowInfo& window, int x, int y) {
+    if (is_fullscreen(window)) {
+        return false;
+    }
     return Rect {
         window.x + frame_width(window) - kBorder - kResizeGripSize,
         window.y + frame_height(window) - kBorder - kResizeGripSize,
@@ -176,6 +187,9 @@ bool pointer_on_resize_grip(const std::WindowInfo& window, int x, int y) {
 }
 
 bool pointer_on_titlebar(const std::WindowInfo& window, int x, int y) {
+    if (is_fullscreen(window)) {
+        return false;
+    }
     return in_top_rounded_rect({ window.x + kBorder, window.y + kBorder, window.width, kTitleBarHeight - kBorder },
                                kWindowCornerRadius > kBorder ? (kWindowCornerRadius - kBorder) : 0, x, y);
 }
@@ -215,6 +229,17 @@ bool handle_pointer_event(const std::Event& event, const std::WindowInfo* window
     update_control_hover(event, windows, windowCount, screenWidth, screenHeight, drag, windowDirty);
     const std::uint16_t previousButtons = *buttons;
     *buttons = event.pointer.buttons;
+    if (!drag->moving && !drag->resizing) {
+        const TaskbarLayout layout = taskbar_layout(screenWidth, screenHeight, windows, windowCount);
+        Rect soundDirty = { 0, 0, 0, 0 };
+        const bool took = sound_pointer(event, layout, previousButtons, &soundDirty);
+        if (windowDirty) {
+            *windowDirty = windowDirty->unite(soundDirty);
+        }
+        if (took) {
+            return false;
+        }
+    }
     const bool leftWasDown = (previousButtons & 0x1u) != 0;
     const bool leftIsDown = (event.pointer.buttons & 0x1u) != 0;
 
@@ -252,6 +277,11 @@ bool handle_pointer_event(const std::Event& event, const std::WindowInfo* window
         if (hit.kind == TaskbarHitKind::Tile) {
             clear_drag(drag);
             return taskbar_click(layout, hit.tile, windows, windowCount);
+        }
+        if (hit.kind == TaskbarHitKind::Start) {
+            clear_drag(drag);
+            start_menu_toggle();
+            return false;   // main's start-menu generation repaints it
         }
         if (hit.kind != TaskbarHitKind::None) {
             clear_drag(drag);

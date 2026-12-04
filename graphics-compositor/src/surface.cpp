@@ -34,7 +34,20 @@ int frame_height(const std::WindowInfo& window) {
 }
 
 bool is_window_visible(const std::WindowInfo& window) {
-    return (window.state & (std::WindowStateMinimized | std::WindowStateClosed)) == 0;
+    return (window.state & (std::WindowStateMinimized | std::WindowStateClosed)) == 0 && session_owns(window);
+}
+
+bool is_fullscreen(const std::WindowInfo& window) {
+    return (window.state & std::WindowStateFullscreen) != 0;
+}
+
+bool fullscreen_on_top(const std::WindowInfo* windows, std::uint64_t count) {
+    for (std::uint64_t i = count; i > 0; --i) {
+        if (is_window_visible(windows[i - 1])) {
+            return is_fullscreen(windows[i - 1]);
+        }
+    }
+    return false;
 }
 
 SurfaceCacheEntry* find_surface_cache(SurfaceCacheEntry* cache, std::uint64_t surfaceId) {
@@ -142,9 +155,10 @@ Rect window_control_rect(const std::WindowInfo& window, int control) {
 
 int title_icon_index(const char* title) {
     static const char* const kTitles[kTitleIconCount - 1] = { "Terminal", "File Browser", "Background Switcher",
-                                                               "Cube", "NetSurf", "Notepad" };
+                                                               "Cube", "NetSurf", "Notepad", "Task Manager",
+                                                               "Settings", "Install InstantOS", "Store" };
     for (int i = 0; i < kTitleIconCount - 1; ++i) {
-        if (std::strcmp(title, kTitles[i]) == 0) {
+        if (i < kPinnedCount ? title_is_slot(title, i) : std::strcmp(title, kTitles[i]) == 0) {
             return i;
         }
     }
@@ -169,7 +183,7 @@ const ShadowTable& shadow_table(bool focused) {
     static ShadowTable tables[2] = {};
     ShadowTable& table = tables[focused ? 1 : 0];
     if (!table.ready) {
-        const float maxAlpha = focused ? 120.0f : 70.0f;
+        const float maxAlpha = static_cast<float>(focused ? kShadowAlphaFocused : kShadowAlphaUnfocused);
         for (int a = 0; a < kShadowReach; ++a) {
             for (int b = 0; b < kShadowReach; ++b) {
                 const float distance = sqrtf(static_cast<float>(a * a + b * b)) - kWindowCornerRadius;
@@ -195,7 +209,12 @@ void draw_window_shadow(ui::Canvas& canvas, const Rect& frame, bool focused) {
     const int right = shape.right() - 1 - kWindowCornerRadius;
     const int top = shape.y + kWindowCornerRadius;
     const int bottom = shape.bottom() - 1 - kWindowCornerRadius;
-    auto shade = [](std::uint8_t alpha) { return ui::rgba(0x000000, alpha); };
+    const ui::Color ink = ui::theme().shadow;
+    auto shade = [ink](std::uint8_t alpha) {
+        ui::Color c = ink;
+        c.a = alpha;
+        return c;
+    };
 
     // Along the straight edges the alpha is the same down a column (sides)
     // or along a row (top, bottom), so those are 1 px spans; the parts the
@@ -206,8 +225,21 @@ void draw_window_shadow(ui::Canvas& canvas, const Rect& frame, bool focused) {
             break;
         }
         // Left and right columns, between the corner rows, outside the frame.
-        canvas.fill({ left - d, top, 1, bottom - top + 1 }, shade(left - d < frame.x ? alpha : 0));
-        canvas.fill({ right + d, top, 1, bottom - top + 1 }, shade(right + d >= frame.right() ? alpha : 0));
+        // A column the frame's side covers still shows beside its rounded
+        // bottom corners (the shadow sits lower than the frame).
+        const int columns[2] = { left - d, right + d };
+        for (const int x : columns) {
+            if (x < frame.x || x >= frame.right()) {
+                canvas.fill({ x, top, 1, bottom - top + 1 }, shade(alpha));
+                continue;
+            }
+            const int from = top > frame.bottom() - kWindowCornerRadius ? top : frame.bottom() - kWindowCornerRadius;
+            for (int y = from; y <= bottom; ++y) {
+                if (y >= frame.bottom() || !ui::in_rounded_rect(frame, kWindowCornerRadius, x, y)) {
+                    canvas.fill({ x, y, 1, 1 }, shade(alpha));
+                }
+            }
+        }
         // Top and bottom rows, between the corner columns.
         if (top - d < frame.y) {
             canvas.fill({ left, top - d, right - left + 1, 1 }, shade(alpha));
@@ -217,7 +249,7 @@ void draw_window_shadow(ui::Canvas& canvas, const Rect& frame, bool focused) {
         }
     }
     // The four corners, pixel by pixel.
-    const ui::Color black = ui::rgb(0x000000);
+    const ui::Color black = { ink.b, ink.g, ink.r, 255 };
     const int cornerX[2] = { left, right };
     const int cornerY[2] = { top, bottom };
     for (int cy = 0; cy < 2; ++cy) {
@@ -265,6 +297,9 @@ void fill_close_hover(ui::Canvas& canvas, const Rect& button, const Rect& inner,
 }  // namespace
 
 void draw_window_frame(ui::Canvas& canvas, const std::WindowInfo& window, const WindowControlAssets* controls) {
+    if (is_fullscreen(window)) {
+        return;   // the content alone, edge to edge
+    }
     const ui::Theme& t = ui::theme();
     const bool focused = (window.state & std::WindowStateFocused) != 0;
     const bool maximized = (window.state & std::WindowStateMaximized) != 0;
@@ -274,7 +309,7 @@ void draw_window_frame(ui::Canvas& canvas, const std::WindowInfo& window, const 
 
     draw_window_shadow(canvas, frame, focused);
     canvas.fill_rounded(frame, kWindowCornerRadius, t.window);
-    canvas.frame(frame, ui::rgba(0xffffff, focused ? 26 : 15), 1, kWindowCornerRadius);
+    canvas.frame(frame, t.windowBorder, 1, kWindowCornerRadius);
     (void)maximized;
     (void)inner;
     (void)innerRadius;
@@ -292,29 +327,31 @@ void draw_window_title(ui::Canvas& canvas, const std::WindowInfo& window, const 
     const Rect inner = frame.inset(kBorder);
     const int innerRadius = kWindowCornerRadius - kBorder;
 
-    // The app's icon and name.
+    // The app's mark (its icon on a soft accent tile) and name.
     const int tint = focused ? 0 : 1;
     const int icon = title_icon_index(window.title);
+    const Rect mark = { frame.x + kAppMarkX, frame.y + (kTitleBarHeight - kAppMarkSize) / 2, kAppMarkSize, kAppMarkSize };
+    canvas.fill_rounded(mark, kAppMarkRadius, t.appMark);
     if (controls && controls->apps[icon][tint].valid()) {
-        canvas.image(controls->apps[icon][tint],
-                     ui::Point { frame.x + kTitleIconX, frame.y + (kTitleBarHeight - kTitleIconSize) / 2 });
+        canvas.image(controls->apps[icon][tint], ui::Point { mark.x + (kAppMarkSize - kTitleIconSize) / 2,
+                                                             mark.y + (kAppMarkSize - kTitleIconSize) / 2 });
     }
     const char* title = window.title[0] ? window.title : "Window";
     const int controlsLeft = window_control_rect(window, kControlMinimize).x;
     canvas.text({ frame.x + kTitleTextX, frame.y, controlsLeft - frame.x - kTitleTextX - 8, kTitleBarHeight }, title,
-                t.fontMedium(), focused ? t.text : t.textUnfocused, ui::AlignLeft | ui::AlignMiddle);
+                t.fontTitle(), focused ? t.text : t.textUnfocused, ui::AlignLeft | ui::AlignMiddle);
 
     // Minimize, maximize (restore when maximized), close.
     for (int control = kControlClose; control <= kControlMinimize; ++control) {
         const Rect button = window_control_rect(window, control);
         const bool hovered = gWindowHover.windowId == window.id && gWindowHover.control == control;
-        int glyphTint = tint;
+        int glyphTint = 0;
         if (hovered && control == kControlClose) {
-            fill_close_hover(canvas, button, inner, innerRadius, t.danger);
+            fill_close_hover(canvas, button, inner, innerRadius, t.closeHover);
             glyphTint = 2;
         } else if (hovered) {
-            canvas.fill(button, t.faceHover);
-            glyphTint = 0;
+            canvas.fill(button, t.controlHover);
+            glyphTint = 1;
         }
         const int glyph = control == kControlMaximize && maximized ? kControlRestore : control;
         if (controls && controls->glyphs[glyph][glyphTint].valid()) {
@@ -354,7 +391,7 @@ void blit_window_surface(ui::Canvas& canvas, const std::WindowInfo& window, cons
     }
 
     const int bandRows = bandStart - destY;
-    if (innerRadius <= 0 || bandRows >= copyHeight) {
+    if (innerRadius <= 0 || bandRows >= copyHeight || is_fullscreen(window)) {
         canvas.copy(src, sourcePitch, { 0, 0, copyWidth, copyHeight }, { destX, destY }, true);
         return;
     }

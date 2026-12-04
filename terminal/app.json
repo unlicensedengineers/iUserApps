@@ -1,0 +1,15 @@
+// The Terminal bundle, /Apps/Terminal (plans/layout.md). JSON with comments.
+{
+	"name": "Terminal",
+	"description": {
+		"default": "A terminal running bash",
+		"fr-FR": "Un terminal avec bash",
+	},
+	"launch": "terminal.app",   // relative to this file's folder
+	"icon": "terminal.svg",
+	"keywords": ["shell", "bash", "console", "command", "cli"],
+	"extra": {
+		"window": "Terminal",   // its windows' title: the taskbar finds them by it
+		"note": "bash",
+	},
+}

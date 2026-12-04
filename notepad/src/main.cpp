@@ -8,6 +8,9 @@
 // text). Closing with changes not saved asks first.
 
 #include <cstdint.hpp>
+#include <instantos/paths.h>
+#include <instantos/settings.h>
+#include <stdlib.h>
 #include <cstring.hpp>
 #include <fcntl.h>
 #include <memory.hpp>
@@ -18,7 +21,7 @@ namespace {
 
 constexpr std::uint64_t kFail = static_cast<std::uint64_t>(-1);
 constexpr std::uint64_t kMaxFile = 32ull << 20;   // what Notepad opens at most
-constexpr int kButton = 28;
+constexpr int kButton = 32;
 constexpr int kSearchWidth = 220;
 constexpr int kIconSize = 16;
 
@@ -71,7 +74,7 @@ bool is_folder(const char* path) {
 }
 
 bool load_icon(ui::Image& image, const char* name, int size, ui::Color color) {
-    char path[64] = "/bin/icons/";
+    char path[96] = INSTANTOS_ICONS_DIR;
     append_text(path, sizeof(path), name);
     append_text(path, sizeof(path), ".svg");
     if (!image.load_svg(path, size, size)) {
@@ -177,37 +180,44 @@ class Notepad : public ui::Window {
     ui::FileDialog::Mode dialogMode_ = ui::FileDialog::Mode::Open;
     int matches_ = 0;
 
-    void on_create() override {
+    void load_icons() {
         const ui::Theme& t = ui::theme();
-        const ui::Size size = client_size();
         load_icon(newIcon_, "file-plus", kIconSize, t.text);
         load_icon(openIcon_, "folder-open", kIconSize, t.text);
         load_icon(saveIcon_, "save", kIconSize, t.text);
-        load_icon(searchIcon_, "search", 14, t.textDisabled);
+        load_icon(searchIcon_, "search", kIconSize, t.textDim);
+    }
+
+    void on_theme_changed() override { load_icons(); }
+
+    void on_create() override {
+        const ui::Theme& t = ui::theme();
+        const ui::Size size = client_size();
+        load_icons();
 
         toolbar_.set_bounds({ 0, 0, size.width, t.toolbarHeight }).set_dock(ui::Dock::Top);
         const int y = (t.toolbarHeight - kButton) / 2;
         new_.set_icon(&newIcon_).set_flat(true).set_bounds({ 12, y, kButton, kButton });
-        open_.set_icon(&openIcon_).set_flat(true).set_bounds({ 12 + kButton + 6, y, kButton, kButton });
-        save_.set_icon(&saveIcon_).set_flat(true).set_bounds({ 12 + 2 * (kButton + 6), y, kButton, kButton });
+        open_.set_icon(&openIcon_).set_flat(true).set_bounds({ 12 + kButton + 4, y, kButton, kButton });
+        save_.set_icon(&saveIcon_).set_flat(true).set_bounds({ 12 + 2 * (kButton + 4), y, kButton, kButton });
         const int nameX = 12 + 3 * (kButton + 6) + 10;
         name_.set_font(&t.fontMedium())
             .set_bounds({ nameX, y, size.width - nameX - kSearchWidth - 24, kButton })
             .set_anchor(ui::AnchorLeft | ui::AnchorTop | ui::AnchorRight);
-        search_.set_icon(&searchIcon_).set_placeholder("Find")
+        search_.set_icon(&searchIcon_).set_placeholder("Find").set_filled(true)
             .set_bounds({ size.width - kSearchWidth - 12, y, kSearchWidth, kButton })
             .set_anchor(ui::AnchorTop | ui::AnchorRight);
         toolbarLine_.set_bounds({ 0, 0, size.width, 1 }).set_dock(ui::Dock::Top);
-        toolbarLine_.set_background(t.divider);
+        toolbarLine_.set_background(&ui::Theme::divider);
 
         statusBar_.set_bounds({ 0, 0, size.width, t.statusHeight - 1 }).set_dock(ui::Dock::Bottom);
-        position_.set_font(&t.fontSmall()).set_color(t.textDim)
+        position_.set_font(&t.fontSmall()).set_color(&ui::Theme::textDim)
             .set_bounds({ 18, 0, 200, t.statusHeight - 1 });
-        info_.set_font(&t.fontSmall()).set_color(t.textDim).set_align(ui::AlignRight | ui::AlignMiddle)
+        info_.set_font(&t.fontSmall()).set_color(&ui::Theme::textDim).set_align(ui::AlignRight | ui::AlignMiddle)
             .set_bounds({ 220, 0, size.width - 238, t.statusHeight - 1 })
             .set_anchor(ui::AnchorLeft | ui::AnchorTop | ui::AnchorRight);
         statusLine_.set_bounds({ 0, 0, size.width, 1 }).set_dock(ui::Dock::Bottom);
-        statusLine_.set_background(t.divider);
+        statusLine_.set_background(&ui::Theme::divider);
 
         editor_.set_dock(ui::Dock::Fill);
 
@@ -316,6 +326,21 @@ class Notepad : public ui::Window {
         update_status();
     }
 
+    // The start menu's Recent (settings-manager's recent.files).
+    // Under the account it runs as (USER, set by runas): user.NAME.recent.files.
+    static void remember(const char* path) {
+        if (path[0] != '/') return;
+        char key[96] = {};
+        const char* user = getenv("USER");
+        if (user && user[0] && std::strcmp(user, "root") != 0) {
+            copy_text(key, sizeof(key), "user.");
+            append_text(key, sizeof(key), user);
+            append_text(key, sizeof(key), ".");
+        }
+        append_text(key, sizeof(key), "recent.files");
+        is_push(key, path, 20);
+    }
+
     // Opens `path`; `orNew`: a file that does not exist starts empty under
     // that name (notepad FILE).
     void open_path(const char* path, bool orNew) {
@@ -359,6 +384,7 @@ class Notepad : public ui::Window {
         editor_.set_language(ui::language_for(path, data, length));
         std::free(data);
         copy_text(path_, sizeof(path_), path);
+        remember(path_);
         note_[0] = '\0';
         refresh_matches();
         update_name();
@@ -393,6 +419,7 @@ class Notepad : public ui::Window {
         }
         const bool renamed = std::strcmp(path, path_) != 0;
         copy_text(path_, sizeof(path_), path);
+        remember(path_);
         if (renamed) {
             editor_.set_language(ui::language_for(path_, editor_.text(), editor_.length()));
         }
@@ -534,17 +561,17 @@ class Notepad : public ui::Window {
         char right[192] = {};
         if (note_[0]) {
             append_text(right, sizeof(right), note_);
-            append_text(right, sizeof(right), "  -  ");
+            append_text(right, sizeof(right), " \xC2\xB7 ");
         }
         if (search_.text()[0] != '\0') {
             append_int(right, sizeof(right), static_cast<std::uint64_t>(matches_));
-            append_text(right, sizeof(right), matches_ == 1 ? " match  -  " : " matches  -  ");
+            append_text(right, sizeof(right), matches_ == 1 ? " match \xC2\xB7 " : " matches \xC2\xB7 ");
         }
         append_int(right, sizeof(right), static_cast<std::uint64_t>(editor_.line_count()));
-        append_text(right, sizeof(right), editor_.line_count() == 1 ? " line  -  " : " lines  -  ");
+        append_text(right, sizeof(right), editor_.line_count() == 1 ? " line \xC2\xB7 " : " lines \xC2\xB7 ");
         append_text(right, sizeof(right), ui::language_name(editor_.language()));
-        append_text(right, sizeof(right), editor_.use_tabs() ? "  -  Tabs" : "  -  Spaces: 4");
-        append_text(right, sizeof(right), editor_.crlf() ? "  -  CRLF" : "  -  LF");
+        append_text(right, sizeof(right), editor_.use_tabs() ? " \xC2\xB7 Tabs" : " \xC2\xB7 Spaces: 4");
+        append_text(right, sizeof(right), editor_.crlf() ? " \xC2\xB7 CRLF" : " \xC2\xB7 LF");
         info_.set_text(right);
     }
 };

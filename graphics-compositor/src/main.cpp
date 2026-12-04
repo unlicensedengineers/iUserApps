@@ -25,8 +25,58 @@ public:
 
         initializePointerState();
         initializeAssets();
+        // The boot screen the kernel left on the framebuffer: the first
+        // frames fade from it.
+        {
+            const int w = static_cast<int>(fbInfo.width), h = static_cast<int>(fbInfo.height);
+            auto* picture = new (std::nothrow) std::uint32_t[static_cast<std::size_t>(w) * h];
+            if (picture) {
+                for (int y = 0; y < h; ++y) {
+                    std::memcpy(picture + static_cast<std::size_t>(y) * w,
+                                framebuffer.pixels + static_cast<std::size_t>(y) * framebuffer.pitch,
+                                static_cast<std::size_t>(w) * 4);
+                }
+            }
+            motion_boot_fade(picture, w, h);
+        }
+        // login starts us with --greeter: the sign-in and lock screens.
+        bool greeter = false;
+        for (int i = 1; i < argc; ++i) {
+            if (argv[i] && std::strcmp(argv[i], "--greeter") == 0) greeter = true;
+        }
+        greeter_start(greeter, fbInfo.width, fbInfo.height);
+        if (greeter_take_wallpaper()) {
+            followSessionTheme();
+            load_session_background(&background, fbInfo.width, fbInfo.height);
+        }
+        readThemeKey(shownThemeKey, sizeof(shownThemeKey));
+        start_greeter_ticker(queue);
+        start_settings_watch(queue);
+        // A closing window's or popup's picture: the last frame (the GL
+        // backend draws them from its textures instead).
+        if (!backend->drawsScene()) {
+            motion_set_capture(
+                [](const Rect& rect, std::uint32_t* out, void* context) {
+                    const ui::Canvas* scene = static_cast<GraphicsCompositor*>(context)->sceneBuffer;
+                    if (!scene) return false;
+                    const Rect area = rect.intersect({ 0, 0, scene->width(), scene->height() });
+                    for (int y = 0; y < rect.height; ++y) {
+                        for (int x = 0; x < rect.width; ++x) {
+                            const int sx = rect.x + x, sy = rect.y + y;
+                            out[static_cast<std::size_t>(y) * rect.width + x] =
+                                area.contains(sx, sy) ? scene->pixels()[static_cast<std::size_t>(sy) * scene->pitch() + sx]
+                                                      : 0xff000000u;
+                        }
+                    }
+                    return true;
+                },
+                this);
+        }
+        motion_start_ticker(queue);
+        screenshot_init(fbInfo.width, fbInfo.height);
         renderInitialScene();
         start_network_watch(queue);
+        start_sound_watch(queue);
         write_str("[graphics.compositor] ready\n");
         eventLoop();
         return 1;
@@ -49,7 +99,12 @@ private:
     std::WindowInfo windowSnapshot[kMaxWindows] = {};
     std::uint64_t windowSnapshotCount = 0;
     bool windowSnapshotReady = false;
-    bool shownNetworkOnline = false;
+    std::uint64_t shownNetworkKey = 0;
+    std::uint32_t shownSoundGeneration = 0;
+    std::uint64_t shownStartGeneration = 0;
+    std::uint64_t shownGreeterGeneration = 0;
+    std::int32_t shownSettingsSequence = -1;
+    char shownThemeKey[48] = {};   // the account's theme.mode/theme.accent as last seen
     PointerRoute pointerRoute = {};
 
     bool initializeService() {
@@ -145,6 +200,7 @@ private:
     void eventLoop() {
         for (;;) {
             runOnce();
+            motion_end_pass();
             backend->commit();
         }
     }
@@ -164,9 +220,55 @@ private:
         }
 
         drainMessages(&fullSceneDirty, &windowDirty);
-        if (gNetworkOnline != shownNetworkOnline) {
-            shownNetworkOnline = gNetworkOnline;
+        const std::uint64_t networkKey = (gNetworkOnline ? 1u : 0u) | (gNetworkLinkUp ? 2u : 0u) |
+                                         (gNetworkPresent ? 4u : 0u) | (static_cast<std::uint64_t>(gNetworkAddress) << 8);
+        if (networkKey != shownNetworkKey) {
+            shownNetworkKey = networkKey;
             fullSceneDirty = true;
+        }
+        // The sound changed (the watch thread, a key, the popup): the tray
+        // and the popup.
+        if (sound_generation() != shownSoundGeneration) {
+            shownSoundGeneration = sound_generation();
+            const TaskbarLayout layout = taskbar_layout(fbInfo.width, fbInfo.height, windowSnapshot, windowSnapshotCount);
+            windowDirty = windowDirty.unite(layout.bar).unite(sound_popup_layout(layout).card);
+        }
+        if (clipboard_popup_open()) {
+            const TaskbarLayout layout = taskbar_layout(fbInfo.width, fbInfo.height, windowSnapshot, windowSnapshotCount);
+            clipboard_refresh(layout, fbInfo.width, fbInfo.height, &windowDirty);
+        }
+        // The sign-in or lock screen changed (or someone signed in or out).
+        greeter_tick();
+        if (greeter_take_wallpaper()) {
+            // Someone signed in or out: their theme, then their wallpaper
+            // (the theme's own is drawn in its mode).
+            followSessionTheme();
+            readThemeKey(shownThemeKey, sizeof(shownThemeKey));
+            load_session_background(&background, fbInfo.width, fbInfo.height);
+            fullSceneDirty = true;
+        }
+        // Settings › Colors switched light/dark or the accent: theme.mode or
+        // theme.accent moved.
+        if (is_sequence() != shownSettingsSequence) {
+            shownSettingsSequence = is_sequence();
+            char key[sizeof(shownThemeKey)];
+            readThemeKey(key, sizeof(key));
+            if (std::strcmp(key, shownThemeKey) != 0) {
+                std::memcpy(shownThemeKey, key, sizeof(shownThemeKey));
+                followSessionTheme();
+                load_session_background(&background, fbInfo.width, fbInfo.height);
+                fullSceneDirty = true;
+            }
+        }
+        if (greeter_generation() != shownGreeterGeneration) {
+            shownGreeterGeneration = greeter_generation();
+            fullSceneDirty = true;
+        }
+        // The start menu opened, closed or changed: it and the start button.
+        if (start_menu_generation() != shownStartGeneration) {
+            shownStartGeneration = start_menu_generation();
+            const TaskbarLayout layout = taskbar_layout(fbInfo.width, fbInfo.height, windowSnapshot, windowSnapshotCount);
+            windowDirty = windowDirty.unite(layout.bar).unite(start_menu_rect(layout, fbInfo.width, fbInfo.height));
         }
 
         if (pumpSurfaceUpdatesOnce()) {
@@ -181,6 +283,23 @@ private:
         // swapping buffers blinked).
         if (pumpSurfaceUpdatesOnce()) {
             surfaceDirty = true;
+        }
+
+        // Motion: what opened, closed, was minimized or restored since the
+        // last pass (a closing thing's picture comes from the last frame, so
+        // before drawing), and what moves now.
+        motion_track_windows(windowSnapshot, windowSnapshotCount, gSurfaceCache);
+        {
+            const TaskbarLayout layout = taskbar_layout(fbInfo.width, fbInfo.height, windowSnapshot, windowSnapshotCount);
+            const ui::Theme& t = ui::theme();
+            motion_track_popup(MotionPopup::Start, start_menu_open(), start_menu_rect(layout, fbInfo.width, fbInfo.height),
+                               t.windowRadius);
+            motion_track_popup(MotionPopup::Clipboard, clipboard_popup_open(),
+                               clipboard_popup_rect(layout, fbInfo.width, fbInfo.height), t.cardRadius);
+            motion_track_popup(MotionPopup::Sound, gSoundPopup, sound_popup_layout(layout).card, t.cardRadius);
+        }
+        if (motion_active()) {
+            windowDirty = windowDirty.unite(motion_dirty());
         }
 
         if (fullSceneDirty) {
@@ -198,6 +317,55 @@ private:
         }
     }
 
+    // The signed-in account's theme keys as one string,
+    // "mode/accent" (theme.mode, theme.accent; either may be empty).
+    static void readThemeKey(char* out, std::size_t size) {
+        char key[96];
+        char accent[24] = {};
+        user_key(key, sizeof(key), "theme.mode");
+        out[0] = '\0';
+        if (is_get(key, out, size) < 0) out[0] = '\0';
+        out[size - 1] = '\0';
+        user_key(key, sizeof(key), "theme.accent");
+        if (is_get(key, accent, sizeof(accent)) < 0) accent[0] = '\0';
+        accent[sizeof(accent) - 1] = '\0';
+        std::size_t n = std::strlen(out);
+        if (n + 1 < size) out[n++] = '/';
+        for (std::size_t i = 0; accent[i] && n + 1 < size; ++i) out[n++] = accent[i];
+        out[n] = '\0';
+    }
+
+    // Reads the on-screen account's theme (its ~/.config/theme.json) again;
+    // when it changed, the desktop's icons are made again and every window
+    // is told (ThemeChanged: the UI library reads its own user's file).
+    void followSessionTheme() {
+        if (!ui::reload_theme(session_home())) return;
+        taskbar.load();
+        windowControls.load();
+        start_menu_theme_changed();
+        clipboard_theme_changed();
+        greeter_theme_changed();
+        std::WindowInfo windows[kMaxWindows] = {};
+        const std::uint64_t count = fetch_windows(windows, kMaxWindows);
+        std::Event event = {};
+        event.type = std::EventType::Window;
+        event.window.action = std::WindowEventAction::ThemeChanged;
+        std::uint64_t told = 0;
+        for (std::uint64_t i = 0; i < count && i < kMaxWindows; ++i) {
+            event.window.windowId = static_cast<std::uint32_t>(windows[i].id);
+            if (std::window_post_event(windows[i].id, &event) == 0) ++told;
+        }
+        write_str("[graphics.compositor] theme: ");
+        write_str(ui::theme().name());
+        write_str(" ");
+        write_str(ui::theme().mode());
+        write_str(" ");
+        write_str(ui::theme().accent_id());
+        write_str(", told ");
+        write_u64(told);
+        write_str(" windows\n");
+    }
+
     static bool sameWindow(const std::WindowInfo& a, const std::WindowInfo& b) {
         return a.id == b.id &&
                a.ownerPID == b.ownerPID &&
@@ -212,9 +380,40 @@ private:
                std::strncmp(a.title, b.title, sizeof(a.title)) == 0;
     }
 
+    // A program asked for fullscreen (or to leave it): its content goes over
+    // the whole screen, the frame just off it (the content starts kBorder
+    // right of x and kTitleBarHeight below y), or back. True if any changed.
+    bool applyFullscreenRequests(const std::WindowInfo* windows, std::uint64_t count) {
+        bool changed = false;
+        for (std::uint64_t i = 0; i < count; ++i) {
+            const std::WindowInfo& window = windows[i];
+            const bool wants = (window.state & std::WindowStateWantsFullscreen) != 0;
+            const bool is = is_fullscreen(window);
+            if (wants == is || (window.state & std::WindowStateClosed) != 0) {
+                continue;
+            }
+            const std::uint64_t result = wants
+                ? std::compositor_control_window(window.id, std::WindowControlAction::Fullscreen, -kBorder,
+                                                 -kTitleBarHeight, static_cast<std::int32_t>(fbInfo.width),
+                                                 static_cast<std::int32_t>(fbInfo.height))
+                : std::compositor_control_window(window.id, std::WindowControlAction::ExitFullscreen);
+            if (result != fail) {
+                changed = true;
+                gSoundPopup = false;   // under the window otherwise
+                write_str(wants ? "[graphics.compositor] fullscreen window id=" : "[graphics.compositor] windowed again id=");
+                write_u64(window.id);
+                write_str("\n");
+            }
+        }
+        return changed;
+    }
+
     bool updateWindowSnapshot() {
         std::WindowInfo current[kMaxWindows] = {};
-        const std::uint64_t count = fetch_windows(current, kMaxWindows);
+        std::uint64_t count = fetch_windows(current, kMaxWindows);
+        if (applyFullscreenRequests(current, count)) {
+            count = fetch_windows(current, kMaxWindows);
+        }
         bool changed = !windowSnapshotReady || count != windowSnapshotCount;
 
         if (!changed) {
@@ -242,6 +441,9 @@ private:
     // A new window whose frame would reach under the taskbar moves up, and
     // shrinks if it is taller than the work area.
     void keepAboveTaskbar(std::WindowInfo* window) {
+        if (is_fullscreen(*window)) {
+            return;
+        }
         const int bottom = work_area_bottom(fbInfo.height);
         if (window->y + frame_height(*window) <= bottom) {
             return;
@@ -326,12 +528,113 @@ private:
             return;
         }
 
+        // The sign-in and lock screens take every key (and Super+L locks).
+        {
+            Rect greeterDirty = { 0, 0, 0, 0 };
+            if (greeter_key(event, &greeterDirty)) {
+                *fullSceneDirty = true;
+                return;
+            }
+        }
+        if (screenshot_key(event, &GraphicsCompositor::captureScreen, this, fullSceneDirty)) {
+            return;   // PrintScreen, or any key while an area is being selected
+        }
+        if (!clipboard_popup_open()) {
+            const TaskbarLayout layout = taskbar_layout(fbInfo.width, fbInfo.height, windowSnapshot, windowSnapshotCount);
+            Rect startDirty = { 0, 0, 0, 0 };
+            if (start_key(event, layout, fbInfo.width, fbInfo.height, &startDirty)) {
+                *windowDirty = windowDirty->unite(startDirty).unite(layout.bar);
+                return;   // a tap of Super, Ctrl+Esc, or any key while the menu is open
+            }
+        }
+        {
+            const TaskbarLayout layout = taskbar_layout(fbInfo.width, fbInfo.height, windowSnapshot, windowSnapshotCount);
+            Rect clipDirty = { 0, 0, 0, 0 };
+            if (clipboard_key(event, layout, fbInfo.width, fbInfo.height, &clipDirty)) {
+                *windowDirty = windowDirty->unite(clipDirty);
+                if (clipboard_take_paste()) {
+                    pasteIntoFocusedWindow();
+                }
+                return;   // Super+V, or any key while the history is open
+            }
+        }
+        {
+            const TaskbarLayout layout = taskbar_layout(fbInfo.width, fbInfo.height, windowSnapshot, windowSnapshotCount);
+            Rect soundDirty = { 0, 0, 0, 0 };
+            if (sound_key(event, layout, &soundDirty)) {
+                *windowDirty = windowDirty->unite(soundDirty);
+                return;   // a volume key, whatever has the focus, or Escape on the tray popup
+            }
+        }
         if (event.type == std::EventType::Key && event.key.action == std::KeyEventAction::Press) {
             handleKeyPress(event);
         }
     }
 
     void handlePointerEventMessage(const std::Event& event, bool* fullSceneDirty, Rect* windowDirty) {
+        // The sign-in and lock screens: the pointer is theirs.
+        if (greeter_active()) {
+            const CursorState previousCursor = cursor;
+            move_cursor(framebuffer, &cursor, event.pointer.x, event.pointer.y);
+            Rect greeterDirty = { 0, 0, 0, 0 };
+            const std::uint64_t before = greeter_generation();
+            greeter_pointer(event, pointerButtons, &greeterDirty);
+            pointerButtons = event.pointer.buttons;
+            if (greeter_generation() != before) {
+                *fullSceneDirty = true;
+            } else if (previousCursor.x != cursor.x || previousCursor.y != cursor.y) {
+                backend->presentCursorMove(*sceneBuffer, previousCursor, cursor, cursorImage);
+            }
+            return;
+        }
+        // Selecting a screenshot's area: the pointer is the selection's alone.
+        if (screenshot_selecting()) {
+            const CursorState previousCursor = cursor;
+            move_cursor(framebuffer, &cursor, event.pointer.x, event.pointer.y);
+            Rect selectionDirty = { 0, 0, 0, 0 };
+            screenshot_pointer(event, pointerButtons, &selectionDirty, fullSceneDirty);
+            pointerButtons = event.pointer.buttons;
+            *windowDirty = windowDirty->unite(selectionDirty);
+            // Also when the selection is about to be repainted, which would
+            // not clear the pointer from its old place.
+            if (!*fullSceneDirty && (previousCursor.x != cursor.x || previousCursor.y != cursor.y)) {
+                backend->presentCursorMove(*sceneBuffer, previousCursor, cursor, cursorImage);
+            }
+            return;
+        }
+        // The clipboard's history: the pointer is its alone while it is open.
+        if (clipboard_popup_open()) {
+            const CursorState previousCursor = cursor;
+            move_cursor(framebuffer, &cursor, event.pointer.x, event.pointer.y);
+            const TaskbarLayout layout = taskbar_layout(fbInfo.width, fbInfo.height, windowSnapshot, windowSnapshotCount);
+            Rect clipDirty = { 0, 0, 0, 0 };
+            clipboard_pointer(event, pointerButtons, layout, fbInfo.width, fbInfo.height, &clipDirty);
+            pointerButtons = event.pointer.buttons;
+            *windowDirty = windowDirty->unite(clipDirty);
+            if (clipboard_take_paste()) {
+                pasteIntoFocusedWindow();
+            }
+            if (!*fullSceneDirty && (previousCursor.x != cursor.x || previousCursor.y != cursor.y)) {
+                backend->presentCursorMove(*sceneBuffer, previousCursor, cursor, cursorImage);
+            }
+            return;
+        }
+        // The start menu: the pointer over it (and a press anywhere) is its.
+        if (start_menu_open()) {
+            const CursorState previousCursor = cursor;
+            const TaskbarLayout layout = taskbar_layout(fbInfo.width, fbInfo.height, windowSnapshot, windowSnapshotCount);
+            Rect startDirty = { 0, 0, 0, 0 };
+            if (start_pointer(event, pointerButtons, layout, fbInfo.width, fbInfo.height, &startDirty)) {
+                move_cursor(framebuffer, &cursor, event.pointer.x, event.pointer.y);
+                pointerButtons = event.pointer.buttons;
+                *windowDirty = windowDirty->unite(startDirty).unite(layout.bar);
+                if (!*fullSceneDirty && (previousCursor.x != cursor.x || previousCursor.y != cursor.y)) {
+                    backend->presentCursorMove(*sceneBuffer, previousCursor, cursor, cursorImage);
+                }
+                return;
+            }
+            *windowDirty = windowDirty->unite(startDirty).unite(layout.bar);
+        }
         // Before our own handling, which may start a drag from this press.
         route_pointer_to_window(event, windowSnapshot, windowSnapshotCount, fbInfo.width, fbInfo.height, drag, &pointerRoute);
         const CursorState previousCursor = cursor;
@@ -346,7 +649,68 @@ private:
         }
     }
 
+    // The screen as shown, without the pointer, for a screenshot.
+    static bool captureScreen(std::uint32_t* out, void* context) {
+        auto* self = static_cast<GraphicsCompositor*>(context);
+#ifdef INSTANTOS_COMPOSITOR_GL
+        if (self->backend->kind() == CompositorBackendKind::Gl) {
+            return gl_backend_capture(out);
+        }
+#endif
+        if (self->backend->drawsScene() || !self->sceneBuffer || !self->sceneBuffer->pixels()) {
+            return false;
+        }
+        const ui::Canvas& scene = *self->sceneBuffer;
+        const std::uint32_t width = self->fbInfo.width;
+        for (std::uint32_t y = 0; y < self->fbInfo.height; ++y) {
+            std::memcpy(out + static_cast<std::size_t>(y) * width,
+                        scene.pixels() + static_cast<std::size_t>(y) * scene.pitch(), width * 4);
+        }
+        return true;
+    }
+
+    // An entry of the clipboard's history was chosen: the focused window gets
+    // Ctrl+V, as if typed (left Ctrl down, V, both up), and pastes it.
+    void pasteIntoFocusedWindow() {
+        std::uint64_t target = 0;
+        for (std::uint64_t i = 0; i < windowSnapshotCount; ++i) {
+            const std::WindowInfo& w = windowSnapshot[i];
+            if ((w.state & std::WindowStateFocused) != 0 &&
+                (w.state & (std::WindowStateMinimized | std::WindowStateClosed)) == 0) {
+                target = w.id;
+            }
+        }
+        if (target == 0) {
+            write_str("[graphics.compositor] clipboard: no window to paste into\n");
+            return;
+        }
+        auto key = [&](std::uint16_t code, std::KeyEventAction action, std::uint16_t mods) {
+            std::Event event = {};
+            event.type = std::EventType::Key;
+            event.key.action = action;
+            event.key.keycode = code;
+            event.key.modifiers = mods;
+            std::window_post_event(target, &event);
+        };
+        key(std::KeyLeftControl, std::KeyEventAction::Press, std::KeyModifierControl);
+        key(std::KeyV, std::KeyEventAction::Press, std::KeyModifierControl);
+        key(std::KeyV, std::KeyEventAction::Release, std::KeyModifierControl);
+        key(std::KeyLeftControl, std::KeyEventAction::Release, 0);
+        write_str("[graphics.compositor] clipboard: pasted into window id=");
+        write_u64(target);
+        write_str("\n");
+    }
+
     void handleKeyPress(const std::Event& event) {
+        // Ctrl+Shift+Esc: the Task Manager, as on Windows.
+        const std::uint16_t mods = event.key.modifiers;
+        if (event.key.keycode == std::KeyEscape && (mods & std::KeyModifierControl) &&
+            (mods & std::KeyModifierShift)) {
+            if (!launch_task_manager()) {
+                write_str("[graphics.compositor] FAIL spawn task manager\n");
+            }
+            return;
+        }
         const bool superPressed = (event.key.modifiers & std::KeyModifierSuper) != 0;
         if (!superPressed) {
             return;
@@ -419,6 +783,7 @@ private:
         updateWindowSnapshot();
         if (!backend->drawsScene()) {
             redraw_scene(*sceneBuffer, windowSnapshot, windowSnapshotCount, gSurfaceCache, &background, &taskbar, &windowControls);
+            draw_screenshot_overlay(*sceneBuffer, { 0, 0, static_cast<int>(fbInfo.width), static_cast<int>(fbInfo.height) });
         }
         clear_surface_dirty_flags(gSurfaceCache);
         backend->presentFull(*sceneBuffer, cursor, cursorImage);
@@ -434,6 +799,7 @@ private:
 
         if (!backend->drawsScene()) {
             redraw_scene_rect(*sceneBuffer, windowSnapshot, windowSnapshotCount, gSurfaceCache, &background, windowDirty, &taskbar, &windowControls);
+            draw_screenshot_overlay(*sceneBuffer, windowDirty);
         }
         backend->presentRect(*sceneBuffer, windowDirty, cursor, cursorImage);
         ++gTiming.frames;

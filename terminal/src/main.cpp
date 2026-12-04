@@ -11,10 +11,14 @@
 //     master fd, where the kernel line discipline cooks them for the shell.
 //   * A resize recomputes the grid and tells the shell (TIOCSWINSZ).
 
+#include <stdlib.h>
 #include <cstdint.hpp>
 #include <cstring.hpp>
 #include <fcntl.h>
+#include <instantos/paths.h>
 #include <syscall.hpp>
+#include <ui/clipboard.hpp>
+#include <ui/theme.hpp>
 #include <ui/window.hpp>
 
 namespace {
@@ -23,22 +27,60 @@ constexpr int kCursorBlinkMs = 500;
 constexpr int kPaddingX = 12;
 constexpr int kPaddingY = 12;
 constexpr std::uint32_t kFontPixelHeight = 15;
-constexpr char kFontPath[] = "/bin/JetBrainsMono-Regular.ttf";
+constexpr char kFontPath[] = INSTANTOS_FONTS_DIR "JetBrainsMono-Regular.ttf";
 
 constexpr std::uint32_t kMaxRows = 120;
 constexpr std::uint32_t kMaxCols = 300;
 
-constexpr ui::Color kColorBackground = ui::rgb(0x091218);
-constexpr ui::Color kColorDefaultFg = ui::rgb(0xd7f2e6);
-constexpr ui::Color kColorCursor = ui::rgb(0xf2c14e);
-
-// The 8 ANSI base colors and their bright variants.
-constexpr ui::Color kAnsiColors[16] = {
-    ui::rgb(0x101010), ui::rgb(0xcc5555), ui::rgb(0x66bb66), ui::rgb(0xcccc66),
-    ui::rgb(0x5588cc), ui::rgb(0xbb66bb), ui::rgb(0x66bbbb), ui::rgb(0xd7f2e6),
-    ui::rgb(0x505050), ui::rgb(0xef798a), ui::rgb(0x85d39a), ui::rgb(0xf2c14e),
-    ui::rgb(0x3ba4d8), ui::rgb(0xc98ad8), ui::rgb(0x66cccc), ui::rgb(0xffffff),
+// The terminal's colours are the theme's ("terminal/bg", "terminal/fg",
+// "terminal/cursor", "terminal/0".."terminal/15": the 8 ANSI colours and
+// their bright variants), so a light theme gets a light terminal.
+struct TermColors {
+    ui::Color background;
+    ui::Color foreground;
+    ui::Color cursor;
+    ui::Color selection;   // behind selected cells
+    ui::Color ansi[16];
 };
+
+TermColors make_palette() {
+    {
+        const ui::Theme& t = ui::theme();
+        TermColors c = {};
+        c.background = t.color("terminal/bg", t.window);
+        c.foreground = t.color("terminal/fg", t.text);
+        c.cursor = t.color("terminal/cursor", t.accent);
+        c.selection = t.color("terminal/selection", t.selection);
+        static const ui::Color kFallback[16] = {
+            ui::rgb(0x101010), ui::rgb(0xcc5555), ui::rgb(0x66bb66), ui::rgb(0xcccc66),
+            ui::rgb(0x5588cc), ui::rgb(0xbb66bb), ui::rgb(0x66bbbb), ui::rgb(0xd7f2e6),
+            ui::rgb(0x505050), ui::rgb(0xef798a), ui::rgb(0x85d39a), ui::rgb(0xf2c14e),
+            ui::rgb(0x3ba4d8), ui::rgb(0xc98ad8), ui::rgb(0x66cccc), ui::rgb(0xffffff),
+        };
+        for (int i = 0; i < 16; ++i) {
+            char name[16] = "terminal/";
+            int n = 9;
+            if (i >= 10) {
+                name[n++] = '1';
+            }
+            name[n++] = static_cast<char>('0' + i % 10);
+            name[n] = '\0';
+            c.ansi[i] = t.color(name, kFallback[i]);
+        }
+        return c;
+    }
+}
+
+TermColors gPalette = {};
+std::uint32_t gPaletteGeneration = 0;   // the theme's, when gPalette was made
+
+const TermColors& palette() {
+    if (gPaletteGeneration != ui::theme_generation()) {
+        gPaletteGeneration = ui::theme_generation();
+        gPalette = make_palette();
+    }
+    return gPalette;
+}
 
 // Encoded kernel File handle for a stdio slot: (HandleType::File << 48) | slot.
 // HandleType::File == 1 in the kernel handle enum.
@@ -52,6 +94,21 @@ struct Cell {
     ui::Color fg;
     ui::Color bg;
 };
+
+bool same_colour(ui::Color a, ui::Color b) {
+    return a.r == b.r && a.g == b.g && a.b == b.b && a.a == b.a;
+}
+
+// A colour of the old palette as the same one of the new (light/dark
+// changed); a colour it does not know stays.
+ui::Color recolour(ui::Color c, const TermColors& from, const TermColors& to) {
+    if (same_colour(c, from.background)) return to.background;
+    if (same_colour(c, from.foreground)) return to.foreground;
+    for (int i = 0; i < 16; ++i) {
+        if (same_colour(c, from.ansi[i])) return to.ansi[i];
+    }
+    return c;
+}
 
 struct VTParser {
     enum class State { Ground, Escape, CSI };
@@ -112,7 +169,10 @@ void clear_all(Terminal* t) {
     t->cursorCol = 0;
 }
 
+std::uint32_t gScrolls = 0;   // the screen moved up: a selection no longer points at its text
+
 void scroll_up(Terminal* t) {
+    ++gScrolls;
     for (std::uint32_t r = 1; r < t->rows; ++r) {
         for (std::uint32_t c = 0; c < t->cols; ++c) {
             t->grid[r - 1][c] = t->grid[r][c];
@@ -145,27 +205,27 @@ void put_char(Terminal* t, char ch) {
 
 void apply_sgr(Terminal* t, const VTParser& p) {
     if (p.paramCount == 0) {
-        t->curFg = kColorDefaultFg;
-        t->curBg = kColorBackground;
+        t->curFg = palette().foreground;
+        t->curBg = palette().background;
         return;
     }
     for (int i = 0; i < p.paramCount; ++i) {
         int code = p.params[i];
         if (code == 0) {
-            t->curFg = kColorDefaultFg;
-            t->curBg = kColorBackground;
+            t->curFg = palette().foreground;
+            t->curBg = palette().background;
         } else if (code >= 30 && code <= 37) {
-            t->curFg = kAnsiColors[code - 30];
+            t->curFg = palette().ansi[code - 30];
         } else if (code >= 90 && code <= 97) {
-            t->curFg = kAnsiColors[(code - 90) + 8];
+            t->curFg = palette().ansi[(code - 90) + 8];
         } else if (code >= 40 && code <= 47) {
-            t->curBg = kAnsiColors[code - 40];
+            t->curBg = palette().ansi[code - 40];
         } else if (code >= 100 && code <= 107) {
-            t->curBg = kAnsiColors[(code - 100) + 8];
+            t->curBg = palette().ansi[(code - 100) + 8];
         } else if (code == 39) {
-            t->curFg = kColorDefaultFg;
+            t->curFg = palette().foreground;
         } else if (code == 49) {
-            t->curBg = kColorBackground;
+            t->curBg = palette().background;
         }
     }
 }
@@ -295,7 +355,7 @@ void fit_grid(Terminal* t, ui::Size size, int cellW, int lineH) {
     // Cells that come into view for the first time start blank.
     for (std::uint32_t r = 0; r < newRows; ++r) {
         for (std::uint32_t c = (r < t->rows ? t->cols : 0); c < newCols; ++c) {
-            t->grid[r][c] = { ' ', kColorDefaultFg, kColorBackground };
+            t->grid[r][c] = { ' ', palette().foreground, palette().background };
         }
     }
     // Shrinking below the cursor scrolls the screen up so it stays in view.
@@ -414,10 +474,31 @@ const char* kShellCandidates[] = {
 // The shell's environment. Without a PATH in it bash makes its own but does not
 // export it, and programs that look themselves up in it fail: gcc could not
 // find its cc1 and cc1plus.
-const char* const kShellEnvironment[] = {
-    "PATH=/usr/local/bin:/usr/local/sbin:/usr/bin:/usr/sbin:/bin:/sbin",
-    nullptr,
-};
+// It also carries the account's HOME, USER, LOGNAME, SHELL and LANG (runas
+// sets them when the desktop starts the terminal for someone).
+const char* const* shell_environment() {
+    static char vars[5][192];
+    static const char* env[8];
+    int n = 0;
+    env[n++] = "PATH=/usr/local/bin:/usr/local/sbin:/usr/bin:/usr/sbin:/bin:/sbin";
+    const char* const names[] = { "HOME", "USER", "LOGNAME", "SHELL", "LANG" };
+    for (int i = 0; i < 5; ++i) {
+        const char* value = getenv(names[i]);
+        if (!value || !value[0]) continue;
+        std::size_t k = 0;
+        for (const char* c = names[i]; *c && k + 2 < sizeof(vars[i]); ++c) vars[i][k++] = *c;
+        vars[i][k++] = '=';
+        for (const char* c = value; *c && k + 1 < sizeof(vars[i]); ++c) vars[i][k++] = *c;
+        vars[i][k] = 0;
+        env[n++] = vars[i];
+    }
+    env[n] = nullptr;
+    return env;
+}
+
+// terminal.app -c COMMAND (the start menu's "> command"): the shell runs it,
+// then stays for more.
+char gCommand[1024] = {};
 
 std::uint64_t spawn_shell(std::Handle slaveFd) {
     // Bind the slave to stdio slots so the spawned child inherits them. The
@@ -428,8 +509,15 @@ std::uint64_t spawn_shell(std::Handle slaveFd) {
 
     std::uint64_t pid = fail;
     for (int i = 0; kShellCandidates[i] != nullptr; ++i) {
-        const char* const argv[] = { kShellCandidates[i], nullptr };
-        pid = std::spawn(kShellCandidates[i], argv, kShellEnvironment);
+        char script[sizeof(gCommand) + 32];
+        std::size_t n = 0;
+        for (const char* p = gCommand; *p && n + 1 < sizeof(gCommand); ++p) script[n++] = *p;
+        for (const char* p = "; exec "; *p; ++p) script[n++] = *p;
+        for (const char* p = kShellCandidates[i]; *p && n + 1 < sizeof(script); ++p) script[n++] = *p;
+        script[n] = '\0';
+        const char* const plain[] = { kShellCandidates[i], nullptr };
+        const char* const command[] = { kShellCandidates[i], "-c", script, nullptr };
+        pid = std::spawn(kShellCandidates[i], gCommand[0] ? command : plain, shell_environment());
         if (pid != fail) {
             break;
         }
@@ -459,14 +547,36 @@ class TerminalWindow : public ui::Window {
     int blinkTimer_ = 0;
     // Where the cursor was last painted, so moving it repaints the old row.
     std::uint32_t paintedCursorRow_ = 0;
+    // The selection, in cells: from the anchor (where the press was) to the
+    // end, either way round. A scroll of the screen ends it.
+    struct CellPos { std::uint32_t row, col; };
+    CellPos anchor_ = {}, end_ = {};
+    bool selecting_ = false;     // the left button is held
+    bool hasSelection_ = false;
+    std::uint32_t selectionScrolls_ = 0;
+
+    // Light/dark changed: the text on screen takes the new palette's colours.
+    void on_theme_changed() override {
+        const TermColors from = gPalette;
+        const TermColors& to = palette();
+        for (std::uint32_t r = 0; r < kMaxRows; ++r) {
+            for (std::uint32_t c = 0; c < kMaxCols; ++c) {
+                Cell& cell = t_->grid[r][c];
+                cell.fg = recolour(cell.fg, from, to);
+                cell.bg = recolour(cell.bg, from, to);
+            }
+        }
+        t_->curFg = recolour(t_->curFg, from, to);
+        t_->curBg = recolour(t_->curBg, from, to);
+    }
 
     void on_create() override {
         if (font_.load(kFontPath, kFontPixelHeight)) {
             cellW_ = font_.width("M");
             lineH_ = font_.line_height();
         }
-        t_->curFg = kColorDefaultFg;
-        t_->curBg = kColorBackground;
+        t_->curFg = palette().foreground;
+        t_->curBg = palette().background;
         t_->rows = 0;
         t_->cols = 0;
         fit_grid(t_, client_size(), cellW_, lineH_);
@@ -492,7 +602,7 @@ class TerminalWindow : public ui::Window {
     }
 
     void on_paint(ui::Canvas& canvas, const ui::Rect& dirty) override {
-        canvas.fill(dirty, kColorBackground);
+        canvas.fill(dirty, palette().background);
         const ui::Font& font = font_.valid() ? font_ : ui::Font::ui();
         const int ascent = font.ascent();
         int firstRow = (dirty.y - kPaddingY) / lineH_;
@@ -505,7 +615,9 @@ class TerminalWindow : public ui::Window {
             for (std::uint32_t c = 0; c < t_->cols; ++c) {
                 const Cell& cell = t_->grid[r][c];
                 const int x = kPaddingX + (int)c * cellW_;
-                if (!(cell.bg == kColorBackground)) {
+                if (selected((std::uint32_t)r, c)) {
+                    canvas.fill({ x, y, cellW_, lineH_ }, palette().selection);
+                } else if (!(cell.bg == palette().background)) {
                     canvas.fill({ x, y, cellW_, lineH_ }, cell.bg);
                 }
                 if (cell.ch != ' ' && cell.ch != 0) {
@@ -520,14 +632,14 @@ class TerminalWindow : public ui::Window {
         const int x = kPaddingX + (int)t_->cursorCol * cellW_;
         const int y = kPaddingY + (int)t_->cursorRow * lineH_;
         if (!focused()) {
-            canvas.frame({ x, y, cellW_, lineH_ }, kColorCursor);
+            canvas.frame({ x, y, cellW_, lineH_ }, palette().cursor);
         } else if (cursorShown_) {
-            canvas.fill({ x, y, cellW_, lineH_ }, kColorCursor);
+            canvas.fill({ x, y, cellW_, lineH_ }, palette().cursor);
             if (t_->cursorCol < t_->cols) {
                 const Cell& cell = t_->grid[t_->cursorRow][t_->cursorCol];
                 if (cell.ch != ' ' && cell.ch != 0) {
                     glyph[0] = cell.ch;
-                    canvas.text(x, y + ascent, glyph, font, kColorBackground);
+                    canvas.text(x, y + ascent, glyph, font, palette().background);
                 }
             }
         }
@@ -535,6 +647,18 @@ class TerminalWindow : public ui::Window {
     }
 
     bool on_key_down(const ui::KeyEvent& key) override {
+        // Copy: Ctrl+Shift+C, Ctrl+Insert (Ctrl+C stays the shell's interrupt).
+        // Paste: Ctrl+V, Ctrl+Shift+V, Shift+Insert (Super+V's history pastes
+        // with Ctrl+V too).
+        if (key.ctrl() && !key.alt() &&
+            ((key.shift() && key.key == std::KeyC) || (!key.shift() && key.key == std::KeyInsert))) {
+            copy_selection();
+            return true;
+        }
+        if (!key.alt() && ((key.ctrl() && key.key == std::KeyV) || (key.shift() && !key.ctrl() && key.key == std::KeyInsert))) {
+            paste();
+            return true;
+        }
         char seq[8];
         const int n = translate_key(key, seq);
         if (n > 0 && master_ != fail) {
@@ -567,6 +691,147 @@ class TerminalWindow : public ui::Window {
             }
             feed_bytes(t_, buf, n);
         }
+        if (hasSelection_ && gScrolls != selectionScrolls_) {
+            clear_selection();
+        }
+        restart_blink();
+        flush();
+    }
+
+    // ---- selection, copy and paste ---------------------------------------
+    CellPos cell_at(int x, int y) const {
+        int col = (x - kPaddingX) / cellW_;
+        int row = (y - kPaddingY) / lineH_;
+        if (x < kPaddingX) col = 0;
+        if (y < kPaddingY) row = 0;
+        if (col >= (int)t_->cols) col = (int)t_->cols - 1;
+        if (row >= (int)t_->rows) row = (int)t_->rows - 1;
+        return { (std::uint32_t)(row < 0 ? 0 : row), (std::uint32_t)(col < 0 ? 0 : col) };
+    }
+    void ordered(CellPos* from, CellPos* to) const {
+        const bool forward = anchor_.row < end_.row || (anchor_.row == end_.row && anchor_.col <= end_.col);
+        *from = forward ? anchor_ : end_;
+        *to = forward ? end_ : anchor_;
+    }
+    bool selected(std::uint32_t row, std::uint32_t col) const {
+        if (!hasSelection_) return false;
+        CellPos from, to;
+        ordered(&from, &to);
+        if (row < from.row || row > to.row) return false;
+        if (row == from.row && col < from.col) return false;
+        if (row == to.row && col > to.col) return false;
+        return true;
+    }
+    void touch_selection() {
+        if (!hasSelection_) return;
+        CellPos from, to;
+        ordered(&from, &to);
+        touch_rows(t_, from.row, to.row + 1);
+    }
+    void clear_selection() {
+        touch_selection();
+        hasSelection_ = false;
+        flush();
+    }
+    static bool is_word(char ch) {
+        return ch != ' ' && ch != 0 && ch != '\t' && ch != '"' && ch != '\'' && ch != '(' && ch != ')' &&
+               ch != '[' && ch != ']' && ch != '<' && ch != '>' && ch != '|' && ch != ';';
+    }
+
+    void on_mouse_down(const ui::MouseEvent& mouse) override {
+        if (mouse.button == ui::MouseRight) {
+            // As Windows Terminal: a selection is copied, else the clipboard pasted.
+            if (hasSelection_) {
+                copy_selection();
+                clear_selection();
+            } else {
+                paste();
+            }
+            return;
+        }
+        if (mouse.button != ui::MouseLeft || t_->rows == 0 || t_->cols == 0) return;
+        touch_selection();
+        const CellPos at = cell_at(mouse.x, mouse.y);
+        anchor_ = end_ = at;
+        selectionScrolls_ = gScrolls;
+        selecting_ = false;
+        if (mouse.clicks == 2) {
+            // A word: the run of word characters around the cell.
+            std::uint32_t a = at.col, b = at.col;
+            const Cell* row = t_->grid[at.row];
+            if (is_word(row[at.col].ch)) {
+                while (a > 0 && is_word(row[a - 1].ch)) --a;
+                while (b + 1 < t_->cols && is_word(row[b + 1].ch)) ++b;
+            }
+            anchor_ = { at.row, a };
+            end_ = { at.row, b };
+            hasSelection_ = true;
+        } else if (mouse.clicks >= 3) {
+            anchor_ = { at.row, 0 };
+            end_ = { at.row, t_->cols - 1 };
+            hasSelection_ = true;
+        } else {
+            hasSelection_ = false;
+            selecting_ = true;
+        }
+        touch_selection();
+        flush();
+    }
+    void on_mouse_move(const ui::MouseEvent& mouse) override {
+        if (!selecting_ || (mouse.buttons & ui::MouseLeft) == 0) return;
+        const CellPos at = cell_at(mouse.x, mouse.y);
+        if (hasSelection_ && at.row == end_.row && at.col == end_.col) return;
+        if (!hasSelection_ && at.row == anchor_.row && at.col == anchor_.col) return;
+        touch_selection();
+        end_ = at;
+        hasSelection_ = true;
+        touch_selection();
+        flush();
+    }
+    void on_mouse_up(const ui::MouseEvent& mouse) override {
+        if (mouse.button == ui::MouseLeft) selecting_ = false;
+    }
+
+    // The selected text: rows joined by newlines, each without its trailing blanks.
+    void copy_selection() {
+        if (!hasSelection_) return;
+        CellPos from, to;
+        ordered(&from, &to);
+        static char text[kMaxRows * (kMaxCols + 1) + 1];
+        std::uint64_t n = 0;
+        for (std::uint32_t r = from.row; r <= to.row && r < t_->rows; ++r) {
+            const std::uint32_t first = r == from.row ? from.col : 0;
+            const std::uint32_t last = r == to.row ? to.col : t_->cols - 1;
+            const std::uint64_t start = n;
+            for (std::uint32_t c = first; c <= last && c < t_->cols; ++c) {
+                const char ch = t_->grid[r][c].ch;
+                text[n++] = ch ? ch : ' ';
+            }
+            while (n > start && text[n - 1] == ' ') --n;
+            if (r != to.row) text[n++] = '\n';
+        }
+        ui::clipboard_set(text, n);
+    }
+
+    // The clipboard's text to the shell, as typed (a newline is Enter).
+    void paste() {
+        if (master_ == fail) return;
+        std::size_t length = 0;
+        const char* text = ui::clipboard_text(&length);
+        char chunk[256];
+        std::uint64_t n = 0;
+        for (std::size_t i = 0; i < length; ++i) {
+            char ch = text[i];
+            if (ch == '\r' && i + 1 < length && text[i + 1] == '\n') continue;
+            if (ch == '\n') ch = '\r';
+            chunk[n++] = ch;
+            if (n == sizeof(chunk)) {
+                std::write(master_, chunk, n);
+                n = 0;
+            }
+        }
+        if (n) std::write(master_, chunk, n);
+        if (hasSelection_) clear_selection();
         restart_blink();
         flush();
     }
@@ -651,6 +916,11 @@ class TerminalWindow : public ui::Window {
 
 }  // namespace
 
-int main(int, char**) {
+int main(int argc, char** argv) {
+    if (argc > 2 && std::strcmp(argv[1], "-c") == 0) {
+        std::size_t n = 0;
+        for (const char* p = argv[2]; *p && n + 1 < sizeof(gCommand); ++p) gCommand[n++] = *p;
+        gCommand[n] = '\0';
+    }
     return ui::run<TerminalWindow>({ .width = 920, .height = 560, .title = "Terminal" });
 }

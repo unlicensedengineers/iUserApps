@@ -1,0 +1,1907 @@
+// The start menu (plans/start-menu.md; Aster, Figma 01c/01d): what the start
+// button, a tap of Super or Ctrl+Esc opens. The compositor draws it, as the
+// taskbar and the tray popup, so it opens at once above every window.
+//
+// Three views on one 600 x 620 card above the taskbar's left end:
+//   Main      the search box, Pinned (a grid of the apps in /Apps and ~/Apps
+//             the default list names), "All apps", and the footer: the
+//             account, Files, Settings and the power menu.
+//   All apps  every app bundle, alphabetical, a letter heading each group.
+//   Search    typing goes to the search box from anywhere in the menu: apps
+//             (name, then app.json's "keywords"), files under the home folder
+//             (names, three levels, newest first), and "> command", which runs
+//             in a new Terminal; the left pane lists them, the right pane
+//             acts on the selected one.
+// Not yet (they wait for the settings store, a recent-files store and the
+// Settings app's index): Recent, pins that can be changed, settings results,
+// the context menus, and the motion.
+#include "common.hpp"
+
+#include <instantos/clipboard.h>
+#include <instantos/paths.h>
+#include <stdlib.h>
+#include <ui/app.hpp>
+
+// std::Stat is the kernel's; mlibc's <sys/stat.h> makes st_mtime a macro.
+#ifdef st_mtime
+#undef st_mtime
+#endif
+
+bool gStartOpen = false;
+
+namespace {
+
+constexpr int kWidth = 600;
+constexpr int kHeight = 620;
+constexpr int kMaxApps = 48;
+constexpr int kMaxPinned = 16;
+constexpr int kFooterY = 556;
+constexpr int kCellW = 138;
+constexpr int kCellH = 96;
+constexpr int kListTop = 120;     // All apps: the first row
+constexpr int kListRow = 48;      // a row and the gap below it
+constexpr int kMaxFiles = 1500;   // names the file search walks at most
+constexpr int kMaxResults = 24;
+
+// The pinned apps by default (spec §4.2): the first bundle of each choice.
+const char* const kDefaultPins[][2] = {
+    { "Terminal", nullptr }, { "Files", nullptr }, { "Ladybird", "NetSurf" }, { "Notepad", nullptr },
+    { "Settings", nullptr }, { "Wallpapers", nullptr }, { "Cube", nullptr }, { "Store", nullptr },
+};
+
+enum class View { Main, AllApps, Search };
+
+// What has the keyboard's focus in the main view.
+enum class Focus { Search, Pinned, AllAppsButton, Account, FilesButton, SettingsButton, Power };
+
+struct App {
+    char name[64];
+    char note[48];
+    char keywords[160];
+    char description[192];
+    char launch[256];
+    char dir[256];
+    char icon[256];
+    ui::Image tile;    // 24 px in the accent: the grid, best match
+    ui::Image row;     // 18 px in the accent: the lists
+    ui::Image big;     // 36 px: the search preview
+    bool iconsLoaded;
+};
+
+struct FileEntry {
+    char path[256];
+    const char* name;   // into path
+    std::uint64_t mtime;
+    bool folder;
+};
+
+enum class ResultKind { App, File, Folder, Command, RunInTerminal, SearchFiles };
+
+struct Result {
+    ResultKind kind;
+    int app;              // ResultKind::App
+    int file;             // File, Folder
+    int score;
+    int matchAt, matchLength;   // in the name, for the highlight
+};
+
+enum class Action { Open, OpenLocation, CopyPath, Run };
+
+App gApps[kMaxApps];
+int gAppCount = 0;
+int gOrder[kMaxApps];      // gApps by name
+int gPinned[kMaxPinned];
+int gPinnedCount = 0;
+// Recently opened files (settings-manager's recent.files.N), shown under
+// Pinned unless start.show-recent is 0.
+constexpr int kMaxRecent = 6;
+char gRecent[kMaxRecent][IS_VALUE_MAX];
+int gRecentCount = 0;
+// The right-click menu on an app: Pin to Start, Unpin from Start, Move to front.
+enum class MenuAction { Pin, Unpin, Front };
+bool gMenuOpen = false;
+int gMenuApp = -1;
+int gMenuX = 0, gMenuY = 0;   // relative to the card
+MenuAction gMenuActions[3];
+int gMenuCount = 0;
+bool gHasSettings = false;
+bool gHasFiles = false;
+
+FileEntry* gFiles = nullptr;   // the home folder's names, made at the first search of an opening
+int gFileCount = 0;
+bool gFilesWalked = false;
+
+View gView = View::Main;
+Focus gFocus = Focus::Search;
+int gPinnedFocus = 0;
+bool gFocusVisible = false;    // the keyboard moved it: the ring shows
+char gQuery[128] = {};
+std::size_t gQueryLength = 0;
+Result gResults[kMaxResults];
+int gResultCount = 0;
+int gSelected = 0;             // the selected result
+bool gInActions = false;       // Tab moved into the preview's actions
+int gAction = 0;
+int gListTop = 0;              // All apps: the first row shown
+int gListFocus = 0;
+std::uint64_t gJumpMs = 0;     // All apps: when the last letter jumped
+char gJump[4] = {};
+bool gPowerOpen = false;
+bool gAccountOpen = false;
+bool gConfirmLive = false;     // "Changes on the live system are lost" for Restart/Shut down
+int gConfirmAction = 0;        // 1 restart, 2 shut down
+int gHover = -1;               // what the pointer is over (a hit code, below)
+std::uint64_t gGeneration = 1;
+
+// Icons of the menu's own (lazily).
+struct Icons {
+    bool loaded = false;
+    ui::Image search, chevron, back, folder, gear, power, file, fileDim, folderAccent, external, logOut, restart,
+        terminal, copy, plus, close, lock, users;
+} gIcons;
+
+bool live_system();
+
+// ---- text helpers ---------------------------------------------------------
+
+void copy(char* out, std::size_t size, const char* text) {
+    std::size_t n = 0;
+    for (; text && text[n] && n + 1 < size; ++n) out[n] = text[n];
+    out[n] = '\0';
+}
+void append(char* out, std::size_t size, const char* text) {
+    std::size_t n = std::strlen(out);
+    for (; text && *text && n + 1 < size; ++text) out[n++] = *text;
+    out[n] = '\0';
+}
+// The last `c` in `text`, or nullptr.
+const char* last_of(const char* text, char c) {
+    const char* at = nullptr;
+    for (; *text; ++text) {
+        if (*text == c) at = text;
+    }
+    return at;
+}
+char* last_of(char* text, char c) { return const_cast<char*>(last_of(static_cast<const char*>(text), c)); }
+char lower(char c) { return c >= 'A' && c <= 'Z' ? static_cast<char>(c - 'A' + 'a') : c; }
+
+// Where `needle` (lower case) is in `hay`, ignoring case; -1 when not.
+int find_ci(const char* hay, const char* needle) {
+    const std::size_t n = std::strlen(needle);
+    if (n == 0) return 0;
+    for (int i = 0; hay[i]; ++i) {
+        std::size_t k = 0;
+        while (k < n && hay[i + k] && lower(hay[i + k]) == needle[k]) ++k;
+        if (k == n) return i;
+    }
+    return -1;
+}
+bool word_start(const char* text, int at) {
+    if (at == 0) return true;
+    const char c = text[at - 1];
+    return c == ' ' || c == '-' || c == '_' || c == '.' || c == '/';
+}
+
+const char* home_dir() {
+    const char* home = getenv("HOME");
+    return home && home[0] == '/' ? home : "/root";
+}
+
+bool is_dir(const char* path) {
+    std::Stat st = {};
+    return std::stat(path, &st) != fail && (st.st_mode & 0170000) == 0040000;
+}
+
+void changed() { ++gGeneration; }
+
+// ---- the catalog --------------------------------------------------------------
+
+void add_bundles(const char* root) {
+    static std::DirEntry entries[64];
+    const std::uint64_t n = std::readdir(root, entries, 64);
+    if (n == fail) return;
+    static ui::AppManifest manifest;
+    for (std::uint64_t i = 0; i < n && gAppCount < kMaxApps; ++i) {
+        if (entries[i].name[0] == '.') continue;
+        char dir[256] = {};
+        copy(dir, sizeof(dir), root);
+        append(dir, sizeof(dir), "/");
+        append(dir, sizeof(dir), entries[i].name);
+        if (!manifest.load(dir)) continue;
+        bool known = false;
+        for (int a = 0; a < gAppCount && !known; ++a) known = std::strcmp(gApps[a].name, manifest.name) == 0;
+        if (known) continue;   // ~/Apps after /Apps: the system's wins
+        App& app = gApps[gAppCount++];
+        copy(app.name, sizeof(app.name), manifest.name);
+        copy(app.note, sizeof(app.note), manifest.note);
+        copy(app.keywords, sizeof(app.keywords), manifest.keywords);
+        copy(app.description, sizeof(app.description), manifest.description);
+        copy(app.launch, sizeof(app.launch), manifest.launch);
+        copy(app.dir, sizeof(app.dir), manifest.dir);
+        copy(app.icon, sizeof(app.icon), manifest.icon);
+        app.iconsLoaded = false;
+    }
+}
+
+int app_named(const char* name) {
+    for (int a = 0; a < gAppCount; ++a) {
+        if (std::strcmp(gApps[a].name, name) == 0) return a;
+    }
+    // The bundle's folder name too ("Wallpapers" is also the folder of
+    // "Background Switcher" were it renamed).
+    for (int a = 0; a < gAppCount; ++a) {
+        const char* slash = last_of(gApps[a].dir, '/');
+        if (slash && std::strcmp(slash + 1, name) == 0) return a;
+    }
+    return -1;
+}
+
+int compare_names(const char* a, const char* b) {
+    for (;; ++a, ++b) {
+        const char x = lower(*a), y = lower(*b);
+        if (x != y || !x) return x - y;
+    }
+}
+
+void load_catalog() {
+    gAppCount = 0;
+    add_bundles(INSTANTOS_APPS_DIR);
+    char userApps[256] = {};
+    copy(userApps, sizeof(userApps), home_dir());
+    append(userApps, sizeof(userApps), "/Apps");
+    add_bundles(userApps);
+    for (int i = 0; i < gAppCount; ++i) gOrder[i] = i;
+    for (int i = 1; i < gAppCount; ++i) {
+        const int v = gOrder[i];
+        int j = i;
+        while (j > 0 && compare_names(gApps[gOrder[j - 1]].name, gApps[v].name) > 0) {
+            gOrder[j] = gOrder[j - 1];
+            --j;
+        }
+        gOrder[j] = v;
+    }
+    gPinnedCount = 0;
+    // The pins as the user left them (start.pins: names, comma-separated;
+    // empty: none), else the defaults.
+    char pins[IS_VALUE_MAX] = {};
+    char pinsKey[96];
+    user_key(pinsKey, sizeof(pinsKey), "start.pins");
+    if (is_get(pinsKey, pins, sizeof(pins)) >= 0) {
+        const char* p = pins;
+        while (*p && gPinnedCount < kMaxPinned) {
+            char name[64] = {};
+            std::size_t n = 0;
+            while (*p && *p != ',' && n + 1 < sizeof(name)) name[n++] = *p++;
+            while (*p && *p != ',') ++p;
+            if (*p == ',') ++p;
+            const int a = n ? app_named(name) : -1;
+            bool dup = false;
+            for (int i = 0; i < gPinnedCount; ++i) dup = dup || gPinned[i] == a;
+            if (a >= 0 && !dup) gPinned[gPinnedCount++] = a;
+        }
+    } else {
+        for (const auto& choice : kDefaultPins) {
+            int a = app_named(choice[0]);
+            if (a < 0 && choice[1]) a = app_named(choice[1]);
+            if (a >= 0 && gPinnedCount < kMaxPinned) gPinned[gPinnedCount++] = a;
+        }
+    }
+    gHasSettings = app_named("Settings") >= 0;
+    gHasFiles = app_named("Files") >= 0;
+    // Recent files that are still there.
+    gRecentCount = 0;
+    char showKey[96];
+    user_key(showKey, sizeof(showKey), "start.show-recent");
+    if (is_get_int(showKey, 1) != 0) {
+        for (int i = 0; i < 20 && gRecentCount < kMaxRecent; ++i) {
+            char key[96];
+            user_key(key, sizeof(key), "recent.files.");
+            char number[4] = { static_cast<char>('0' + i / 10), static_cast<char>('0' + i % 10), 0, 0 };
+            append(key, sizeof(key), i < 10 ? number + 1 : number);
+            if (is_get(key, gRecent[gRecentCount], sizeof(gRecent[0])) <= 0) continue;
+            std::Stat st = {};
+            if (std::stat(gRecent[gRecentCount], &st) != fail) ++gRecentCount;
+        }
+    }
+}
+
+// start.pins from gPinned.
+void save_pins() {
+    char pins[IS_VALUE_MAX] = {};
+    for (int i = 0; i < gPinnedCount; ++i) {
+        if (i) append(pins, sizeof(pins), ",");
+        append(pins, sizeof(pins), gApps[gPinned[i]].name);
+    }
+    char key[96];
+    user_key(key, sizeof(key), "start.pins");
+    is_set(key, pins);
+}
+
+void tinted(ui::Image& image, const char* path, int size, ui::Color color) {
+    if (image.load_svg(path, size, size)) image.tint(color);
+}
+
+void icon(ui::Image& image, const char* name, int size, ui::Color color) {
+    char path[160] = INSTANTOS_ICONS_DIR;
+    append(path, sizeof(path), name);
+    append(path, sizeof(path), ".svg");
+    tinted(image, path, size, color);
+}
+
+void load_icons() {
+    if (gIcons.loaded) return;
+    const ui::Theme& t = ui::theme();
+    icon(gIcons.search, "search", 16, t.textDim);
+    icon(gIcons.chevron, "chevron", 16, t.text);
+    icon(gIcons.back, "back", 16, t.text);
+    icon(gIcons.folder, "folder", 18, t.text);
+    icon(gIcons.gear, "settings", 18, t.text);
+    icon(gIcons.power, "power", 18, t.text);
+    icon(gIcons.file, "file", 20, t.kindFile);
+    icon(gIcons.fileDim, "file", 18, t.kindFile);
+    icon(gIcons.folderAccent, "folder", 20, t.kindFolder);
+    icon(gIcons.external, "external-link", 16, t.text);
+    icon(gIcons.logOut, "log-out", 18, t.text);
+    icon(gIcons.restart, "reload", 18, t.text);
+    icon(gIcons.terminal, "terminal", 20, t.kindProgram);
+    icon(gIcons.copy, "file-plus", 16, t.text);
+    icon(gIcons.plus, "plus", 16, t.text);
+    icon(gIcons.close, "close", 16, t.text);
+    icon(gIcons.lock, "lock", 18, t.text);
+    icon(gIcons.users, "users", 18, t.text);
+    gIcons.loaded = true;
+}
+
+void app_icons(App& app) {
+    if (app.iconsLoaded) return;
+    const ui::Theme& t = ui::theme();
+    char path[256] = {};
+    copy(path, sizeof(path), app.icon);
+    if (!path[0]) {
+        copy(path, sizeof(path), INSTANTOS_ICONS_DIR "app.svg");
+    }
+    tinted(app.tile, path, 24, t.accent);
+    tinted(app.row, path, 18, t.accent);
+    tinted(app.big, path, 36, t.accent);
+    app.iconsLoaded = true;
+}
+
+// ---- files under home -----------------------------------------------------
+
+void walk(const char* dir, int depth) {
+    if (depth > 3 || gFileCount >= kMaxFiles) return;
+    static std::DirEntry entries[256];
+    const std::uint64_t n = std::readdir(dir, entries, 256);
+    if (n == fail) return;
+    // Copied first: the recursion reuses the buffer.
+    struct Name { char name[96]; bool folder; };
+    Name* names = new Name[n ? n : 1];
+    std::uint64_t count = 0;
+    for (std::uint64_t i = 0; i < n; ++i) {
+        // Hidden names (dot files: ~/.cache, ~/.config) only for a query
+        // that starts with a dot; the walk leaves them out altogether.
+        if (entries[i].name[0] == '.') continue;
+        if (std::strlen(entries[i].name) >= sizeof(names[0].name)) continue;
+        copy(names[count].name, sizeof(names[count].name), entries[i].name);
+        names[count].folder = entries[i].type == std::FileType::Directory;
+        ++count;
+    }
+    for (std::uint64_t i = 0; i < count && gFileCount < kMaxFiles; ++i) {
+        FileEntry& f = gFiles[gFileCount];
+        copy(f.path, sizeof(f.path), dir);
+        if (f.path[std::strlen(f.path) - 1] != '/') append(f.path, sizeof(f.path), "/");
+        const std::size_t at = std::strlen(f.path);
+        append(f.path, sizeof(f.path), names[i].name);
+        if (std::strlen(f.path) != at + std::strlen(names[i].name)) continue;   // too long
+        f.name = f.path + at;
+        f.folder = names[i].folder;
+        std::Stat st = {};
+        f.mtime = std::stat(f.path, &st) != fail ? st.st_mtime : 0;
+        ++gFileCount;
+        if (f.folder && depth < 3) walk(f.path, depth + 1);
+    }
+    delete[] names;
+}
+
+void walk_home() {
+    if (gFilesWalked) return;
+    gFilesWalked = true;
+    if (!gFiles) gFiles = new FileEntry[kMaxFiles];
+    gFileCount = 0;
+    if (gFiles) walk(home_dir(), 1);
+}
+
+// ---- search -------------------------------------------------------------------
+
+const char* result_name(const Result& r) {
+    switch (r.kind) {
+    case ResultKind::App: return gApps[r.app].name;
+    case ResultKind::File:
+    case ResultKind::Folder: return gFiles[r.file].name;
+    default: return gQuery;
+    }
+}
+
+bool command_exists(const char* word) {
+    if (!word[0]) return false;
+    const char* const dirs[] = { "/bin/", "/usr/bin/", "/usr/local/bin/" };
+    for (const char* d : dirs) {
+        char path[192] = {};
+        copy(path, sizeof(path), d);
+        append(path, sizeof(path), word);
+        std::Stat st = {};
+        if (std::stat(path, &st) != fail && (st.st_mode & 0170000) == 0100000) return true;
+    }
+    return false;
+}
+
+// The query's first word, when it names a program on the PATH.
+bool looks_like_command(const char* query) {
+    char word[64] = {};
+    std::size_t n = 0;
+    while (query[n] && query[n] != ' ' && n + 1 < sizeof(word)) {
+        word[n] = query[n];
+        ++n;
+    }
+    word[n] = '\0';
+    return command_exists(word);
+}
+
+void add_result(const Result& r) {
+    if (gResultCount < kMaxResults) gResults[gResultCount++] = r;
+}
+
+void search() {
+    gResultCount = 0;
+    gSelected = 0;
+    gInActions = false;
+    gAction = 0;
+    const char* q = gQuery;
+    while (*q == ' ') ++q;
+    if (*q == '>') {
+        // A command for a new Terminal.
+        Result r = {};
+        r.kind = ResultKind::Command;
+        add_result(r);
+        changed();
+        return;
+    }
+    char needle[128] = {};
+    std::size_t n = 0;
+    for (; q[n] && n + 1 < sizeof(needle); ++n) needle[n] = lower(q[n]);
+    while (n > 0 && needle[n - 1] == ' ') needle[--n] = '\0';
+    if (n == 0) {
+        changed();
+        return;
+    }
+
+    // Apps: the start of a word of the name > anywhere in it > a keyword >
+    // the description.
+    Result apps[kMaxApps];
+    int appCount = 0;
+    for (int i = 0; i < gAppCount; ++i) {
+        const int a = gOrder[i];
+        Result r = {};
+        r.kind = ResultKind::App;
+        r.app = a;
+        r.matchAt = find_ci(gApps[a].name, needle);
+        r.matchLength = static_cast<int>(n);
+        if (r.matchAt >= 0) {
+            r.score = r.matchAt == 0 ? 100 : word_start(gApps[a].name, r.matchAt) ? 90 : 70;
+        } else if (find_ci(gApps[a].keywords, needle) >= 0 || find_ci(gApps[a].note, needle) >= 0) {
+            r.score = 60;
+        } else if (n >= 3 && find_ci(gApps[a].description, needle) >= 0) {
+            r.score = 40;
+        } else {
+            continue;
+        }
+        apps[appCount++] = r;
+    }
+    // Files: the name's start > a word in it > anywhere; newer first.
+    walk_home();
+    Result files[kMaxResults];
+    int fileCount = 0;
+    for (int f = 0; f < gFileCount; ++f) {
+        const int at = find_ci(gFiles[f].name, needle);
+        if (at < 0) continue;
+        Result r = {};
+        r.kind = gFiles[f].folder ? ResultKind::Folder : ResultKind::File;
+        r.file = f;
+        r.matchAt = at;
+        r.matchLength = static_cast<int>(n);
+        r.score = at == 0 ? 80 : word_start(gFiles[f].name, at) ? 65 : 45;
+        // Kept: the best kMaxResults, ties going to the newer.
+        int slot = fileCount < kMaxResults ? fileCount++ : -1;
+        if (slot < 0) {
+            int worst = 0;
+            for (int k = 1; k < kMaxResults; ++k) {
+                const Result& w = files[k];
+                const Result& b = files[worst];
+                if (w.score < b.score || (w.score == b.score && gFiles[w.file].mtime < gFiles[b.file].mtime)) worst = k;
+            }
+            const Result& w = files[worst];
+            if (r.score < w.score || (r.score == w.score && gFiles[f].mtime <= gFiles[w.file].mtime)) continue;
+            slot = worst;
+        }
+        files[slot] = r;
+    }
+    auto better = [](const Result& a, const Result& b) {
+        if (a.score != b.score) return a.score > b.score;
+        if (a.kind == ResultKind::App || b.kind == ResultKind::App) return false;
+        return gFiles[a.file].mtime > gFiles[b.file].mtime;
+    };
+    for (int i = 1; i < appCount; ++i) {
+        const Result v = apps[i];
+        int j = i;
+        while (j > 0 && better(v, apps[j - 1])) { apps[j] = apps[j - 1]; --j; }
+        apps[j] = v;
+    }
+    for (int i = 1; i < fileCount; ++i) {
+        const Result v = files[i];
+        int j = i;
+        while (j > 0 && better(v, files[j - 1])) { files[j] = files[j - 1]; --j; }
+        files[j] = v;
+    }
+    // Best match first, then the groups: apps, files (3 each).
+    int ai = 0, fi = 0;
+    if (appCount && (!fileCount || apps[0].score >= files[0].score)) {
+        add_result(apps[ai++]);
+    } else if (fileCount) {
+        add_result(files[fi++]);
+    }
+    for (int k = 0; ai < appCount && k < 3; ++k) add_result(apps[ai++]);
+    for (int k = 0; fi < fileCount && k < 3; ++k) add_result(files[fi++]);
+    if (gResultCount == 0) {
+        Result r = {};
+        r.kind = ResultKind::SearchFiles;
+        add_result(r);
+        if (looks_like_command(gQuery)) {
+            r.kind = ResultKind::RunInTerminal;
+            add_result(r);
+        }
+    }
+    changed();
+}
+
+// The group a result belongs to, for its heading.
+const char* group_of(int index) {
+    if (index == 0) return gResults[0].kind == ResultKind::Command ? "Command" : "Best match";
+    switch (gResults[index].kind) {
+    case ResultKind::App: return "APPS";
+    case ResultKind::File:
+    case ResultKind::Folder: return "FILES";
+    default: return "";
+    }
+}
+
+// ---- actions ------------------------------------------------------------------
+
+void close_menu();
+
+bool spawn_with(const char* program, const char* argument) {
+    const char* const argv[] = { program, argument, nullptr };
+    const char* const plain[] = { program, nullptr };
+    return spawn_in_session(program, argument ? argv : plain);
+}
+
+bool launch_app(int a) {
+    if (a < 0 || a >= gAppCount) return false;
+    close_menu();
+    // Settings is one window: a second launch brings it forward.
+    const bool ok = std::strcmp(gApps[a].name, "Settings") == 0 ? launch_settings(nullptr)
+                                                                : spawn_with(gApps[a].launch, nullptr);
+    write_str(ok ? "[graphics.compositor] start: launched " : "[graphics.compositor] start: could not start ");
+    write_str(gApps[a].name);
+    write_str("\n");
+    return ok;
+}
+
+// Files at `path` (a folder, or a file to select in its folder).
+void open_in_files(const char* path) {
+    const int a = app_named("Files");
+    close_menu();
+    write_str("[graphics.compositor] start: showing ");
+    write_str(path);
+    write_str(" in Files\n");
+    if (a >= 0) spawn_with(gApps[a].launch, path);
+}
+
+bool text_like(const char* name) {
+    const char* dot = last_of(name, '.');
+    if (!dot) return true;   // README, Makefile
+    const char* const kinds[] = { ".txt", ".md", ".c", ".h", ".cpp", ".hpp", ".cc", ".sh", ".py", ".json",
+                                  ".log", ".cfg", ".conf", ".ini", ".js", ".ts", ".rs", ".go", ".java",
+                                  ".lua", ".html", ".css", ".xml", ".yml", ".yaml", ".toml", ".mk", ".s",
+                                  ".asm", ".csv", nullptr };
+    for (int i = 0; kinds[i]; ++i) {
+        if (compare_names(dot, kinds[i]) == 0) return true;
+    }
+    return false;
+}
+
+void open_file(const FileEntry& f) {
+    if (f.folder) {
+        open_in_files(f.path);
+        return;
+    }
+    char recentKey[96];
+    user_key(recentKey, sizeof(recentKey), "recent.files");
+    is_push(recentKey, f.path, 20);
+    // Text with Notepad, the rest shown in its folder.
+    const int notepad = app_named("Notepad");
+    if (notepad >= 0 && text_like(f.name)) {
+        close_menu();
+        write_str("[graphics.compositor] start: opening ");
+        write_str(f.path);
+        write_str(" with Notepad\n");
+        spawn_with(gApps[notepad].launch, f.path);
+        return;
+    }
+    open_in_files(f.path);
+}
+
+// A recent file: opened as a search result would be.
+void open_path(const char* path) {
+    static FileEntry f;
+    copy(f.path, sizeof(f.path), path);
+    const char* slash = last_of(f.path, '/');
+    f.name = slash ? slash + 1 : f.path;
+    f.folder = is_dir(path);
+    open_file(f);
+}
+
+void run_in_terminal(const char* command) {
+    const int a = app_named("Terminal");
+    close_menu();
+    if (a < 0) return;
+    write_str("[graphics.compositor] start: running a command in Terminal\n");
+    const char* const argv[] = { gApps[a].launch, "-c", command, nullptr };
+    spawn_in_session(gApps[a].launch, argv);
+}
+
+int action_count(const Result& r) {
+    switch (r.kind) {
+    case ResultKind::App: return 2;      // Open, Open file location
+    case ResultKind::File: return 3;     // Open, Open file location, Copy path
+    case ResultKind::Folder: return 2;   // Open, Copy path
+    default: return 1;
+    }
+}
+
+Action action_at(const Result& r, int i) {
+    switch (r.kind) {
+    case ResultKind::App: return i == 0 ? Action::Open : Action::OpenLocation;
+    case ResultKind::File: return i == 0 ? Action::Open : i == 1 ? Action::OpenLocation : Action::CopyPath;
+    case ResultKind::Folder: return i == 0 ? Action::Open : Action::CopyPath;
+    default: return Action::Run;
+    }
+}
+
+const char* action_label(const Result& r, Action action) {
+    switch (action) {
+    case Action::Open: return "Open";
+    case Action::OpenLocation: return "Open file location";
+    case Action::CopyPath: return "Copy path";
+    case Action::Run:
+        return r.kind == ResultKind::SearchFiles ? "Search in Files" : "Run in Terminal";
+    }
+    return "";
+}
+
+void act(const Result& r, Action action) {
+    switch (r.kind) {
+    case ResultKind::App:
+        if (action == Action::Open) launch_app(r.app);
+        else open_in_files(gApps[r.app].dir);
+        return;
+    case ResultKind::File:
+    case ResultKind::Folder: {
+        const FileEntry& f = gFiles[r.file];
+        if (action == Action::Open) {
+            open_file(f);
+        } else if (action == Action::OpenLocation) {
+            open_in_files(f.path);
+        } else {
+            ic_set_text(f.path, std::strlen(f.path));
+            close_menu();
+        }
+        return;
+    }
+    case ResultKind::Command: {
+        const char* command = gQuery;
+        while (*command == ' ' || *command == '>') ++command;
+        if (*command) run_in_terminal(command);
+        return;
+    }
+    case ResultKind::RunInTerminal:
+        run_in_terminal(gQuery);
+        return;
+    case ResultKind::SearchFiles:
+        open_in_files(home_dir());
+        return;
+    }
+}
+
+void power(int what) {
+    // 1 restart, 2 shut down, 3 sign out.
+    if (what != 3 && live_system() && !gConfirmLive) {
+        gConfirmLive = true;
+        gConfirmAction = what;
+        changed();
+        return;
+    }
+    close_menu();
+    if (what == 3) {
+        // With accounts: the session ends and the sign-in comes back.
+        if (greeter_enabled() && session_account()) {
+            session_sign_out();
+            return;
+        }
+        // Without (a test image's compositor): every app closes; the desktop stays.
+        std::WindowInfo windows[64];
+        const std::uint64_t count = fetch_windows(windows, 64);
+        for (std::uint64_t i = 0; i < count; ++i) {
+            std::compositor_control_window(windows[i].id, std::WindowControlAction::Close);
+        }
+        write_str("[graphics.compositor] start: signed out (apps closed)\n");
+        return;
+    }
+    write_str(what == 1 ? "[graphics.compositor] start: restart\n" : "[graphics.compositor] start: shut down\n");
+    std::reboot(what == 1 ? std::RebootMode::Restart : std::RebootMode::PowerOff);
+}
+
+// The root is not a disk (the live system): what is changed is lost.
+bool live_system() {
+    static char mtab[2048];
+    if (ui::read_small_file("/etc/mtab", mtab, sizeof(mtab)) < 0) return true;
+    return find_ci(mtab, "/dev/root / ") < 0;
+}
+
+// ---- open, close -------------------------------------------------------------
+
+void grab(bool on) {
+    std::compositor_control_window(0, on ? std::WindowControlAction::GrabKeyboard
+                                         : std::WindowControlAction::ReleaseKeyboard);
+}
+
+void reset_view() {
+    gView = View::Main;
+    gFocus = Focus::Search;
+    gPinnedFocus = 0;
+    gFocusVisible = false;
+    gQuery[0] = '\0';
+    gQueryLength = 0;
+    gResultCount = 0;
+    gListTop = 0;
+    gListFocus = 0;
+    gPowerOpen = gAccountOpen = gConfirmLive = false;
+    gMenuOpen = false;
+    gHover = -1;
+    gInActions = false;
+}
+
+void open_menu() {
+    load_icons();
+    load_catalog();
+    reset_view();
+    gFilesWalked = false;   // the home folder may have changed since
+    gStartOpen = true;
+    grab(true);
+    changed();
+    write_str("[graphics.compositor] start: opened, ");
+    write_u64(static_cast<std::uint64_t>(gAppCount));
+    write_str(" apps, ");
+    write_u64(static_cast<std::uint64_t>(gRecentCount));
+    write_str(" recent, pinned:");
+    for (int i = 0; i < gPinnedCount; ++i) {
+        write_str(i ? "," : " ");
+        write_str(gApps[gPinned[i]].name);
+    }
+    write_str("\n");
+}
+
+void close_menu() {
+    if (!gStartOpen) return;
+    gStartOpen = false;
+    grab(false);
+    changed();
+    write_str("[graphics.compositor] start: closed\n");
+}
+
+// ---- layout -------------------------------------------------------------------
+
+Rect card_rect(const TaskbarLayout& layout, std::uint32_t screenW, std::uint32_t screenH) {
+    const int bottom = layout.bar.height > 0 ? layout.bar.y - 12 : static_cast<int>(screenH) - 12;
+    int width = kWidth < static_cast<int>(screenW) - 24 ? kWidth : static_cast<int>(screenW) - 24;
+    int height = kHeight < bottom - 12 ? kHeight : bottom - 12;
+    const int x = layout.bar.height > 0 ? layout.bar.x : 12;
+    return { x, bottom - height, width, height };
+}
+
+// Rectangles relative to the card's origin (Figma 01c/01d).
+Rect search_box(const Rect& c) { return { c.x + 24, c.y + 24, c.width - 48, 40 }; }
+Rect all_apps_button(const Rect& c) { return { c.right() - 120, c.y + 82, 96, 28 }; }
+Rect back_button(const Rect& c) { return { c.x + 24, c.y + 80, 80, 28 }; }
+int pinned_columns(const Rect& c) { return c.width < 520 ? 3 : 4; }
+Rect pinned_cell(const Rect& c, int i) {
+    const int cols = pinned_columns(c);
+    return { c.x + 24 + (i % cols) * kCellW, c.y + 120 + (i / cols) * kCellH, kCellW, 92 };
+}
+bool recent_shown() { return gRecentCount > 0; }
+Rect recent_rect(const Rect& c, int i) {
+    const int w = (c.width - 48 - 8) / 2;
+    return { c.x + 24 + (i % 2) * (w + 8), c.y + 340 + (i / 2) * 52, w, 48 };
+}
+int pinned_visible(const Rect& c) {
+    int rows = (c.height - 64 - 120) / kCellH;
+    if (recent_shown() && rows > 2) rows = 2;   // Recent takes the rest
+    const int max = rows * pinned_columns(c);
+    return gPinnedCount < max ? gPinnedCount : max;
+}
+Rect footer(const Rect& c) { return { c.x, c.bottom() - 64, c.width, 64 }; }
+Rect account_rect(const Rect& c) { return { c.x + 16, c.bottom() - 54, 220, 44 }; }
+Rect power_button(const Rect& c) { return { c.right() - 60, c.bottom() - 50, 36, 36 }; }
+Rect settings_button(const Rect& c) { return { c.right() - 100, c.bottom() - 50, 36, 36 }; }
+Rect files_button(const Rect& c) { return { c.right() - (gHasSettings ? 140 : 100), c.bottom() - 50, 36, 36 }; }
+Rect power_menu(const Rect& c) { return { c.right() - 244, c.bottom() - 64 - 8 - 132, 220, 132 }; }
+Rect power_item(const Rect& c, int i) { const Rect m = power_menu(c); return { m.x + 6, m.y + 6 + i * 40, m.width - 12, 40 }; }
+enum class AccountItem { Settings, Lock, Switch, SignOut };
+int account_items(AccountItem* out) {
+    int n = 0;
+    if (gHasSettings) out[n++] = AccountItem::Settings;
+    if (greeter_enabled() && session_account()) {
+        out[n++] = AccountItem::Lock;
+        out[n++] = AccountItem::Switch;
+    }
+    out[n++] = AccountItem::SignOut;
+    return n;
+}
+int account_item_count() {
+    AccountItem items[4];
+    return account_items(items);
+}
+Rect account_menu(const Rect& c) {
+    const int h = 12 + account_item_count() * 40;
+    return { c.x + 16, c.bottom() - 64 - 8 - h, 240, h };
+}
+Rect account_item(const Rect& c, int i) { const Rect m = account_menu(c); return { m.x + 6, m.y + 6 + i * 40, m.width - 12, 40 }; }
+Rect menu_rect(const Rect& c) { return { c.x + gMenuX, c.y + gMenuY, 200, 12 + gMenuCount * 40 }; }
+Rect menu_item(const Rect& c, int i) { const Rect m = menu_rect(c); return { m.x + 6, m.y + 6 + i * 40, m.width - 12, 40 }; }
+Rect confirm_rect(const Rect& c) { return { c.x + 60, c.y + (c.height - 180) / 2, c.width - 120, 180 }; }
+Rect confirm_ok(const Rect& c) { const Rect m = confirm_rect(c); return { m.right() - 16 - 104, m.bottom() - 16 - 36, 104, 36 }; }
+Rect confirm_cancel(const Rect& c) { const Rect ok = confirm_ok(c); return { ok.x - 8 - 92, ok.y, 92, 36 }; }
+int list_rows(const Rect& c) { return (c.height - 64 - kListTop) / kListRow; }
+Rect list_row(const Rect& c, int visibleIndex) { return { c.x + 52, c.y + kListTop + 4 + visibleIndex * kListRow, c.width - 68, 40 }; }
+
+// Search: the left pane's rows (y of each result), the right pane's actions.
+int result_y(int index) {
+    // Headings are 20 px above the first of each group; Best match is 64 tall.
+    int y = 84;
+    for (int i = 0; i <= index; ++i) {
+        const char* g = group_of(i);
+        if (i == 0 || std::strcmp(g, group_of(i - 1)) != 0) {
+            if (g[0]) y += 20;
+        }
+        if (i == index) return y;
+        y += i == 0 ? 72 : 48;
+    }
+    return y;
+}
+Rect result_rect(const Rect& c, int index) {
+    return { c.x + 16, c.y + result_y(index), 260, index == 0 ? 64 : 48 };
+}
+Rect action_rect(const Rect& c, int i) { return { c.x + 309, c.y + 268 + i * 40, c.width - 325, 36 }; }
+
+// Hit codes for the pointer.
+enum Hit {
+    HitNone = -1,
+    HitSearch = 1000, HitAllApps, HitBack, HitAccount, HitFiles, HitSettings, HitPower,
+    HitPowerItem = 1100,   // + i
+    HitAccountItem = 1200, // + i
+    HitConfirmOk = 1300, HitConfirmCancel,
+    HitPinned = 2000,      // + i
+    HitList = 3000,        // + app order index
+    HitResult = 4000,      // + i
+    HitAction = 5000,      // + i
+    HitRecent = 6000,      // + i
+    HitMenuItem = 7000,    // + i
+    HitCard = 9000,
+};
+
+int hit_test(const Rect& c, int x, int y) {
+    if (gConfirmLive) {
+        if (confirm_ok(c).contains(x, y)) return HitConfirmOk;
+        if (confirm_cancel(c).contains(x, y)) return HitConfirmCancel;
+        return c.contains(x, y) ? HitCard : HitNone;
+    }
+    if (gPowerOpen) {
+        for (int i = 0; i < 3; ++i) {
+            if (power_item(c, i).contains(x, y)) return HitPowerItem + i;
+        }
+    }
+    if (gAccountOpen) {
+        for (int i = 0; i < account_item_count(); ++i) {
+            if (account_item(c, i).contains(x, y)) return HitAccountItem + i;
+        }
+    }
+    if (gMenuOpen) {
+        for (int i = 0; i < gMenuCount; ++i) {
+            if (menu_item(c, i).contains(x, y)) return HitMenuItem + i;
+        }
+    }
+    if (!c.contains(x, y)) return HitNone;
+    if (search_box(c).contains(x, y)) return HitSearch;
+    if (account_rect(c).contains(x, y)) return HitAccount;
+    if (power_button(c).contains(x, y)) return HitPower;
+    if (gHasSettings && settings_button(c).contains(x, y)) return HitSettings;
+    if (gHasFiles && files_button(c).contains(x, y)) return HitFiles;
+    if (gView == View::Main) {
+        if (all_apps_button(c).contains(x, y)) return HitAllApps;
+        for (int i = 0; i < pinned_visible(c); ++i) {
+            if (pinned_cell(c, i).contains(x, y)) return HitPinned + i;
+        }
+        for (int i = 0; recent_shown() && i < gRecentCount; ++i) {
+            if (recent_rect(c, i).contains(x, y)) return HitRecent + i;
+        }
+    } else if (gView == View::AllApps) {
+        if (back_button(c).contains(x, y)) return HitBack;
+        for (int v = 0; v < list_rows(c); ++v) {
+            const int i = gListTop + v;
+            if (i < gAppCount && list_row(c, v).contains(x, y)) return HitList + i;
+        }
+    } else {
+        for (int i = 0; i < gResultCount; ++i) {
+            if (result_rect(c, i).contains(x, y)) return HitResult + i;
+        }
+        if (gResultCount) {
+            for (int i = 0; i < action_count(gResults[gSelected]); ++i) {
+                if (action_rect(c, i).contains(x, y)) return HitAction + i;
+            }
+        }
+    }
+    return HitCard;
+}
+
+bool pinned(int app) {
+    for (int i = 0; i < gPinnedCount; ++i) {
+        if (gPinned[i] == app) return true;
+    }
+    return false;
+}
+
+void menu_action(MenuAction action) {
+    const int a = gMenuApp;
+    gMenuOpen = false;
+    if (a < 0 || a >= gAppCount) return;
+    if (action == MenuAction::Pin && !pinned(a) && gPinnedCount < kMaxPinned) {
+        gPinned[gPinnedCount++] = a;
+        write_str("[graphics.compositor] start: pinned ");
+    } else if (action == MenuAction::Unpin || action == MenuAction::Front) {
+        int at = -1;
+        for (int i = 0; i < gPinnedCount; ++i) {
+            if (gPinned[i] == a) at = i;
+        }
+        if (at < 0) return;
+        for (int i = at; i + 1 < gPinnedCount; ++i) gPinned[i] = gPinned[i + 1];
+        --gPinnedCount;
+        if (action == MenuAction::Front) {
+            for (int i = gPinnedCount; i > 0; --i) gPinned[i] = gPinned[i - 1];
+            gPinned[0] = a;
+            ++gPinnedCount;
+            write_str("[graphics.compositor] start: moved to the front ");
+        } else {
+            write_str("[graphics.compositor] start: unpinned ");
+        }
+    } else {
+        return;
+    }
+    write_str(gApps[a].name);
+    write_str("\n");
+    save_pins();
+}
+
+// The right-click menu for app `a`, at (x, y) on the screen.
+void open_app_menu(const Rect& c, int a, int x, int y, bool inPinned) {
+    gMenuApp = a;
+    gMenuCount = 0;
+    if (pinned(a)) {
+        gMenuActions[gMenuCount++] = MenuAction::Unpin;
+        if (inPinned && gPinnedCount > 1 && gPinned[0] != a) gMenuActions[gMenuCount++] = MenuAction::Front;
+    } else {
+        gMenuActions[gMenuCount++] = MenuAction::Pin;
+    }
+    const int w = 200, h = 12 + gMenuCount * 40;
+    int mx = x - c.x, my = y - c.y;
+    if (mx + w > c.width - 8) mx = c.width - 8 - w;
+    if (my + h > c.height - 8) my = c.height - 8 - h;
+    gMenuX = mx < 8 ? 8 : mx;
+    gMenuY = my < 8 ? 8 : my;
+    gMenuOpen = true;
+    gPowerOpen = gAccountOpen = false;
+}
+
+void activate(int hit, const Rect& c) {
+    (void)c;
+    if (hit >= HitMenuItem && hit < HitMenuItem + 3) {
+        menu_action(gMenuActions[hit - HitMenuItem]);
+        changed();
+        return;
+    }
+    if (hit >= HitRecent && hit < HitRecent + kMaxRecent) {
+        open_path(gRecent[hit - HitRecent]);
+        changed();
+        return;
+    }
+    if (hit >= HitPinned && hit < HitPinned + kMaxPinned) {
+        launch_app(gPinned[hit - HitPinned]);
+    } else if (hit >= HitList && hit < HitList + kMaxApps) {
+        launch_app(gOrder[hit - HitList]);
+    } else if (hit >= HitResult && hit < HitResult + kMaxResults) {
+        const Result& r = gResults[hit - HitResult];
+        act(r, action_at(r, 0));
+    } else if (hit >= HitAction && hit < HitAction + 8) {
+        const Result& r = gResults[gSelected];
+        act(r, action_at(r, hit - HitAction));
+    } else if (hit >= HitPowerItem && hit < HitPowerItem + 3) {
+        const int item = hit - HitPowerItem;
+        power(item == 0 ? 3 : item == 1 ? 1 : 2);
+    } else if (hit >= HitAccountItem && hit < HitAccountItem + 4) {
+        AccountItem items[4];
+        const int n = account_items(items);
+        const int item = hit - HitAccountItem;
+        if (item < n) {
+            switch (items[item]) {
+            case AccountItem::Settings:
+                close_menu();
+                launch_settings("your-info");
+                break;
+            case AccountItem::Lock:
+                close_menu();
+                session_lock();
+                break;
+            case AccountItem::Switch:
+                close_menu();
+                session_switch_user();
+                break;
+            case AccountItem::SignOut:
+                power(3);
+                break;
+            }
+        }
+    } else if (hit == HitConfirmOk) {
+        const int what = gConfirmAction;
+        gConfirmLive = false;
+        close_menu();
+        std::reboot(what == 1 ? std::RebootMode::Restart : std::RebootMode::PowerOff);
+    } else if (hit == HitConfirmCancel) {
+        gConfirmLive = false;
+        gPowerOpen = false;
+    } else if (hit == HitAllApps) {
+        gView = View::AllApps;
+        gListTop = gListFocus = 0;
+    } else if (hit == HitBack) {
+        gView = View::Main;
+    } else if (hit == HitPower) {
+        gPowerOpen = !gPowerOpen;
+        gAccountOpen = false;
+    } else if (hit == HitAccount) {
+        gAccountOpen = !gAccountOpen;
+        gPowerOpen = false;
+    } else if (hit == HitFiles) {
+        open_in_files(home_dir());
+    } else if (hit == HitSettings) {
+        close_menu();
+        launch_settings(nullptr);
+    }
+    changed();
+}
+
+// ---- keys -----------------------------------------------------------------------
+
+bool gSuperDown = false;
+bool gSuperAlone = false;
+
+void set_query(const char* text, std::size_t length) {
+    if (length >= sizeof(gQuery)) length = sizeof(gQuery) - 1;
+    std::memcpy(gQuery, text, length);
+    gQuery[length] = '\0';
+    gQueryLength = length;
+    gPowerOpen = gAccountOpen = false;
+    if (gQueryLength == 0) {
+        gView = View::Main;
+        gResultCount = 0;
+    } else {
+        gView = View::Search;
+        search();
+    }
+    gFocus = Focus::Search;
+}
+
+void type_text(const char* text) {
+    char next[sizeof(gQuery)];
+    copy(next, sizeof(next), gQuery);
+    append(next, sizeof(next), text);
+    set_query(next, std::strlen(next));
+}
+
+void backspace(bool word) {
+    std::size_t n = gQueryLength;
+    if (n == 0) {
+        if (gView == View::AllApps) gView = View::Main;
+        return;
+    }
+    if (word) {
+        while (n > 0 && gQuery[n - 1] == ' ') --n;
+        while (n > 0 && gQuery[n - 1] != ' ') --n;
+    } else {
+        --n;
+        while (n > 0 && (static_cast<unsigned char>(gQuery[n]) & 0xC0) == 0x80) --n;
+    }
+    set_query(gQuery, n);
+}
+
+// Esc goes back one level (spec §2).
+void escape() {
+    if (gMenuOpen) {
+        gMenuOpen = false;
+    } else if (gConfirmLive) {
+        gConfirmLive = false;
+        gPowerOpen = false;
+    } else if (gPowerOpen || gAccountOpen) {
+        gPowerOpen = gAccountOpen = false;
+    } else if (gQueryLength) {
+        set_query("", 0);
+    } else if (gView == View::AllApps) {
+        gView = View::Main;
+    } else {
+        close_menu();
+    }
+}
+
+void keep_list_visible(const Rect& c) {
+    const int rows = list_rows(c);
+    if (gListFocus < gListTop) gListTop = gListFocus;
+    if (gListFocus >= gListTop + rows) gListTop = gListFocus - rows + 1;
+}
+
+// All apps: a letter jumps to the first app with it (a second letter soon
+// after refines it); later ones start a search.
+bool jump_letter(const char* text, const Rect& c) {
+    if (!text[0] || text[1] || text[0] == ' ') return false;
+    const std::uint64_t now = std::gettime();
+    std::size_t n = std::strlen(gJump);
+    if (now - gJumpMs > 600 || n + 1 >= sizeof(gJump)) {
+        n = 0;
+    }
+    gJump[n] = lower(text[0]);
+    gJump[n + 1] = '\0';
+    gJumpMs = now;
+    for (int i = 0; i < gAppCount; ++i) {
+        const char* name = gApps[gOrder[i]].name;
+        std::size_t k = 0;
+        while (gJump[k] && lower(name[k]) == gJump[k]) ++k;
+        if (!gJump[k]) {
+            gListFocus = i;
+            gFocusVisible = true;
+            keep_list_visible(c);
+            return true;
+        }
+    }
+    return n > 0 ? false : true;   // an unknown first letter does nothing; a second one starts a search
+}
+
+void main_key(std::uint16_t key, bool shift, const Rect& c) {
+    const int count = pinned_visible(c);
+    const int cols = pinned_columns(c);
+    gFocusVisible = true;
+    if (key == std::KeyTab) {
+        // search -> Pinned -> All apps -> footer, and back.
+        Focus order[8];
+        int n = 0;
+        order[n++] = Focus::Search;
+        if (count) order[n++] = Focus::Pinned;
+        order[n++] = Focus::AllAppsButton;
+        order[n++] = Focus::Account;
+        if (gHasFiles) order[n++] = Focus::FilesButton;
+        if (gHasSettings) order[n++] = Focus::SettingsButton;
+        order[n++] = Focus::Power;
+        int at = 0;
+        for (int i = 0; i < n; ++i) {
+            if (order[i] == gFocus) at = i;
+        }
+        gFocus = order[(at + (shift ? n - 1 : 1)) % n];
+        return;
+    }
+    if (gFocus == Focus::Search) {
+        if (key == std::KeyDown && count) {
+            gFocus = Focus::Pinned;
+            gPinnedFocus = 0;
+        } else if (key == std::KeyRight && gQueryLength == 0) {
+            gFocus = Focus::AllAppsButton;
+        }
+        return;
+    }
+    if (gFocus == Focus::Pinned) {
+        if (key == std::KeyLeft && gPinnedFocus > 0) --gPinnedFocus;
+        if (key == std::KeyRight && gPinnedFocus + 1 < count) ++gPinnedFocus;
+        if (key == std::KeyUp) {
+            if (gPinnedFocus >= cols) gPinnedFocus -= cols;
+            else gFocus = Focus::Search;
+        }
+        if (key == std::KeyDown) {
+            if (gPinnedFocus + cols < count) gPinnedFocus += cols;
+            else gFocus = Focus::Account;
+        }
+        if (key == std::KeyEnter || key == std::KeypadEnter) launch_app(gPinned[gPinnedFocus]);
+        return;
+    }
+    if (key == std::KeyEnter || key == std::KeypadEnter || key == std::KeySpace) {
+        switch (gFocus) {
+        case Focus::AllAppsButton: activate(HitAllApps, c); break;
+        case Focus::Account: activate(HitAccount, c); break;
+        case Focus::FilesButton: activate(HitFiles, c); break;
+        case Focus::SettingsButton: activate(HitSettings, c); break;
+        case Focus::Power: activate(HitPower, c); break;
+        default: break;
+        }
+        return;
+    }
+    if (key == std::KeyUp && (gFocus == Focus::Account || gFocus == Focus::Power || gFocus == Focus::FilesButton ||
+                              gFocus == Focus::SettingsButton)) {
+        gFocus = count ? Focus::Pinned : Focus::Search;
+        gPinnedFocus = count ? count - 1 : 0;
+    } else if (key == std::KeyLeft || key == std::KeyRight) {
+        const Focus row[] = { Focus::Account, Focus::FilesButton, Focus::SettingsButton, Focus::Power };
+        int at = -1;
+        for (int i = 0; i < 4; ++i) {
+            if (row[i] == gFocus) at = i;
+        }
+        if (at >= 0) {
+            do {
+                at += key == std::KeyLeft ? -1 : 1;
+            } while (at >= 0 && at < 4 && ((row[at] == Focus::FilesButton && !gHasFiles) ||
+                                            (row[at] == Focus::SettingsButton && !gHasSettings)));
+            if (at >= 0 && at < 4) gFocus = row[at];
+        }
+    }
+}
+
+void menu_key(std::uint16_t key, bool shift, const Rect& c) {
+    if (gPowerOpen || gAccountOpen) {
+        // The small menus: Up/Down and Enter.
+        const int items = gPowerOpen ? 3 : account_item_count();
+        const int base = gPowerOpen ? HitPowerItem : HitAccountItem;
+        int at = gHover >= base && gHover < base + items ? gHover - base : -1;
+        if (key == std::KeyDown) at = at + 1 < items ? at + 1 : 0;
+        if (key == std::KeyUp) at = at > 0 ? at - 1 : items - 1;
+        if (key == std::KeyDown || key == std::KeyUp) gHover = base + at;
+        if ((key == std::KeyEnter || key == std::KeypadEnter) && at >= 0) activate(base + at, c);
+        return;
+    }
+    if (gConfirmLive) {
+        if (key == std::KeyEnter || key == std::KeypadEnter) activate(HitConfirmOk, c);
+        return;
+    }
+    switch (gView) {
+    case View::Main:
+        main_key(key, shift, c);
+        return;
+    case View::AllApps:
+        gFocusVisible = true;
+        if (key == std::KeyDown && gListFocus + 1 < gAppCount) ++gListFocus;
+        if (key == std::KeyUp && gListFocus > 0) --gListFocus;
+        if (key == std::KeyPageDown) gListFocus = gListFocus + list_rows(c) < gAppCount ? gListFocus + list_rows(c) : gAppCount - 1;
+        if (key == std::KeyPageUp) gListFocus = gListFocus > list_rows(c) ? gListFocus - list_rows(c) : 0;
+        if (key == std::KeyHome) gListFocus = 0;
+        if (key == std::KeyEnd) gListFocus = gAppCount ? gAppCount - 1 : 0;
+        if (key == std::KeyLeft) gView = View::Main;
+        if ((key == std::KeyEnter || key == std::KeypadEnter) && gAppCount) launch_app(gOrder[gListFocus]);
+        keep_list_visible(c);
+        return;
+    case View::Search:
+        if (!gResultCount) return;
+        if (key == std::KeyTab) {
+            gInActions = !gInActions;
+            gAction = 0;
+            return;
+        }
+        if (key == std::KeyDown || key == std::KeyUp) {
+            if (gInActions) {
+                const int n = action_count(gResults[gSelected]);
+                gAction = (gAction + (key == std::KeyDown ? 1 : n - 1)) % n;
+            } else {
+                gSelected = (gSelected + (key == std::KeyDown ? 1 : gResultCount - 1)) % gResultCount;
+            }
+            return;
+        }
+        if (key == std::KeyEnter || key == std::KeypadEnter) {
+            const Result& r = gResults[gSelected];
+            act(r, action_at(r, gInActions ? gAction : 0));
+        }
+        return;
+    }
+}
+
+}  // namespace
+
+// ---- the compositor's calls ---------------------------------------------------
+
+bool start_menu_open() { return gStartOpen; }
+std::uint64_t start_menu_generation() { return gGeneration; }
+
+void start_menu_theme_changed() {
+    gIcons.loaded = false;
+    for (int a = 0; a < gAppCount; ++a) gApps[a].iconsLoaded = false;
+    changed();
+}
+
+Rect start_menu_rect(const TaskbarLayout& layout, std::uint32_t screenW, std::uint32_t screenH) {
+    return card_rect(layout, screenW, screenH);
+}
+
+void start_menu_toggle() {
+    if (gStartOpen) close_menu();
+    else open_menu();
+}
+
+void start_menu_close() { close_menu(); }
+
+bool start_key(const std::Event& event, const TaskbarLayout& layout, std::uint32_t screenW, std::uint32_t screenH,
+               Rect* dirty) {
+    if (event.type != std::EventType::Key) return false;
+    const std::uint16_t key = event.key.keycode;
+    const bool release = event.key.action == std::KeyEventAction::Release;
+    const bool isSuper = key == std::KeyLeftSuper || key == std::KeyRightSuper;
+    const std::uint16_t mods = event.key.modifiers;
+    const Rect before = card_rect(layout, screenW, screenH);
+
+    // Super pressed and released with nothing in between toggles the menu;
+    // Super with another key is a shortcut.
+    if (isSuper) {
+        if (!release && event.key.action == std::KeyEventAction::Press) {
+            gSuperDown = true;
+            gSuperAlone = true;
+        } else if (release) {
+            const bool tap = gSuperDown && gSuperAlone;
+            gSuperDown = false;
+            if (tap) {
+                start_menu_toggle();
+                *dirty = dirty->unite(before);
+                return true;
+            }
+        }
+        return gStartOpen;
+    }
+    if (!release && gSuperDown) gSuperAlone = false;
+
+    if (!gStartOpen) {
+        if (!release && key == std::KeyEscape && (mods & std::KeyModifierControl) && !(mods & std::KeyModifierShift)) {
+            open_menu();
+            *dirty = dirty->unite(before);
+            return true;
+        }
+        return false;
+    }
+
+    // Open: every key is the menu's (the keyboard is grabbed).
+    if (release) return true;
+    const bool ctrl = (mods & std::KeyModifierControl) != 0;
+    const bool alt = (mods & std::KeyModifierAlt) != 0;
+    if (key == std::KeyEscape) {
+        if (ctrl) close_menu(); else escape();
+    } else if (key == std::KeyBackspace) {
+        backspace(ctrl);
+    } else if (ctrl && key == std::KeyV) {
+        // The clipboard's text, its first line.
+        char text[sizeof(gQuery)] = {};
+        const std::int64_t got = ic_get(0, "text/plain", text, sizeof(text) - 1);
+        const std::size_t length = got <= 0 ? 0
+                                   : static_cast<std::size_t>(got) < sizeof(text) - 1 ? static_cast<std::size_t>(got)
+                                                                                     : sizeof(text) - 1;
+        char line[sizeof(gQuery)] = {};
+        std::size_t n = 0;
+        for (std::size_t i = 0; i < length && n + 1 < sizeof(line) && text[i] != '\n' && text[i] != '\r'; ++i) {
+            line[n++] = text[i];
+        }
+        line[n] = '\0';
+        if (n) type_text(line);
+    } else if (!ctrl && !alt && event.key.text[0] != '\0' && key != std::KeyEnter && key != std::KeypadEnter &&
+               key != std::KeyTab && !(key == std::KeySpace && gView == View::Main && gFocus != Focus::Search)) {
+        char text[sizeof(event.key.text) + 1] = {};
+        std::memcpy(text, event.key.text, sizeof(event.key.text));
+        if (!(gView == View::AllApps && gQueryLength == 0 && jump_letter(text, before))) {
+            type_text(text);
+        }
+    } else {
+        menu_key(key, (mods & std::KeyModifierShift) != 0, before);
+    }
+    changed();
+    *dirty = dirty->unite(before);
+    return true;
+}
+
+bool start_pointer(const std::Event& event, std::uint16_t previousButtons, const TaskbarLayout& layout,
+                   std::uint32_t screenW, std::uint32_t screenH, Rect* dirty) {
+    if (!gStartOpen || event.type != std::EventType::Pointer) return false;
+    const Rect c = card_rect(layout, screenW, screenH);
+    const int x = event.pointer.x, y = event.pointer.y;
+    const std::uint16_t pressedNow = event.pointer.buttons & ~previousButtons;
+    const int hit = hit_test(c, x, y);
+    if (hit != gHover && !(gPowerOpen && hit == HitNone && gHover >= HitPowerItem && gHover < HitPowerItem + 3 &&
+                           !pressedNow)) {
+        gHover = hit;
+        changed();
+        *dirty = dirty->unite(c);
+    }
+    if (event.pointer.action == std::PointerEventAction::Scroll && gView == View::AllApps && c.contains(x, y)) {
+        const int step = event.pointer.deltaY > 0 ? -1 : 1;
+        const int top = gListTop + step;
+        if (top >= 0 && top <= gAppCount - list_rows(c)) {
+            gListTop = top;
+            changed();
+            *dirty = dirty->unite(c);
+        }
+        return true;
+    }
+    if (!pressedNow) {
+        return c.contains(x, y) || (gPowerOpen && power_menu(c).contains(x, y));
+    }
+    *dirty = dirty->unite(c);
+    if (hit == HitNone) {
+        // Elsewhere: closes. The taskbar's own controls still work (the
+        // start button toggles, so it closes here and stays closed).
+        close_menu();
+        const TaskbarHit bar = taskbar_hit(layout, x, y);
+        return bar.kind == TaskbarHitKind::None || bar.kind == TaskbarHitKind::Start || bar.kind == TaskbarHitKind::Bar;
+    }
+    // A right press on an app: its menu (pin, unpin, move to the front).
+    if ((pressedNow & 0x2u) != 0) {
+        gMenuOpen = false;
+        if (hit >= HitPinned && hit < HitPinned + kMaxPinned) {
+            open_app_menu(c, gPinned[hit - HitPinned], x, y, true);
+        } else if (hit >= HitList && hit < HitList + kMaxApps) {
+            open_app_menu(c, gOrder[hit - HitList], x, y, false);
+        } else if (hit >= HitResult && hit < HitResult + kMaxResults && gResults[hit - HitResult].kind == ResultKind::App) {
+            open_app_menu(c, gResults[hit - HitResult].app, x, y, false);
+        }
+        changed();
+        return true;
+    }
+    if ((pressedNow & 0x1u) == 0) return true;   // only the left button acts
+    if (gMenuOpen && !(hit >= HitMenuItem && hit < HitMenuItem + 3)) {
+        gMenuOpen = false;   // a press elsewhere only closes the menu
+        changed();
+        return true;
+    }
+    if (hit == HitSearch) {
+        gFocus = Focus::Search;
+        gFocusVisible = false;
+        changed();
+        return true;
+    }
+    if (hit != HitPower && hit != HitAccount && !(hit >= HitPowerItem && hit < HitPowerItem + 3) &&
+        !(hit >= HitAccountItem && hit < HitAccountItem + 4)) {
+        gPowerOpen = gAccountOpen = false;
+    }
+    if (hit >= HitResult && hit < HitResult + kMaxResults) gSelected = hit - HitResult;
+    gFocusVisible = false;
+    activate(hit, c);
+    return true;
+}
+
+// ---- drawing ------------------------------------------------------------------
+
+namespace {
+
+void focus_ring(ui::Canvas& canvas, const Rect& r, int radius) {
+    if (!gFocusVisible) return;
+    const ui::Theme& t = ui::theme();
+    canvas.frame({ r.x - 4, r.y - 4, r.width + 8, r.height + 8 }, t.focus, 2, radius + 4);
+}
+
+void draw_image(ui::Canvas& canvas, const ui::Image& image, int x, int y) {
+    if (image.valid()) canvas.image(image, ui::Point { x, y });
+}
+
+void draw_centered(ui::Canvas& canvas, const ui::Image& image, const Rect& box) {
+    if (image.valid()) {
+        canvas.image(image, ui::Point { box.x + (box.width - image.width()) / 2, box.y + (box.height - image.height()) / 2 });
+    }
+}
+
+// A name with the matched part in a stronger weight.
+void draw_highlighted(ui::Canvas& canvas, const Rect& box, const char* text, int at, int length, const ui::Font& normal,
+                      const ui::Font& strong, ui::Color color) {
+    const int textLength = static_cast<int>(std::strlen(text));
+    if (at < 0 || length <= 0 || at + length > textLength) {
+        canvas.text(box, text, normal, color, ui::AlignLeft | ui::AlignMiddle);
+        return;
+    }
+    char part[160];
+    int x = box.x;
+    auto piece = [&](int from, int count, const ui::Font& font) {
+        if (count <= 0 || x >= box.right()) return;
+        const int n = count < static_cast<int>(sizeof(part)) - 1 ? count : static_cast<int>(sizeof(part)) - 1;
+        std::memcpy(part, text + from, static_cast<std::size_t>(n));
+        part[n] = '\0';
+        canvas.text({ x, box.y, box.right() - x, box.height }, part, font, color, ui::AlignLeft | ui::AlignMiddle);
+        x += font.width(part);
+    };
+    piece(0, at, normal);
+    piece(at, length, strong);
+    piece(at + length, textLength - at - length, normal);
+}
+
+void draw_search_box(ui::Canvas& canvas, const Rect& c) {
+    const ui::Theme& t = ui::theme();
+    const Rect box = search_box(c);
+    const bool active = gView != View::AllApps || gQueryLength;
+    canvas.fill_rounded(box, t.radius, t.window);
+    canvas.frame(box, active ? t.accent : t.borderControl, active ? 2 : 1, t.radius);
+    draw_image(canvas, gIcons.search, box.x + 12, box.y + 12);
+    const Rect text = { box.x + 38, box.y, box.width - 50, box.height };
+    if (gQueryLength) {
+        canvas.text(text, gQuery, t.font(), t.text, ui::AlignLeft | ui::AlignMiddle);
+    } else {
+        canvas.text(text, "Type to search apps, files and settings", t.font(), t.textDim, ui::AlignLeft | ui::AlignMiddle);
+    }
+    if (active) {
+        const int caretX = text.x + (gQueryLength ? t.font().width(gQuery) : 0);
+        if (caretX < box.right() - 8) canvas.fill({ caretX, box.y + 10, 1, 20 }, t.accent);
+    }
+}
+
+void draw_button(ui::Canvas& canvas, const Rect& r, const char* label, const ui::Image* leading, const ui::Image* trailing,
+                 bool hover) {
+    const ui::Theme& t = ui::theme();
+    canvas.fill_rounded(r, t.rowRadius, hover ? t.controlHover : t.subtle);
+    int x = r.x + 10;
+    if (leading) {
+        draw_image(canvas, *leading, r.x + 8, r.y + (r.height - 16) / 2);
+        x = r.x + 28;
+    }
+    canvas.text({ x, r.y, r.width - (x - r.x) - (trailing ? 26 : 8), r.height }, label, t.fontMedium(), t.text,
+                ui::AlignLeft | ui::AlignMiddle);
+    if (trailing) draw_image(canvas, *trailing, r.right() - 24, r.y + (r.height - 16) / 2);
+}
+
+void draw_main(ui::Canvas& canvas, const Rect& c) {
+    const ui::Theme& t = ui::theme();
+    canvas.text({ c.x + 24, c.y + 84, 200, 24 }, "Pinned", t.fontTitle(), t.text, ui::AlignLeft | ui::AlignMiddle);
+    draw_button(canvas, all_apps_button(c), "All apps", nullptr, &gIcons.chevron, gHover == HitAllApps);
+    if (gFocus == Focus::AllAppsButton) focus_ring(canvas, all_apps_button(c), t.rowRadius);
+    const int count = pinned_visible(c);
+    if (count == 0) {
+        canvas.text({ c.x + 24, c.y + 130, c.width - 48, 40 }, "Pin apps you use often: right-click any app in All apps.",
+                    t.font(), t.textDim, ui::AlignLeft | ui::AlignMiddle);
+    }
+    for (int i = 0; i < count; ++i) {
+        App& app = gApps[gPinned[i]];
+        app_icons(app);
+        const Rect cell = pinned_cell(c, i);
+        const bool focused = gFocus == Focus::Pinned && gPinnedFocus == i;
+        if (gHover == HitPinned + i || (focused && gFocusVisible)) canvas.fill_rounded(cell, t.radius, t.subtle);
+        const Rect tile = { cell.x + 45, cell.y + 10, 48, 48 };
+        canvas.fill_rounded(tile, 12, t.accentSoft);
+        draw_centered(canvas, app.tile, tile);
+        canvas.text({ cell.x + 4, cell.y + 64, cell.width - 8, 18 }, app.name, t.fontSmall(), t.text,
+                    ui::AlignCenter | ui::AlignMiddle);
+        if (focused) focus_ring(canvas, cell, t.radius);
+    }
+    if (!recent_shown()) return;
+    canvas.text({ c.x + 24, c.y + 308, 200, 24 }, "Recent", t.fontTitle(), t.text, ui::AlignLeft | ui::AlignMiddle);
+    for (int i = 0; i < gRecentCount; ++i) {
+        const Rect r = recent_rect(c, i);
+        if (gHover == HitRecent + i) canvas.fill_rounded(r, t.radius, t.subtle);
+        const bool folder = is_dir(gRecent[i]);
+        const Rect tile = { r.x + 6, r.y + 6, 36, 36 };
+        canvas.fill_rounded(tile, t.radius, t.canvas);
+        draw_centered(canvas, folder ? gIcons.folderAccent : gIcons.file, tile);
+        const char* slash = last_of(gRecent[i], '/');
+        canvas.text({ r.x + 52, r.y + 5, r.width - 60, 20 }, slash ? slash + 1 : gRecent[i], t.font(), t.text,
+                    ui::AlignLeft | ui::AlignMiddle);
+        char where[IS_VALUE_MAX] = {};
+        copy(where, sizeof(where), gRecent[i]);
+        char* cut = last_of(where, '/');
+        if (cut) *(cut == where ? cut + 1 : cut) = '\0';
+        canvas.text({ r.x + 52, r.y + 25, r.width - 60, 18 }, where, t.fontSmall(), t.textDim,
+                    ui::AlignLeft | ui::AlignMiddle);
+    }
+}
+
+void draw_all_apps(ui::Canvas& canvas, const Rect& c) {
+    const ui::Theme& t = ui::theme();
+    draw_button(canvas, back_button(c), "Back", &gIcons.back, nullptr, gHover == HitBack);
+    canvas.text({ c.x + 120, c.y + 80, 200, 28 }, "All apps", t.fontTitle(), t.text, ui::AlignLeft | ui::AlignMiddle);
+    const int rows = list_rows(c);
+    char previous = 0;
+    for (int v = 0; v < rows; ++v) {
+        const int i = gListTop + v;
+        if (i >= gAppCount) break;
+        App& app = gApps[gOrder[i]];
+        app_icons(app);
+        const Rect row = list_row(c, v);
+        const bool focused = gFocusVisible && gListFocus == i;
+        if (gHover == HitList + i || focused) canvas.fill_rounded(row, t.rowRadius, t.subtle);
+        // The first app of each letter has the letter beside it.
+        const char letter = static_cast<char>(lower(app.name[0]) - 'a' + 'A');
+        const char before = i > 0 ? static_cast<char>(lower(gApps[gOrder[i - 1]].name[0]) - 'a' + 'A') : 0;
+        if (letter != before || v == 0) {
+            if (letter != previous) {
+                const char text[2] = { letter, '\0' };
+                canvas.text({ c.x + 16, row.y, 36, row.height }, text, t.fontMedium(), t.accent,
+                            ui::AlignCenter | ui::AlignMiddle);
+            }
+        }
+        previous = letter;
+        const Rect tile = { row.x + 6, row.y + 4, 32, 32 };
+        canvas.fill_rounded(tile, t.radius, t.accentSoft);
+        draw_centered(canvas, app.row, tile);
+        canvas.text({ row.x + 50, row.y, row.width - 60, row.height }, app.name, t.font(), t.text,
+                    ui::AlignLeft | ui::AlignMiddle);
+        if (app.note[0]) {
+            const int noteX = row.x + 50 + t.font().width(app.name) + 10;
+            canvas.text({ noteX, row.y, row.right() - noteX - 8, row.height }, app.note, t.fontSmall(), t.textDim,
+                        ui::AlignLeft | ui::AlignMiddle);
+        }
+        if (focused) focus_ring(canvas, row, t.rowRadius);
+    }
+    if (gAppCount > rows) {
+        const int trackY = c.y + kListTop + 4;
+        const int trackH = rows * kListRow - 8;
+        const int thumbH = trackH * rows / gAppCount;
+        const int thumbY = trackY + (trackH - thumbH) * gListTop / (gAppCount - rows);
+        canvas.fill_rounded({ c.right() - 8, thumbY, 3, thumbH }, 2, t.thumb);
+    }
+}
+
+void result_texts(const Result& r, char* title, std::size_t titleSize, char* sub, std::size_t subSize) {
+    title[0] = sub[0] = '\0';
+    switch (r.kind) {
+    case ResultKind::App:
+        copy(title, titleSize, gApps[r.app].name);
+        copy(sub, subSize, "App");
+        return;
+    case ResultKind::File:
+    case ResultKind::Folder: {
+        const FileEntry& f = gFiles[r.file];
+        copy(title, titleSize, f.name);
+        // The folder it is in, ~ for home.
+        char folder[256] = {};
+        copy(folder, sizeof(folder), f.path);
+        char* slash = last_of(folder, '/');
+        if (slash) *(slash == folder ? slash + 1 : slash) = '\0';
+        copy(sub, subSize, folder);
+        return;
+    }
+    case ResultKind::Command: {
+        const char* command = gQuery;
+        while (*command == ' ' || *command == '>') ++command;
+        copy(title, titleSize, command[0] ? command : "Type a command");
+        copy(sub, subSize, "Run in Terminal");
+        return;
+    }
+    case ResultKind::RunInTerminal:
+        copy(title, titleSize, "Run \xE2\x80\x9C");
+        append(title, titleSize, gQuery);
+        append(title, titleSize, "\xE2\x80\x9D in Terminal");
+        copy(sub, subSize, "Command");
+        return;
+    case ResultKind::SearchFiles:
+        copy(title, titleSize, "Search in Files");
+        copy(sub, subSize, home_dir());
+        return;
+    }
+}
+
+const ui::Image& result_icon(const Result& r, bool big) {
+    switch (r.kind) {
+    case ResultKind::App: {
+        App& app = gApps[r.app];
+        app_icons(app);
+        return big ? app.big : app.tile;
+    }
+    case ResultKind::Folder: return gIcons.folderAccent;
+    case ResultKind::Command:
+    case ResultKind::RunInTerminal: return gIcons.terminal;
+    case ResultKind::SearchFiles: return gIcons.folderAccent;
+    default: return gIcons.file;
+    }
+}
+
+void draw_search(ui::Canvas& canvas, const Rect& c) {
+    const ui::Theme& t = ui::theme();
+    if (gResultCount == 0) return;
+    const bool nothing = gResults[0].kind == ResultKind::SearchFiles;
+    if (nothing) {
+        char line[200] = "Nothing matches \xE2\x80\x9C";
+        append(line, sizeof(line), gQuery);
+        append(line, sizeof(line), "\xE2\x80\x9D.");
+        canvas.text({ c.x + 24, c.y + 84, 260, 24 }, line, t.fontMedium(), t.text, ui::AlignLeft | ui::AlignMiddle);
+    }
+    for (int i = 0; i < gResultCount; ++i) {
+        const Result& r = gResults[i];
+        const Rect row = result_rect(c, i);
+        const char* g = group_of(i);
+        if (!nothing && g[0] && (i == 0 || std::strcmp(g, group_of(i - 1)) != 0)) {
+            canvas.text({ c.x + 24, row.y - 20, 240, 16 }, g, t.fontLabel(), t.textDim, ui::AlignLeft | ui::AlignMiddle);
+        }
+        const bool selected = i == gSelected;
+        if (selected) {
+            canvas.fill_rounded(row, t.radius, t.selection);
+            canvas.fill_rounded({ row.x, row.y + (row.height - 16) / 2, 3, 16 }, 2, t.selectionMarker);
+        } else if (gHover == HitResult + i) {
+            canvas.fill_rounded(row, t.radius, t.controlHover);
+        }
+        char title[200], sub[200];
+        result_texts(r, title, sizeof(title), sub, sizeof(sub));
+        const ui::Image& image = result_icon(r, false);
+        if (i == 0 && !nothing) {
+            const Rect tile = { row.x + 12, row.y + 10, 44, 44 };
+            canvas.fill_rounded(tile, 10, r.kind == ResultKind::App ? t.window : t.subtle);
+            draw_centered(canvas, image, tile);
+            draw_highlighted(canvas, { row.x + 68, row.y + 12, row.width - 76, 20 }, title,
+                             r.kind == ResultKind::Command ? -1 : r.matchAt, r.matchLength, t.font(), t.fontTitle(), t.text);
+            canvas.text({ row.x + 68, row.y + 34, row.width - 76, 16 }, sub, t.fontSmall(), t.textDim,
+                        ui::AlignLeft | ui::AlignMiddle);
+        } else {
+            draw_centered(canvas, image, { row.x + 12, row.y + 14, 20, 20 });
+            draw_highlighted(canvas, { row.x + 44, row.y + 5, row.width - 52, 20 }, title,
+                             (r.kind == ResultKind::App || r.kind == ResultKind::File || r.kind == ResultKind::Folder) ? r.matchAt : -1,
+                             r.matchLength, t.font(), t.fontMedium(), t.text);
+            canvas.text({ row.x + 44, row.y + 25, row.width - 52, 16 }, sub, t.fontSmall(), t.textDim,
+                        ui::AlignLeft | ui::AlignMiddle);
+        }
+    }
+
+    // The preview of the selected result and its actions.
+    canvas.fill({ c.x + 292, c.y + 84, 1, c.height - 64 - 84 - 24 }, t.divider);
+    const Result& r = gResults[gSelected];
+    char title[200], sub[200];
+    result_texts(r, title, sizeof(title), sub, sizeof(sub));
+    const Rect pane = { c.x + 293, c.y + 84, c.width - 293, c.height - 84 - 64 };
+    const Rect tile = { pane.x + (pane.width - 72) / 2, c.y + 108, 72, 72 };
+    canvas.fill_rounded(tile, 16, r.kind == ResultKind::App ? t.accentSoft : t.subtle);
+    draw_centered(canvas, result_icon(r, true), tile);
+    canvas.text({ pane.x + 16, c.y + 190, pane.width - 32, 28 }, title, t.fontHeading(), t.text,
+                ui::AlignCenter | ui::AlignMiddle);
+    char kind[260] = {};
+    if (r.kind == ResultKind::App) {
+        copy(kind, sizeof(kind), "App \xC2\xB7 ");
+        append(kind, sizeof(kind), gApps[r.app].dir);
+    } else if (r.kind == ResultKind::File || r.kind == ResultKind::Folder) {
+        copy(kind, sizeof(kind), r.kind == ResultKind::Folder ? "Folder \xC2\xB7 " : "File \xC2\xB7 ");
+        append(kind, sizeof(kind), sub);
+    } else {
+        copy(kind, sizeof(kind), sub);
+    }
+    canvas.text({ pane.x + 16, c.y + 220, pane.width - 32, 18 }, kind, t.fontSmall(), t.textDim,
+                ui::AlignCenter | ui::AlignMiddle);
+    canvas.fill({ pane.x + 24, c.y + 256, pane.width - 48, 1 }, t.divider);
+    for (int i = 0; i < action_count(r); ++i) {
+        const Rect a = action_rect(c, i);
+        const Action action = action_at(r, i);
+        const bool selected = gInActions && gAction == i;
+        if (selected || gHover == HitAction + i) canvas.fill_rounded(a, t.rowRadius, t.subtle);
+        const ui::Image& image = action == Action::Open ? gIcons.external
+                                 : action == Action::OpenLocation ? gIcons.folder
+                                 : action == Action::CopyPath ? gIcons.copy
+                                 : gIcons.external;
+        draw_centered(canvas, image, { a.x + 8, a.y + 8, 20, 20 });
+        canvas.text({ a.x + 36, a.y, a.width - 44, a.height }, action_label(r, action), t.font(), t.text,
+                    ui::AlignLeft | ui::AlignMiddle);
+        if (selected) focus_ring(canvas, a, t.rowRadius);
+    }
+}
+
+void draw_footer(ui::Canvas& canvas, const Rect& c) {
+    const ui::Theme& t = ui::theme();
+    const Rect f = footer(c);
+    // The card's bottom corners are the footer's.
+    canvas.fill_rounded({ f.x + 1, f.y, f.width - 2, f.height - 1 }, t.windowRadius - 1, t.canvas);
+    canvas.fill({ f.x + 1, f.y, f.width - 2, t.windowRadius }, t.canvas);
+    canvas.fill({ f.x + 1, f.y, f.width - 2, 1 }, t.border);
+    const Rect account = account_rect(c);
+    if (gHover == HitAccount || gAccountOpen) canvas.fill_rounded(account, t.radius, t.controlHover);
+    canvas.fill_circle({ account.x + 24, account.y + 22 }, 16, t.accentSoft);
+    const ac_account* who = session_account();
+    const char initial[2] = { who ? ac_initial(who) : 'R', '\0' };
+    canvas.text({ account.x + 8, account.y + 6, 32, 32 }, initial, t.fontTitle(), t.accent, ui::AlignCenter | ui::AlignMiddle);
+    canvas.text({ account.x + 50, account.y + 4, 160, 18 }, who ? who->display_name : "root", t.fontMedium(), t.text,
+                ui::AlignLeft | ui::AlignMiddle);
+    canvas.text({ account.x + 50, account.y + 23, 160, 16 },
+                !who || (who->flags & AC_ADMIN) ? "Administrator" : "Standard user", t.fontSmall(), t.textDim,
+                ui::AlignLeft | ui::AlignMiddle);
+    if (gFocus == Focus::Account) focus_ring(canvas, account, t.radius);
+    auto button = [&](const Rect& r, const ui::Image& image, int hit, Focus focus, bool on) {
+        if (gHover == hit || on) canvas.fill_rounded(r, t.radius, t.controlHover);
+        draw_centered(canvas, image, r);
+        if (gFocus == focus) focus_ring(canvas, r, t.radius);
+    };
+    if (gHasFiles) button(files_button(c), gIcons.folder, HitFiles, Focus::FilesButton, false);
+    if (gHasSettings) button(settings_button(c), gIcons.gear, HitSettings, Focus::SettingsButton, false);
+    button(power_button(c), gIcons.power, HitPower, Focus::Power, gPowerOpen);
+}
+
+void draw_small_menu(ui::Canvas& canvas, const Rect& menu, int base, const char* const* labels,
+                     const ui::Image* const* images, int count) {
+    const ui::Theme& t = ui::theme();
+    canvas.fill_rounded(menu, t.cardRadius, t.window);
+    canvas.frame(menu, t.border, 1, t.cardRadius);
+    for (int i = 0; i < count; ++i) {
+        const Rect item = { menu.x + 6, menu.y + 6 + i * 40, menu.width - 12, 40 };
+        if (gHover == base + i) canvas.fill_rounded(item, t.rowRadius, t.subtle);
+        if (images[i]) draw_centered(canvas, *images[i], { item.x + 8, item.y + 10, 20, 20 });
+        canvas.text({ item.x + 36, item.y, item.width - 44, item.height }, labels[i], t.font(), t.text,
+                    ui::AlignLeft | ui::AlignMiddle);
+    }
+}
+
+void draw_confirm(ui::Canvas& canvas, const Rect& c) {
+    const ui::Theme& t = ui::theme();
+    canvas.fill_rounded(c, t.windowRadius, ui::Color { t.scrim.b, t.scrim.g, t.scrim.r, t.scrim.a });
+    const Rect m = confirm_rect(c);
+    canvas.fill_rounded(m, t.cardRadius, t.window);
+    canvas.frame(m, t.border, 1, t.cardRadius);
+    canvas.text({ m.x + 20, m.y + 18, m.width - 40, 24 }, gConfirmAction == 1 ? "Restart?" : "Shut down?", t.fontTitle(), t.text,
+                ui::AlignLeft | ui::AlignMiddle);
+    canvas.text({ m.x + 20, m.y + 48, m.width - 40, 40 }, "Changes on the live system are lost when you restart.",
+                t.font(), t.textDim, ui::AlignLeft | ui::AlignMiddle);
+    const Rect ok = confirm_ok(c);
+    canvas.fill_rounded(ok, t.radius, gHover == HitConfirmOk ? t.accentHover : t.accent);
+    canvas.text(ok, gConfirmAction == 1 ? "Restart" : "Shut down", t.fontMedium(), t.accentText,
+                ui::AlignCenter | ui::AlignMiddle);
+    const Rect cancel = confirm_cancel(c);
+    canvas.fill_rounded(cancel, t.radius, gHover == HitConfirmCancel ? t.subtle : t.window);
+    canvas.frame(cancel, t.border, 1, t.radius);
+    canvas.text(cancel, "Cancel", t.fontMedium(), t.text, ui::AlignCenter | ui::AlignMiddle);
+}
+
+}  // namespace
+
+void draw_start_menu(ui::Canvas& canvas, const TaskbarLayout& layout, std::uint32_t screenW, std::uint32_t screenH) {
+    if (!gStartOpen) return;
+    load_icons();
+    const ui::Theme& t = ui::theme();
+    const Rect c = card_rect(layout, screenW, screenH);
+    canvas.fill_rounded(c, t.windowRadius, t.window);
+    draw_search_box(canvas, c);
+    if (gView == View::Main) draw_main(canvas, c);
+    else if (gView == View::AllApps) draw_all_apps(canvas, c);
+    else draw_search(canvas, c);
+    if (gFocus == Focus::Search && gFocusVisible && gView == View::Main) focus_ring(canvas, search_box(c), t.radius);
+    draw_footer(canvas, c);
+    canvas.frame(c, t.border, 1, t.windowRadius);
+    if (gPowerOpen) {
+        const char* const labels[] = { "Sign out", "Restart", "Shut down" };
+        const ui::Image* const images[] = { &gIcons.logOut, &gIcons.restart, &gIcons.power };
+        draw_small_menu(canvas, power_menu(c), HitPowerItem, labels, images, 3);
+    }
+    if (gAccountOpen) {
+        AccountItem items[4];
+        const int n = account_items(items);
+        const char* labels[4];
+        const ui::Image* images[4];
+        for (int i = 0; i < n; ++i) {
+            switch (items[i]) {
+            case AccountItem::Settings: labels[i] = "Account settings"; images[i] = &gIcons.gear; break;
+            case AccountItem::Lock: labels[i] = "Lock"; images[i] = &gIcons.lock; break;
+            case AccountItem::Switch: labels[i] = "Switch user"; images[i] = &gIcons.users; break;
+            case AccountItem::SignOut: labels[i] = "Sign out"; images[i] = &gIcons.logOut; break;
+            }
+        }
+        draw_small_menu(canvas, account_menu(c), HitAccountItem, labels, images, n);
+    }
+    if (gMenuOpen) {
+        const char* labels[3];
+        const ui::Image* images[3];
+        for (int i = 0; i < gMenuCount; ++i) {
+            labels[i] = gMenuActions[i] == MenuAction::Pin     ? "Pin to Start"
+                        : gMenuActions[i] == MenuAction::Unpin ? "Unpin from Start"
+                                                               : "Move to the front";
+            images[i] = gMenuActions[i] == MenuAction::Pin ? &gIcons.plus : gMenuActions[i] == MenuAction::Unpin ? &gIcons.close : &gIcons.back;
+        }
+        draw_small_menu(canvas, menu_rect(c), HitMenuItem, labels, images, gMenuCount);
+    }
+    if (gConfirmLive) draw_confirm(canvas, c);
+}

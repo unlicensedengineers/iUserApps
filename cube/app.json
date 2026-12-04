@@ -1,0 +1,15 @@
+// The spinning cube, /Apps/Cube (plans/layout.md).
+{
+	"name": "Cube",
+	"description": {
+		"default": "A spinning cube",
+		"fr-FR": "Un cube qui tourne",
+	},
+	"launch": "cube.app",
+	"icon": "cube.svg",
+	"keywords": ["3d", "gpu", "demo", "opengl", "vulkan"],
+	"extra": {
+		"window": "Cube",
+		"note": "GPU demo",
+	},
+}

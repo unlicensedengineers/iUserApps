@@ -1,0 +1,14 @@
+// The file browser, /Apps/Files (plans/layout.md).
+{
+	"name": "Files",
+	"description": {
+		"default": "Browse the folders and disks",
+		"fr-FR": "Parcourir les dossiers et les disques",
+	},
+	"launch": "files.app",
+	"icon": "files.svg",
+	"keywords": ["files", "folders", "explorer", "disks", "browse"],
+	"extra": {
+		"window": "File Browser",
+	},
+}
