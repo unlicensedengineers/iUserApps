@@ -35,17 +35,18 @@ constexpr int kWidth = 680;
 constexpr int kHeight = 620;
 constexpr int kMaxApps = 48;
 constexpr int kMaxPinned = 16;
-constexpr int kFooterY = 556;
 constexpr int kCellH = 104;     // a pinned cell (96) and the gap below it
 constexpr int kListTop = 120;     // All apps: the first row
 constexpr int kListRow = 48;      // a row and the gap below it
 constexpr int kMaxFiles = 1500;   // names the file search walks at most
 constexpr int kMaxResults = 24;
 
-// The pinned apps by default (spec §4.2): the first bundle of each choice.
+// The pinned apps by default, in the design's order (Figma 03 Launcher):
+// the first installed bundle of each choice; apps not installed are left out.
 const char* const kDefaultPins[][2] = {
-    { "Terminal", nullptr }, { "Files", nullptr }, { "Ladybird", "NetSurf" }, { "Notepad", nullptr },
-    { "Settings", nullptr }, { "Wallpapers", nullptr }, { "Cube", nullptr }, { "Store", nullptr },
+    { "Files", nullptr },  { "Terminal", nullptr }, { "Ladybird", "NetSurf" }, { "Store", nullptr },
+    { "Music", nullptr },  { "Settings", nullptr }, { "Photos", nullptr },     { "Mail", nullptr },
+    { "Calendar", nullptr }, { "Notes", "Notepad" }, { "Calculator", nullptr }, { "Monitor", "Task Manager" },
 };
 
 enum class View { Main, AllApps, Search };
@@ -136,6 +137,10 @@ struct Icons {
     bool loaded = false;
     ui::Image search, chevron, back, folder, gear, power, file, fileDim, folderAccent, external, logOut, restart,
         terminal, copy, plus, close, lock, users;
+    // Figma "03 Launcher": the field's 18 px search, the headers' 14 px
+    // chevron, the footer's 16 px buttons, Recent's 16 px kinds.
+    ui::Image fieldSearch, chevronSmall, footGear, footLock, footPower, recentText, recentImage, recentCode,
+        recentFolder, recentFile;
 } gIcons;
 
 bool live_system();
@@ -346,6 +351,17 @@ void load_icons() {
     icon(gIcons.close, "close", 16, t.text);
     icon(gIcons.lock, "lock", 18, t.text);
     icon(gIcons.users, "users", 18, t.text);
+    const ui::Color strong = t.color("text/strong", t.text);
+    icon(gIcons.fieldSearch, "search", 18, t.textDim);
+    icon(gIcons.chevronSmall, "chevron-right", 14, strong);
+    icon(gIcons.footGear, "settings", 16, strong);
+    icon(gIcons.footLock, "lock", 16, strong);
+    icon(gIcons.footPower, "power", 16, strong);
+    icon(gIcons.recentText, "file-text", 16, strong);
+    icon(gIcons.recentImage, "image", 16, t.color("app/violet", t.accent));
+    icon(gIcons.recentCode, "code", 16, t.color("app/green", t.accent));
+    icon(gIcons.recentFolder, "folder", 16, t.color("app/blue", t.accent));
+    icon(gIcons.recentFile, "file", 16, strong);
     gIcons.loaded = true;
 }
 
@@ -829,6 +845,12 @@ void close_menu() {
 
 // ---- layout -------------------------------------------------------------------
 
+// The panel as Figma "03 Launcher" draws it (680 wide, a 1 px border, its
+// content 20 px inside that): the search field, Pinned (cells of 100 x 96
+// spread over the width, 8 apart), Recent (rows of 44) and the footer (60).
+constexpr int kInset = 21;          // the border and the content's padding
+constexpr int kCellW = 100, kCellRowH = 96, kCellGap = 8;
+constexpr int kFooterH = 60;
 int pinned_columns(int width) { return width < 520 ? 3 : width < 660 ? 4 : 6; }
 // Recent shows the newest three as rows (Zandex design).
 int recent_count() { return gRecentCount < 3 ? gRecentCount : 3; }
@@ -840,12 +862,14 @@ int pinned_rows(int width) {
     const int rows = (gPinnedCount + cols - 1) / cols;
     return rows < 1 ? 1 : rows > 3 ? 3 : rows;
 }
-// The main page's height: search, Pinned, Recent and the footer, so the card
-// is as tall as what it shows. Search and All apps get more room for lists.
+int grid_height(int rows) { return rows * kCellRowH + (rows - 1) * kCellGap; }
+// The main page's height: search, Pinned, Recent and the footer, so the
+// panel is as tall as what it shows. Search and All apps get more room for
+// lists.
 int main_height(int width) {
-    int h = 124 + pinned_rows(width) * kCellH + 4;
-    if (recent_shown()) h += 52 + recent_count() * 44 + 8;
-    return h + 64;
+    int h = kInset + 44 + 20 + 28 + 20 + grid_height(pinned_rows(width)) + 20;
+    if (recent_shown()) h += 28 + 20 + recent_count() * 44 + 20;
+    return h + kFooterH + 1;
 }
 
 Rect card_rect(const TaskbarLayout& layout, std::uint32_t screenW, std::uint32_t screenH) {
@@ -859,39 +883,43 @@ Rect card_rect(const TaskbarLayout& layout, std::uint32_t screenW, std::uint32_t
     return { x, bottom - height, width, height };
 }
 
-// Rectangles relative to the card's origin (Figma 01c/01d).
-Rect search_box(const Rect& c) { return { c.x + 20, c.y + 20, c.width - 40, 44 }; }
-Rect all_apps_button(const Rect& c) { return { c.right() - 20 - 92, c.y + 84, 92, 28 }; }
-Rect back_button(const Rect& c) { return { c.x + 24, c.y + 80, 80, 28 }; }
+Rect search_box(const Rect& c) { return { c.x + kInset, c.y + kInset, c.width - 2 * kInset, 44 }; }
+int header_y(const Rect& c) { return c.y + kInset + 44 + 20; }
+Rect all_apps_button(const Rect& c) { return { c.right() - kInset - 86, header_y(c), 86, 28 }; }
+Rect back_button(const Rect& c) { return { c.x + kInset, header_y(c), 80, 28 }; }
 int pinned_columns(const Rect& c) { return pinned_columns(c.width); }
+int grid_top(const Rect& c) { return header_y(c) + 28 + 20; }
 Rect pinned_cell(const Rect& c, int i) {
     const int cols = pinned_columns(c);
-    const int w = (c.width - 40) / cols;
-    return { c.x + 20 + (i % cols) * w, c.y + 124 + (i / cols) * kCellH, w, 96 };
+    const int span = c.width - 2 * kInset - kCellW;
+    const int col = i % cols;
+    const int x = c.x + kInset + (cols > 1 ? (span * col + (cols - 1) / 2) / (cols - 1) : span / 2);
+    return { x, grid_top(c) + (i / cols) * (kCellRowH + kCellGap), kCellW, kCellRowH };
 }
 int pinned_visible(const Rect& c) {
     int rows = pinned_rows(c.width);
-    const int fit = (c.height - 64 - 124) / kCellH;   // a short screen
+    const int fit = (c.height - kFooterH - (grid_top(c) - c.y)) / (kCellRowH + kCellGap);   // a short screen
     if (rows > fit) rows = fit < 1 ? 1 : fit;
     const int max = rows * pinned_columns(c);
     return gPinnedCount < max ? gPinnedCount : max;
 }
-// Recent: its heading under Pinned, then a row of 44 per file.
+// Recent: its heading 20 under Pinned, then a row of 44 per file.
 int recent_heading_y(const Rect& c) {
     const int cols = pinned_columns(c);
     const int rows = (pinned_visible(c) + cols - 1) / cols;
-    return c.y + 124 + (rows < 1 ? 1 : rows) * kCellH + 4;
+    return grid_top(c) + grid_height(rows < 1 ? 1 : rows) + 20;
 }
-Rect recent_rect(const Rect& c, int i) { return { c.x + 20, recent_heading_y(c) + 40 + i * 44, c.width - 40, 44 }; }
-Rect footer(const Rect& c) { return { c.x, c.bottom() - 64, c.width, 64 }; }
-Rect account_rect(const Rect& c) { return { c.x + 16, c.bottom() - 54, 220, 44 }; }
+Rect more_button(const Rect& c) { return { c.right() - kInset - 68, recent_heading_y(c), 68, 28 }; }
+Rect recent_rect(const Rect& c, int i) { return { c.x + kInset, recent_heading_y(c) + 48 + i * 44, c.width - 2 * kInset, 44 }; }
+Rect footer(const Rect& c) { return { c.x + 1, c.bottom() - 1 - kFooterH, c.width - 2, kFooterH }; }
+Rect account_rect(const Rect& c) { const Rect f = footer(c); return { f.x + 12, f.y + 8, 240, 44 }; }
 // The footer's buttons, right to left: power, lock (when the session can be
 // locked), settings (Zandex design).
 bool can_lock() { return greeter_enabled() && session_account() != nullptr; }
-Rect power_button(const Rect& c) { return { c.right() - 60, c.bottom() - 48, 36, 36 }; }
-Rect lock_button(const Rect& c) { return { c.right() - 108, c.bottom() - 48, 36, 36 }; }
-Rect settings_button(const Rect& c) { return { c.right() - (can_lock() ? 156 : 108), c.bottom() - 48, 36, 36 }; }
-Rect power_menu(const Rect& c) { return { c.right() - 244, c.bottom() - 64 - 8 - 132, 220, 132 }; }
+Rect power_button(const Rect& c) { return { c.right() - 49, footer(c).y + 13, 36, 36 }; }
+Rect lock_button(const Rect& c) { return { c.right() - 97, footer(c).y + 13, 36, 36 }; }
+Rect settings_button(const Rect& c) { return { c.right() - (can_lock() ? 145 : 97), footer(c).y + 13, 36, 36 }; }
+Rect power_menu(const Rect& c) { return { c.right() - 244, footer(c).y - 8 - 132, 220, 132 }; }
 Rect power_item(const Rect& c, int i) { const Rect m = power_menu(c); return { m.x + 6, m.y + 6 + i * 40, m.width - 12, 40 }; }
 enum class AccountItem { Settings, Lock, Switch, SignOut };
 int account_items(AccountItem* out) {
@@ -910,7 +938,7 @@ int account_item_count() {
 }
 Rect account_menu(const Rect& c) {
     const int h = 12 + account_item_count() * 40;
-    return { c.x + 16, c.bottom() - 64 - 8 - h, 240, h };
+    return { c.x + 16, footer(c).y - 8 - h, 240, h };
 }
 Rect account_item(const Rect& c, int i) { const Rect m = account_menu(c); return { m.x + 6, m.y + 6 + i * 40, m.width - 12, 40 }; }
 Rect menu_rect(const Rect& c) { return { c.x + gMenuX, c.y + gMenuY, 200, 12 + gMenuCount * 40 }; }
@@ -918,7 +946,7 @@ Rect menu_item(const Rect& c, int i) { const Rect m = menu_rect(c); return { m.x
 Rect confirm_rect(const Rect& c) { return { c.x + 60, c.y + (c.height - 180) / 2, c.width - 120, 180 }; }
 Rect confirm_ok(const Rect& c) { const Rect m = confirm_rect(c); return { m.right() - 16 - 104, m.bottom() - 16 - 36, 104, 36 }; }
 Rect confirm_cancel(const Rect& c) { const Rect ok = confirm_ok(c); return { ok.x - 8 - 92, ok.y, 92, 36 }; }
-int list_rows(const Rect& c) { return (c.height - 64 - kListTop) / kListRow; }
+int list_rows(const Rect& c) { return (c.height - kFooterH - 1 - kListTop) / kListRow; }
 Rect list_row(const Rect& c, int visibleIndex) { return { c.x + 52, c.y + kListTop + 4 + visibleIndex * kListRow, c.width - 68, 40 }; }
 
 // Search: the left pane's rows (y of each result), the right pane's actions.
@@ -943,7 +971,7 @@ Rect action_rect(const Rect& c, int i) { return { c.x + 309, c.y + 268 + i * 40,
 // Hit codes for the pointer.
 enum Hit {
     HitNone = -1,
-    HitSearch = 1000, HitAllApps, HitBack, HitAccount, HitLock, HitSettings, HitPower,
+    HitSearch = 1000, HitAllApps, HitBack, HitAccount, HitLock, HitSettings, HitPower, HitMore,
     HitPowerItem = 1100,   // + i
     HitAccountItem = 1200, // + i
     HitConfirmOk = 1300, HitConfirmCancel,
@@ -985,6 +1013,7 @@ int hit_test(const Rect& c, int x, int y) {
     if (can_lock() && lock_button(c).contains(x, y)) return HitLock;
     if (gView == View::Main) {
         if (all_apps_button(c).contains(x, y)) return HitAllApps;
+        if (recent_shown() && more_button(c).contains(x, y)) return HitMore;
         for (int i = 0; i < pinned_visible(c); ++i) {
             if (pinned_cell(c, i).contains(x, y)) return HitPinned + i;
         }
@@ -1129,6 +1158,8 @@ void activate(int hit, const Rect& c) {
         gListTop = gListFocus = 0;
     } else if (hit == HitBack) {
         gView = View::Main;
+    } else if (hit == HitMore) {
+        open_in_files(home_dir());
     } else if (hit == HitPower) {
         gPowerOpen = !gPowerOpen;
         gAccountOpen = false;
@@ -1585,25 +1616,32 @@ void draw_search_box(ui::Canvas& canvas, const Rect& c) {
     const ui::Theme& t = ui::theme();
     const Rect box = search_box(c);
     const bool active = gView != View::AllApps || gQueryLength;
-    canvas.fill_rounded(box, t.radius, t.window);
+    canvas.fill_rounded(box, t.radius, t.field);
     canvas.frame(box, active ? t.accent : t.borderControl, active ? 2 : 1, t.radius);
-    draw_image(canvas, gIcons.search, box.x + 14, box.y + (box.height - 16) / 2);
-    const Rect text = { box.x + 42, box.y, box.width - 54, box.height };
+    draw_image(canvas, gIcons.fieldSearch, box.x + 16, box.y + 13);
+    const Rect text = { box.x + 44, box.y + 14, box.width - 44 - 66, 16 };
     if (gQueryLength) {
-        canvas.text(text, gQuery, t.font(), t.text, ui::AlignLeft | ui::AlignMiddle);
+        canvas.text(text, gQuery, t.fontMedium(), t.text, ui::AlignLeft | ui::AlignMiddle);
     } else {
-        canvas.text(text, "Search apps, files and settings", t.font(), t.textDim, ui::AlignLeft | ui::AlignMiddle);
-        // The key that opens this, as a small key cap on the right.
-        const ui::Font& mono = mono_small();
-        const int capW = mono.width("Super") + 20;
-        const Rect cap = { box.right() - 10 - capW, box.y + (box.height - 22) / 2, capW, 22 };
+        canvas.text(text, "Search apps, files and settings", t.fontMedium(), t.textDim, ui::AlignLeft | ui::AlignMiddle);
+        // The key that opens it, as a key cap 10 from the right.
+        const Rect cap = { box.right() - 10 - 47, box.y + 11, 47, 22 };
         canvas.frame(cap, t.border, 1, 4);
-        canvas.text(cap, "Super", mono, t.textDim, ui::AlignCenter | ui::AlignMiddle);
+        canvas.text({ cap.x, cap.y + 3, cap.width, 16 }, "Super", mono_small(), t.textDim, ui::AlignCenter | ui::AlignMiddle);
     }
     if (active) {
-        const int caretX = text.x + (gQueryLength ? t.font().width(gQuery) : 0);
-        if (caretX < box.right() - 8) canvas.fill({ caretX, box.y + 12, 1, 20 }, t.accent);
+        const int caretX = text.x + (gQueryLength ? t.fontMedium().width(gQuery) : 0);
+        if (caretX < box.right() - 8) canvas.fill({ caretX, box.y + 13, 2, 18 }, t.text);
     }
+}
+
+// A header's ghost button: its label, then a 14 px chevron 6 after it.
+void draw_ghost_link(ui::Canvas& canvas, const Rect& r, const char* label, bool hover) {
+    const ui::Theme& t = ui::theme();
+    if (hover) canvas.fill_rounded(r, t.radius, t.subtle);
+    canvas.text({ r.x + 8, r.y + 6, r.width - 30, 16 }, label, t.fontMedium(), t.color("text/strong", t.text),
+                ui::AlignLeft | ui::AlignMiddle);
+    draw_image(canvas, gIcons.chevronSmall, r.right() - 22, r.y + 7);
 }
 
 void draw_button(ui::Canvas& canvas, const Rect& r, const char* label, const ui::Image* leading, const ui::Image* trailing,
@@ -1620,54 +1658,135 @@ void draw_button(ui::Canvas& canvas, const Rect& r, const char* label, const ui:
     if (trailing) draw_image(canvas, *trailing, r.right() - 24, r.y + (r.height - 16) / 2);
 }
 
+// "10:20" today, "Yesterday", else "27 Nov": when a recent file last changed.
+void recent_when(const char* path, char* out, std::size_t size) {
+    out[0] = '\0';
+    std::Stat st = {};
+    if (std::stat(path, &st) == fail || st.st_mtime == 0) return;
+    const std::uint64_t now = std::Time::unix_seconds();
+    const std::uint64_t day = st.st_mtime / 86400ull, today = now / 86400ull;
+    const std::Time::DateTime at = std::Time::from_unix(st.st_mtime);
+    if (day == today) {
+        const char text[6] = { static_cast<char>('0' + at.hour / 10), static_cast<char>('0' + at.hour % 10), ':',
+                               static_cast<char>('0' + at.minute / 10), static_cast<char>('0' + at.minute % 10), '\0' };
+        copy(out, size, text);
+    } else if (day + 1 == today) {
+        copy(out, size, "Yesterday");
+    } else {
+        static const char* const kMonths[] = { "Jan", "Feb", "Mar", "Apr", "May", "Jun",
+                                               "Jul", "Aug", "Sep", "Oct", "Nov", "Dec" };
+        char text[12] = {};
+        int n = 0;
+        if (at.day >= 10) text[n++] = static_cast<char>('0' + at.day / 10);
+        text[n++] = static_cast<char>('0' + at.day % 10);
+        text[n++] = ' ';
+        copy(text + n, sizeof(text) - n, kMonths[(at.month + 11) % 12]);
+        copy(out, size, text);
+    }
+}
+
+// Where a recent file is: its folder under the home one as "Projects /
+// zandex" ("Documents"), else its folder's path.
+void recent_where(const char* path, char* out, std::size_t size) {
+    char dir[IS_VALUE_MAX] = {};
+    copy(dir, sizeof(dir), path);
+    char* cut = last_of(dir, '/');
+    if (cut) *(cut == dir ? cut + 1 : cut) = '\0';
+    const char* home = home_dir();
+    const std::size_t n = std::strlen(home);
+    const char* rel = nullptr;
+    if (std::strncmp(dir, home, n) == 0 && (dir[n] == '/' || dir[n] == '\0')) rel = dir[n] == '/' ? dir + n + 1 : "";
+    if (!rel) {
+        copy(out, size, dir);
+        return;
+    }
+    if (!rel[0]) {
+        copy(out, size, "Home");
+        return;
+    }
+    out[0] = '\0';
+    for (const char* p = rel; *p; ++p) {
+        if (*p == '/') append(out, size, " / ");
+        else {
+            const char ch[2] = { *p, '\0' };
+            append(out, size, ch);
+        }
+    }
+}
+
+// The kind a recent file is drawn as (Figma: text, image, code).
+const ui::Image& recent_icon(const char* path) {
+    if (is_dir(path)) return gIcons.recentFolder;
+    const char* dot = last_of(path, '.');
+    if (!dot) return gIcons.recentFile;
+    static const char* const kImages[] = { ".png", ".jpg", ".jpeg", ".gif", ".bmp", ".svg", ".webp" };
+    static const char* const kCode[] = { ".sh", ".c", ".h", ".cpp", ".hpp", ".cc", ".py", ".js", ".ts", ".rs",
+                                         ".go", ".java", ".lua", ".json", ".toml", ".yml", ".yaml", ".cmake" };
+    static const char* const kText[] = { ".txt", ".md", ".log", ".csv", ".ini", ".cfg", ".conf" };
+    for (const char* e : kImages) if (std::strcmp(dot, e) == 0) return gIcons.recentImage;
+    for (const char* e : kCode) if (std::strcmp(dot, e) == 0) return gIcons.recentCode;
+    for (const char* e : kText) if (std::strcmp(dot, e) == 0) return gIcons.recentText;
+    return gIcons.recentFile;
+}
+
 void draw_main(ui::Canvas& canvas, const Rect& c) {
     const ui::Theme& t = ui::theme();
-    canvas.text({ c.x + 20, c.y + 84, 200, 28 }, "Pinned", t.fontTitle(), t.text, ui::AlignLeft | ui::AlignMiddle);
-    // "All apps" as a link with its chevron; a soft fill under the pointer.
-    {
-        const Rect r = all_apps_button(c);
-        if (gHover == HitAllApps) canvas.fill_rounded(r, t.rowRadius, t.subtle);
-        canvas.text({ r.x, r.y, r.width - 26, r.height }, "All apps", t.font(), t.text, ui::AlignRight | ui::AlignMiddle);
-        draw_image(canvas, gIcons.chevron, r.right() - 22, r.y + (r.height - 16) / 2);
-    }
-    if (gFocus == Focus::AllAppsButton) focus_ring(canvas, all_apps_button(c), t.rowRadius);
+    const ui::Color strong = t.color("text/strong", t.text);
+    // Pinned: its heading (SemiBold 14, -0.5%) and All apps.
+    canvas.text({ c.x + kInset, header_y(c) + 4, 200, 20 }, "Pinned", t.fontTitle(), t.text, ui::AlignLeft | ui::AlignMiddle,
+                -0.07f);
+    draw_ghost_link(canvas, all_apps_button(c), "All apps", gHover == HitAllApps);
+    if (gFocus == Focus::AllAppsButton) focus_ring(canvas, all_apps_button(c), t.radius);
     const int count = pinned_visible(c);
     if (count == 0) {
-        canvas.text({ c.x + 20, c.y + 130, c.width - 40, 40 }, "Pin apps you use often: right-click any app in All apps.",
-                    t.font(), t.textDim, ui::AlignLeft | ui::AlignMiddle);
+        canvas.text({ c.x + kInset, grid_top(c), c.width - 2 * kInset, 40 },
+                    "Pin apps you use often: right-click any app in All apps.", t.font(), t.textDim,
+                    ui::AlignLeft | ui::AlignMiddle);
     }
+    // A cell: its 48 px tile (raised, a quiet line, 12 round) with the app's
+    // 24 px icon, its name in Medium 12 under it; the cell fills under the
+    // pointer.
     for (int i = 0; i < count; ++i) {
         App& app = gApps[gPinned[i]];
         app_icons(app);
         const Rect cell = pinned_cell(c, i);
         const bool focused = gFocus == Focus::Pinned && gPinnedFocus == i;
         if (gHover == HitPinned + i || (focused && gFocusVisible)) canvas.fill_rounded(cell, t.radius, t.subtle);
-        const Rect tile = { cell.x + (cell.width - 48) / 2, cell.y + 12, 48, 48 };
+        const Rect tile = { cell.x + 26, cell.y + 12, 48, 48 };
         canvas.fill_rounded(tile, t.tileRadius, t.subtle);
         canvas.frame(tile, t.divider, 1, t.tileRadius);
         draw_centered(canvas, app.tile, tile);
-        canvas.text({ cell.x + 4, cell.y + 66, cell.width - 8, 18 }, app.name, t.fontSmall(), t.text,
+        canvas.text({ cell.x, cell.y + 68, cell.width, 16 }, app.name, t.fontSmallMedium(), strong,
                     ui::AlignCenter | ui::AlignMiddle);
         if (focused) focus_ring(canvas, cell, t.radius);
     }
     if (!recent_shown()) return;
-    canvas.text({ c.x + 20, recent_heading_y(c), 200, 28 }, "Recent", t.fontTitle(), t.text, ui::AlignLeft | ui::AlignMiddle);
+    // Recent: its heading and More, then a row a file: its kind on a 28 px
+    // tile, its name (Regular 13) over its folder (Regular 12), when it
+    // changed on the right (JetBrains Mono 12).
+    canvas.text({ c.x + kInset, recent_heading_y(c) + 4, 200, 20 }, "Recent", t.fontTitle(), t.text,
+                ui::AlignLeft | ui::AlignMiddle, -0.07f);
+    draw_ghost_link(canvas, more_button(c), "More", gHover == HitMore);
     for (int i = 0; i < recent_count(); ++i) {
         const Rect r = recent_rect(c, i);
-        if (gHover == HitRecent + i) canvas.fill_rounded(r, t.rowRadius, t.subtle);
-        const bool folder = is_dir(gRecent[i]);
+        if (gHover == HitRecent + i) canvas.fill_rounded(r, t.radius, t.subtle);
         const Rect tile = { r.x + 8, r.y + 8, 28, 28 };
         canvas.fill_rounded(tile, 6, t.subtle);
-        draw_centered(canvas, folder ? gIcons.folderAccent : gIcons.file, tile);
+        draw_centered(canvas, recent_icon(gRecent[i]), tile);
+        char when[16];
+        recent_when(gRecent[i], when, sizeof(when));
+        const int whenW = when[0] ? mono12().width(when) : 0;
         const char* slash = last_of(gRecent[i], '/');
-        canvas.text({ r.x + 48, r.y + 4, r.width - 56, 20 }, slash ? slash + 1 : gRecent[i], t.font(), t.text,
+        canvas.text({ r.x + 48, r.y + 4, r.width - 56 - whenW - 12, 20 }, slash ? slash + 1 : gRecent[i], t.font(), t.text,
                     ui::AlignLeft | ui::AlignMiddle);
         char where[IS_VALUE_MAX] = {};
-        copy(where, sizeof(where), gRecent[i]);
-        char* cut = last_of(where, '/');
-        if (cut) *(cut == where ? cut + 1 : cut) = '\0';
-        canvas.text({ r.x + 48, r.y + 22, r.width - 56, 18 }, where, t.fontSmall(), t.textDim,
+        recent_where(gRecent[i], where, sizeof(where));
+        canvas.text({ r.x + 48, r.y + 24, r.width - 56 - whenW - 12, 16 }, where, t.fontSmall(), t.textDim,
                     ui::AlignLeft | ui::AlignMiddle);
+        if (when[0]) {
+            canvas.text({ r.right() - 8 - 120, r.y + 14, 120, 16 }, when, mono12(), t.textDim,
+                        ui::AlignRight | ui::AlignMiddle);
+        }
     }
 }
 
@@ -1856,33 +1975,38 @@ void draw_search(ui::Canvas& canvas, const Rect& c) {
     }
 }
 
+// The footer (Figma: 60 tall, chrome, a quiet line on top): the account's
+// 32 px avatar with its initials, its name over its kind, then settings,
+// lock and power.
 void draw_footer(ui::Canvas& canvas, const Rect& c) {
     const ui::Theme& t = ui::theme();
     const Rect f = footer(c);
-    // The card's bottom corners are the footer's.
-    canvas.fill_rounded({ f.x + 1, f.y, f.width - 2, f.height - 1 }, t.windowRadius - 1, t.canvas);
-    canvas.fill({ f.x + 1, f.y, f.width - 2, t.windowRadius }, t.canvas);
-    canvas.fill({ f.x + 1, f.y, f.width - 2, 1 }, t.border);
+    const ui::Color chrome = t.color("bg/chrome", t.canvas);
+    // The panel's bottom corners are the footer's.
+    canvas.fill_rounded({ f.x, f.y, f.width, f.height }, t.windowRadius - 1, chrome);
+    canvas.fill({ f.x, f.y, f.width, t.windowRadius }, chrome);
+    canvas.fill({ f.x, f.y, f.width, 1 }, t.color("overlay/border", t.border));
     const Rect account = account_rect(c);
     if (gHover == HitAccount || gAccountOpen) canvas.fill_rounded(account, t.radius, t.controlHover);
-    canvas.fill_circle({ account.x + 24, account.y + 22 }, 16, t.accentSoft);
+    canvas.fill_circle({ f.x + 20 + 16, f.y + 15 + 16 }, 16, t.accentSoft);
     const ac_account* who = session_account();
-    const char initial[2] = { who ? ac_initial(who) : 'R', '\0' };
-    canvas.text({ account.x + 8, account.y + 6, 32, 32 }, initial, t.fontTitle(), t.accent, ui::AlignCenter | ui::AlignMiddle);
-    canvas.text({ account.x + 50, account.y + 4, 160, 18 }, who ? who->display_name : "root", t.fontMedium(), t.text,
-                ui::AlignLeft | ui::AlignMiddle);
-    canvas.text({ account.x + 50, account.y + 23, 160, 16 },
-                !who || (who->flags & AC_ADMIN) ? "Administrator" : "Standard user", t.fontSmall(), t.textDim,
-                ui::AlignLeft | ui::AlignMiddle);
+    char letters[3] = { 'R', '\0', '\0' };
+    if (who) account_initials(who, letters);
+    canvas.text({ f.x + 20, f.y + 15, 32, 32 }, letters, t.fontSmallMedium(), t.color("accent/soft-text", t.accent),
+                ui::AlignCenter | ui::AlignMiddle);
+    const char* name = who ? (who->display_name[0] ? who->display_name : who->name) : "root";
+    canvas.text({ f.x + 64, f.y + 13, 400, 20 }, name, semi13_font(), t.text, ui::AlignLeft | ui::AlignMiddle);
+    canvas.text({ f.x + 64, f.y + 33, 400, 16 }, !who || (who->flags & AC_ADMIN) ? "Administrator" : "Standard user",
+                t.fontSmall(), t.textDim, ui::AlignLeft | ui::AlignMiddle);
     if (gFocus == Focus::Account) focus_ring(canvas, account, t.radius);
     auto button = [&](const Rect& r, const ui::Image& image, int hit, Focus focus, bool on) {
         if (gHover == hit || on) canvas.fill_rounded(r, t.radius, t.controlHover);
         draw_centered(canvas, image, r);
         if (gFocus == focus) focus_ring(canvas, r, t.radius);
     };
-    if (gHasSettings) button(settings_button(c), gIcons.gear, HitSettings, Focus::SettingsButton, false);
-    if (can_lock()) button(lock_button(c), gIcons.lock, HitLock, Focus::LockButton, false);
-    button(power_button(c), gIcons.power, HitPower, Focus::Power, gPowerOpen);
+    if (gHasSettings) button(settings_button(c), gIcons.footGear, HitSettings, Focus::SettingsButton, false);
+    if (can_lock()) button(lock_button(c), gIcons.footLock, HitLock, Focus::LockButton, false);
+    button(power_button(c), gIcons.footPower, HitPower, Focus::Power, gPowerOpen);
 }
 
 void draw_small_menu(ui::Canvas& canvas, const Rect& menu, int base, const char* const* labels,
@@ -1926,14 +2050,19 @@ void draw_start_menu(ui::Canvas& canvas, const TaskbarLayout& layout, std::uint3
     load_icons();
     const ui::Theme& t = ui::theme();
     const Rect c = card_rect(layout, screenW, screenH);
-    canvas.fill_rounded(c, t.windowRadius, t.window);
+    // Figma: two drop shadows (6 px blur 2 down at 8%, 56 px blur 24 down
+    // at 14%, in ink), the panel in the overlay colour with its border.
+    const ui::Color ink = t.color("text/primary", t.text);
+    draw_drop_shadow(canvas, c, t.windowRadius, 56, 24, ink, 0.14f);
+    draw_drop_shadow(canvas, c, t.windowRadius, 6, 2, ink, 0.08f);
+    canvas.fill_rounded(c, t.windowRadius, t.color("overlay/bg", t.window));
     draw_search_box(canvas, c);
     if (gView == View::Main) draw_main(canvas, c);
     else if (gView == View::AllApps) draw_all_apps(canvas, c);
     else draw_search(canvas, c);
     if (gFocus == Focus::Search && gFocusVisible && gView == View::Main) focus_ring(canvas, search_box(c), t.radius);
     draw_footer(canvas, c);
-    canvas.frame(c, t.border, 1, t.windowRadius);
+    canvas.frame(c, t.color("overlay/border", t.border), 1, t.windowRadius);
     if (gPowerOpen) {
         const char* const labels[] = { "Sign out", "Restart", "Shut down" };
         const ui::Image* const images[] = { &gIcons.logOut, &gIcons.restart, &gIcons.power };

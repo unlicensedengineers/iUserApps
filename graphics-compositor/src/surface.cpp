@@ -163,8 +163,15 @@ int title_icon_index(const char* title) {
     static const char* const kTitles[kTitleIconCount - 1] = { "Terminal", "Files", "Background Switcher",
                                                                "Cube", "NetSurf", "Notepad", "Task Manager",
                                                                "Settings", "Install Zandex", "Store" };
+    // A pinned app's windows by its slot (any of the slot's choices), then
+    // the others by title.
+    for (int slot = 0; slot < kPinnedCount; ++slot) {
+        if (title_is_slot(title, slot)) {
+            return taskbar_slot_icon_index(slot);
+        }
+    }
     for (int i = 0; i < kTitleIconCount - 1; ++i) {
-        if (i < kPinnedCount ? title_is_slot(title, i) : std::strcmp(title, kTitles[i]) == 0) {
+        if (std::strcmp(title, kTitles[i]) == 0) {
             return i;
         }
     }

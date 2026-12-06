@@ -2,6 +2,9 @@
 #include "capture.hpp"
 
 int gTaskbarHover = -1;
+TrayHover gTrayHover = TrayHover::None;
+
+bool battery_present() { return false; }
 
 // ---- motion in the software backends ------------------------------------------
 // A moving thing is drawn into a scratch copy of the frame's area and
@@ -257,15 +260,24 @@ TaskbarLayout taskbar_layout(std::uint32_t screenWidth, std::uint32_t screenHeig
     if (layout.search.right() > layout.bar.x + layout.bar.width / 3) {
         layout.search = {};   // a narrow screen: the button alone
     }
-    // The tray's buttons left of the clock.
-    const int trayY = layout.bar.y + (kTaskbarHeight - kTrayButtonSize) / 2;
-    layout.sound = { layout.bar.right() - 12 - kClockWidth - 4 - kTrayButtonSize, trayY, kTrayButtonSize,
-                     kTrayButtonSize };
-    layout.network = { layout.sound.x - kTrayButtonSize, trayY, kTrayButtonSize, kTrayButtonSize };
+    // The tray (Figma 02 Desktop): the bell 6 from the right, the clock
+    // (86 wide) 4 left of it, the status button (an icon a 26 px step:
+    // network, volume, battery when there is one) 4 left of that; all 36
+    // tall, 7 below the bar's top.
+    const int trayY = layout.bar.y + 7;
+    layout.bell = { layout.bar.right() - 6 - 36, trayY, 36, 36 };
+    layout.clock = { layout.bell.x - 4 - 86, trayY, 86, 36 };
+    const int statusIcons = 2 + (battery_present() ? 1 : 0);
+    const int statusW = 10 + statusIcons * 16 + (statusIcons - 1) * 10 + 10;
+    layout.network = { layout.clock.x - 4 - statusW, trayY, statusW, 36 };
+    layout.sound = layout.network;
 
     for (int slot = 0; slot < kPinnedCount; ++slot) {
-        layout.tiles[layout.tileCount++] = { {}, slot, 0 };
+        if (taskbar_slot_present(slot)) {
+            layout.tiles[layout.tileCount++] = { {}, slot, 0 };
+        }
     }
+    const int pinnedTiles = layout.tileCount;
     // Windows of other apps, oldest first (window ids only grow).
     for (std::uint64_t i = 0; i < windowCount; ++i) {
         if (!is_open(windows[i]) || pinned_slot_of(windows[i].title) >= 0) {
@@ -275,7 +287,7 @@ TaskbarLayout taskbar_layout(std::uint32_t screenWidth, std::uint32_t screenHeig
             continue;
         }
         int at = layout.tileCount < kMaxTiles ? layout.tileCount++ : kMaxTiles - 1;
-        while (at > kPinnedCount && layout.tiles[at - 1].windowId > windows[i].id) {
+        while (at > pinnedTiles && layout.tiles[at - 1].windowId > windows[i].id) {
             layout.tiles[at] = layout.tiles[at - 1];
             --at;
         }
@@ -298,8 +310,14 @@ TaskbarHit taskbar_hit(const TaskbarLayout& layout, int x, int y) {
     if (layout.start.contains(x, y) || layout.search.contains(x, y)) {
         return { TaskbarHitKind::Start, -1 };
     }
-    if (layout.sound.contains(x, y) || layout.network.contains(x, y)) {
+    if (layout.network.contains(x, y)) {
         return { TaskbarHitKind::Sound, -1 };
+    }
+    if (layout.clock.contains(x, y)) {
+        return { TaskbarHitKind::Clock, -1 };
+    }
+    if (layout.bell.contains(x, y)) {
+        return { TaskbarHitKind::Bell, -1 };
     }
     for (int i = 0; i < layout.tileCount; ++i) {
         if (layout.tiles[i].rect.contains(x, y)) {
@@ -413,35 +431,41 @@ void draw_taskbar(ui::Canvas& canvas, const std::WindowInfo* windows, std::uint6
         }
     }
 
-    // Tray: network and sound (either opens the popup, which then marks
-    // both), then the clock.
+    // Tray: the status button (its icons 26 apart; it opens the tray popup
+    // and is marked while that is open), the clock, the bell.
+    const Rect& status = layout.network;
+    if (gSoundPopup) {
+        canvas.fill_rounded(status, t.radius, t.tileActive);
+    } else if (gTrayHover == TrayHover::Status) {
+        canvas.fill_rounded(status, t.radius, t.tileHover);
+    }
     if (assets) {
-        auto tray = [&](const Rect& button, const IconPair& icon) {
-            if (gSoundPopup) {
-                canvas.fill_rounded(button, t.radius, t.tileActive);
-            }
-            const ui::Image& image = icon.pick(gSoundPopup);
-            if (image.valid()) {
-                canvas.image(image, ui::Point { button.x + (button.width - kTrayIconSize) / 2,
-                                                button.y + (button.height - kTrayIconSize) / 2 });
-            }
-        };
         draw_capture_tray(canvas, layout);
-        tray(layout.network, gNetworkOnline ? assets->network : assets->networkOff);
-        if (const IconPair* sound = sound_tray_icon(assets, sound_state())) {
-            tray(layout.sound, *sound);
-        }
+        int x = status.x + 10;
+        auto icon = [&](const ui::Image& image) {
+            if (image.valid()) canvas.image(image, ui::Point { x, status.y + 10 });
+            x += 26;
+        };
+        icon((gNetworkOnline ? assets->network : assets->networkOff).pick(gSoundPopup));
+        if (const IconPair* sound = sound_tray_icon(assets, sound_state())) icon(sound->pick(gSoundPopup));
+        if (battery_present()) icon(assets->battery.pick(gSoundPopup));
     }
     const std::Time::DateTime now = std::Time::now();
     const std::Time::TimeString timeText = std::Time::time_string(now);
     char dateText[24] = {};
     format_date(now, dateText, sizeof(dateText));
-    // The clock in the figures' face (JetBrains Mono): the time over the date.
-    const Rect clock = { bar.right() - 12 - kClockWidth, bar.y + 6, kClockWidth, 36 };
-    canvas.text({ clock.x, clock.y + 1, clock.width, 17 }, timeText.value, mono_medium(), t.text,
+    // The clock in the figures' face: the time (JetBrains Mono Medium 13)
+    // over the date (Regular 11), right-aligned 10 inside its box.
+    const Rect& clock = layout.clock;
+    if (gTrayHover == TrayHover::Clock) canvas.fill_rounded(clock, t.radius, t.tileHover);
+    canvas.text({ clock.x, clock.y + 2, clock.width - 10, 16 }, timeText.value, mono_medium(), t.text,
                 ui::AlignRight | ui::AlignMiddle);
-    canvas.text({ clock.x, clock.y + 18, clock.width, 16 }, dateText, mono_small(), t.textDim,
+    canvas.text({ clock.x, clock.y + 18, clock.width - 10, 16 }, dateText, mono_small(), t.textDim,
                 ui::AlignRight | ui::AlignMiddle);
+    if (gTrayHover == TrayHover::Bell) canvas.fill_rounded(layout.bell, t.radius, t.tileHover);
+    if (assets && assets->bell.valid()) {
+        canvas.image(assets->bell, ui::Point { layout.bell.x + 10, layout.bell.y + 10 });
+    }
 
     // The hovered tile's tooltip.
     if (gTaskbarHover >= 0 && gTaskbarHover < layout.tileCount) {

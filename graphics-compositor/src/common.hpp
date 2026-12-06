@@ -77,7 +77,11 @@ constexpr int kTrayButtonSize = 32;
 constexpr int kClockWidth = 80;
 constexpr int kStartMarkSize = 20;
 constexpr int kTooltipHeight = 26;
-constexpr int kPinnedCount = 5;
+// The taskbar's pinned apps, in the design's order (Figma 02 Desktop):
+// Files, Terminal, Browser, Store, Music, Settings. A slot whose app is not
+// installed is left out.
+enum PinnedSlotId { SlotFiles, SlotTerminal, SlotBrowser, SlotStore, SlotMusic, SlotSettings };
+constexpr int kPinnedCount = 6;
 constexpr int kMaxTiles = 16;
 constexpr int kBarBlurRadius = 10;
 constexpr char kNotchBoldFontPath[] = INSTANTOS_FONTS_DIR "StackSansNotch-Bold.ttf";
@@ -109,13 +113,15 @@ struct TaskbarLayout {
     Rect bar;
     Rect start;
     Rect search;  // the search field: opens the launcher, as the start button does
-    Rect network; // the tray's buttons; either opens the tray popup
-    Rect sound;
+    Rect network; // the tray's status button (network, volume, battery); it
+    Rect sound;   // opens the tray popup (both name the one button)
+    Rect clock;   // the time over the date
+    Rect bell;    // notifications
     int tileCount;
     TaskbarTile tiles[kMaxTiles];
 };
 
-enum class TaskbarHitKind { None, Bar, Start, Tile, Sound };
+enum class TaskbarHitKind { None, Bar, Start, Tile, Sound, Clock, Bell };
 
 struct TaskbarHit {
     TaskbarHitKind kind;
@@ -185,6 +191,14 @@ ui::Color app_icon_color(int icon);
 const ui::Font& mono_small();
 // JetBrains Mono Medium at 13 px em: the taskbar clock.
 const ui::Font& mono_medium();
+// JetBrains Mono at 12 px em: figures in lists (Recent's times, sizes).
+const ui::Font& mono12();
+// Inter SemiBold at 13 px em: names in lists and footers.
+const ui::Font& semi13_font();
+// A Figma drop shadow (blur, y offset, alpha of colour) around `rect`.
+void draw_drop_shadow(ui::Canvas& canvas, const Rect& rect, int radius, int blur, int dy, ui::Color color, float alpha);
+// An account's initials ("Maya Chen": MC), for its avatar.
+void account_initials(const struct ac_account* account, char* out);
 
 struct TaskbarAssets {
     // The app icons at tile size, picked by title, and the pinned apps' own
@@ -201,6 +215,8 @@ struct TaskbarAssets {
     IconPair volumeOff;
     IconPair volumeLow;
     IconPair volumeHigh;
+    IconPair battery;
+    ui::Image bell;               // notifications, 16 px
     // The tray popup at 16 px: the mute button [0 muted, 1 low, 2 high],
     // the outputs' kinds, the picker's and rows' chevrons, the chosen
     // output's check, the network row's icon.
@@ -220,6 +236,12 @@ struct TaskbarAssets {
 
 // The taskbar tile under the pointer (-1: none); it shows a tooltip.
 extern int gTaskbarHover;
+// The tray button under the pointer (it fills while hovered).
+enum class TrayHover { None, Status, Clock, Bell };
+extern TrayHover gTrayHover;
+// Whether the computer has a battery (the tray and the sign-in pill show
+// it then). There is no battery driver yet: false.
+bool battery_present();
 
 // The window control under the pointer (drawn highlighted).
 struct WindowHover {
@@ -304,6 +326,12 @@ bool launch_browser();
 const char* taskbar_slot_label(int slot);
 const char* taskbar_slot_window_title(int slot);
 const char* taskbar_slot_icon(int slot);
+// The slot's icon in the title-bar set (terminal, folder, ...; kTitleIconCount).
+int taskbar_slot_icon_index(int slot);
+// Whether the slot's app is installed (else its tile is left out).
+bool taskbar_slot_present(int slot);
+// Starts an app by its bundle's name (Wallpapers, Cube ...).
+bool launch_app_bundle(const char* name);
 bool title_is_slot(const char* title, int slot);
 // Whether the interface has an address (kept by a thread following
 // NetGetConfig); the taskbar shows the "no internet" icon only when not.

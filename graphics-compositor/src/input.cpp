@@ -151,6 +151,19 @@ static void update_control_hover(const std::Event& event, const std::WindowInfo*
         }
         gTaskbarHover = tile;
     }
+    // The tray's buttons fill under the pointer.
+    TrayHover tray = TrayHover::None;
+    if (!drag->moving && !drag->resizing) {
+        if (taskbarHit.kind == TaskbarHitKind::Sound) tray = TrayHover::Status;
+        else if (taskbarHit.kind == TaskbarHitKind::Clock) tray = TrayHover::Clock;
+        else if (taskbarHit.kind == TaskbarHitKind::Bell) tray = TrayHover::Bell;
+    }
+    if (tray != gTrayHover) {
+        if (windowDirty) {
+            *windowDirty = windowDirty->unite(layout.network).unite(layout.clock).unite(layout.bell);
+        }
+        gTrayHover = tray;
+    }
     if (!drag->moving && !drag->resizing && taskbarHit.kind == TaskbarHitKind::None) {
         const std::WindowInfo* top = top_window_at(windows, windowCount, event.pointer.x, event.pointer.y);
         const int control = top ? window_control_at(*top, event.pointer.x, event.pointer.y) : -1;

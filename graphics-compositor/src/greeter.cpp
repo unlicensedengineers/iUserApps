@@ -1262,6 +1262,8 @@ void setup_key(const std::KeyEvent& key, bool ctrl, bool shift) {
 
 // ---- the compositor's calls --------------------------------------------------------------
 
+void account_initials(const ac_account* account, char* out) { initials_of(account, out); }
+
 void greeter_start(bool enabled, std::uint32_t width, std::uint32_t height) {
     gEnabled = enabled;
     gW = static_cast<int>(width);

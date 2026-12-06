@@ -180,6 +180,26 @@ const ui::Font& mono_small() {
     return font.valid() ? font : ui::theme().fontSmall();
 }
 
+const ui::Font& semi13_font() {
+    static ui::Font font;
+    static bool tried = false;
+    if (!tried) {
+        tried = true;
+        font.load_em(INSTANTOS_FONTS_DIR "Inter-SemiBold.ttf", 13.0f);
+    }
+    return font.valid() ? font : ui::theme().fontTitle();
+}
+
+const ui::Font& mono12() {
+    static ui::Font font;
+    static bool tried = false;
+    if (!tried) {
+        tried = true;
+        font.load_em(INSTANTOS_FONTS_DIR "JetBrainsMono-Regular.ttf", 12.0f);
+    }
+    return font.valid() ? font : ui::theme().fontSmall();
+}
+
 const ui::Font& mono_medium() {
     static ui::Font font;
     static bool tried = false;
@@ -205,8 +225,8 @@ bool TaskbarAssets::load() {
         pinnedValid[slot] = path[0] != '\0' && pinned[slot].normal.load_svg(path, kTileIconSize, kTileIconSize) &&
                             pinned[slot].accent.load_svg(path, kTileIconSize, kTileIconSize);
         if (pinnedValid[slot]) {
-            pinned[slot].normal.tint(app_icon_color(slot));
-            pinned[slot].accent.tint(app_icon_color(slot));
+            pinned[slot].normal.tint(app_icon_color(taskbar_slot_icon_index(slot)));
+            pinned[slot].accent.tint(app_icon_color(taskbar_slot_icon_index(slot)));
         }
     }
     ok = load_line_icon(&startMark, "zandex-mark", kStartMarkSize, t.startMark) && ok;
@@ -217,6 +237,8 @@ bool TaskbarAssets::load() {
     ok = volumeOff.load("volume-x", kTrayIconSize) && ok;
     ok = volumeLow.load("volume-1", kTrayIconSize) && ok;
     ok = volumeHigh.load("volume-2", kTrayIconSize) && ok;
+    ok = battery.load("battery", kTrayIconSize) && ok;
+    ok = load_line_icon(&bell, "bell", 16, t.color("text/strong", t.text)) && ok;
     ok = load_line_icon(&soundButton[0], "volume-x", 16, t.text) && ok;
     ok = load_line_icon(&soundButton[1], "volume-1", 16, t.text) && ok;
     ok = load_line_icon(&soundButton[2], "volume-2", 16, t.text) && ok;

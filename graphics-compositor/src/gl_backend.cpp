@@ -1001,7 +1001,7 @@ private:
             // wallpaper under it, the clock's minute.
             const std::Time::DateTime now = std::Time::now();
             Fingerprint key;
-            key.add(bar.x).add(bar.y).add(bar.width).add(bar.height).add(gTaskbarHover).add(gNetworkOnline ? 1 : 0);
+            key.add(bar.x).add(bar.y).add(bar.width).add(bar.height).add(gTaskbarHover).add(static_cast<int>(gTrayHover)).add(gNetworkOnline ? 1 : 0);
             key.add(sound_generation()).add(gSoundPopup ? 1 : 0).add(start_menu_open() ? 1 : 0);
             key.add(static_cast<std::int64_t>(capture_generation()));
             key.add(reinterpret_cast<std::intptr_t>(background_ ? background_->barBlur : nullptr));
