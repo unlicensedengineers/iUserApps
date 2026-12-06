@@ -180,6 +180,16 @@ const ui::Font& mono_small() {
     return font.valid() ? font : ui::theme().fontSmall();
 }
 
+const ui::Font& mono_medium() {
+    static ui::Font font;
+    static bool tried = false;
+    if (!tried) {
+        tried = true;
+        font.load_em(INSTANTOS_FONTS_DIR "JetBrainsMono-Medium.ttf", 13.0f);
+    }
+    return font.valid() ? font : ui::theme().fontMono();
+}
+
 bool TaskbarAssets::load() {
     const ui::Theme& t = ui::theme();
     static const char* const kApps[kTitleIconCount] = { "terminal", "folder", "image", "cube", "globe", "notepad", "activity", "settings", "download", "store", "app" };

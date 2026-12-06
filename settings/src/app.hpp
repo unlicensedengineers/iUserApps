@@ -161,11 +161,11 @@ private:
     void check_sync();
 
     static constexpr int kMaxOwned = 320;
-    static constexpr int kNavWidth = 280;
+    static constexpr int kNavWidth = 256;
     static constexpr int kHeaderHeight = 92;
 
     // ---- shell ----
-    ui::Font titleFont_;        // the page title (SemiBold 28)
+    ui::Font titleFont_;        // the page title (SemiBold 24)
     ui::Font clockFont_;        // Date & time's clock (SemiBold 44)
     ui::TextBox search_;
     NavList* nav_ = nullptr;

@@ -122,7 +122,10 @@ void load_assets() {
     if (gAssets) return;
     gAssets = true;
     const ui::Theme& t = ui::theme();
-    gClockFont.load_em(INSTANTOS_FONTS_DIR "JetBrainsMono-Regular.ttf", 112.0f);
+    // Medium, as in the design; Regular when the Medium file is missing.
+    if (!gClockFont.load_em(INSTANTOS_FONTS_DIR "JetBrainsMono-Medium.ttf", 112.0f)) {
+        gClockFont.load_em(INSTANTOS_FONTS_DIR "JetBrainsMono-Regular.ttf", 112.0f);
+    }
     gHeadingFont.load_em(INSTANTOS_FONTS_DIR "Inter-SemiBold.ttf", 18.0f);
     gTitleFont.load(INSTANTOS_FONTS_DIR "Inter-SemiBold.ttf", 30);
     gHeroFont.load(INSTANTOS_FONTS_DIR "Inter-SemiBold.ttf", 44);

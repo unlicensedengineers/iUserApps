@@ -27,10 +27,10 @@ using ui::Rect;
 namespace {
 
 constexpr const char* kStore = "/bin/store";
-constexpr int kNavWidth = 280;
+constexpr int kNavWidth = 256;
 constexpr int kHeaderHeight = 92;
-constexpr int kNavTop = 68;
-constexpr int kNavRow = 40;
+constexpr int kNavTop = 62;
+constexpr int kNavRow = 36;    // a 34 px row and a 2 px gap (Zandex design)
 constexpr int kMaxItems = 128;
 constexpr int kMaxReviews = 12;
 
@@ -469,20 +469,23 @@ protected:
         const ui::Theme& t = ui::theme();
         for (int i = 0; i <= kNavCount; ++i) {
             const bool library = i == kNavCount;
-            const Rect r = { 12, library ? library_y() : kNavTop + i * kNavRow, bounds().width - 24, kNavRow - 4 };
+            // Zandex: the selected row in the soft selection colour, its text
+            // in ink and its icon in the deep accent.
+            const Rect r = { 12, library ? library_y() : kNavTop + i * kNavRow, bounds().width - 24, kNavRow - 2 };
             const char* id = library ? "library" : kNav[i].id;
             const bool on = equal(app_->page(), id);
+            const ui::Color rest = t.color("text/strong", t.text);
             if (on) {
-                canvas.fill_rounded(r, t.radius, t.window);
-                canvas.fill_rounded({ r.x, r.y + (r.height - 16) / 2, 3, 16 }, 2, t.selectionMarker);
+                canvas.fill_rounded(r, t.rowRadius, t.selection);
             } else if (i == hot_) {
-                canvas.fill_rounded(r, t.radius, t.subtle);
+                canvas.fill_rounded(r, t.rowRadius, t.subtle);
             }
-            if (const ui::Image* image = icon(library ? "layers" : kNav[i].icon, on ? t.accent : t.text, 20)) {
-                canvas.image(*image, ui::Point { r.x + 14, r.y + (r.height - 20) / 2 });
+            if (const ui::Image* image = icon(library ? "layers" : kNav[i].icon,
+                                              on ? t.color("accent/soft-text", t.accent) : rest, 16)) {
+                canvas.image(*image, ui::Point { r.x + 10, r.y + (r.height - 16) / 2 });
             }
-            canvas.text({ r.x + 44, r.y, r.width - 90, r.height }, library ? "Library" : kNav[i].title,
-                        on ? t.fontMedium() : t.font(), on ? t.accent : t.text);
+            canvas.text({ r.x + 34, r.y, r.width - 80, r.height }, library ? "Library" : kNav[i].title,
+                        on ? t.fontMedium() : t.font(), on ? t.text : rest);
             if (library && app_->update_count() > 0) {
                 char count[8] = {};
                 append_u64(count, sizeof(count), static_cast<std::uint64_t>(app_->update_count()));
@@ -585,7 +588,7 @@ void StoreApp::on_size(ui::Size) {
 void StoreApp::layout_shell() {
     const ui::Size size = client_size();
     if (nav_) nav_->set_bounds({ 0, 0, kNavWidth, size.height });
-    search_.set_bounds({ 12, 16, kNavWidth - 24, 40 });
+    search_.set_bounds({ 12, 16, kNavWidth - 24, 32 });
     const int viewWidth = size.width - kNavWidth;
     columnWidth_ = viewWidth - 64 < 880 ? viewWidth - 64 : 880;
     if (columnWidth_ < 200) columnWidth_ = viewWidth - 16;
@@ -620,7 +623,13 @@ void StoreApp::on_theme_changed() {
 }
 
 void StoreApp::on_paint(ui::Canvas& canvas, const Rect& dirty) {
-    canvas.fill(dirty, ui::theme().canvas);
+    // Zandex: the page on the window colour, the nav pane on the sidebar
+    // colour with a quiet line on its right.
+    const ui::Theme& t = ui::theme();
+    const int height = client_size().height;
+    canvas.fill(dirty, t.window);
+    canvas.fill({ 0, 0, kNavWidth - 1, height }, t.canvas);
+    canvas.fill({ kNavWidth - 1, 0, 1, height }, t.divider);
 }
 
 int StoreApp::update_count() const {
@@ -1371,7 +1380,7 @@ void StoreApp::build_home() {
         Card* card = own(new Card(content()));
         card->set_fill(t.accentSoft).set_edge(t.accentSoft);
         card->set_bounds({ columnX_, y_, columnWidth_, 168 });
-        ui::Label* label = own(new ui::Label(card, "FEATURED"));
+        ui::Label* label = own(new ui::Label(card, "Featured"));
         label->set_font(&t.fontLabel());
         label->set_color(&ui::Theme::accent);
         label->set_bounds({ 28, 24, 300, 16 });

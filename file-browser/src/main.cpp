@@ -1,6 +1,7 @@
 #include <cstdint.hpp>
 #include <cstring.hpp>
 #include <instantos/paths.h>
+#include <stdlib.h>
 #include <syscall.hpp>
 #include <time.hpp>
 #include <ui/app.hpp>
@@ -447,9 +448,9 @@ class FileBrowser : public ui::Window {
     ui::Label status_{&statusBar_};
     ui::Panel statusLine_{this};
     ui::Panel sidebar_{this};
-    ui::Label placesLabel_{&sidebar_, "PLACES"};
+    ui::Label placesLabel_{&sidebar_, "Places"};
     ui::ListBox places_{&sidebar_};
-    ui::Label disksLabel_{&sidebar_, "DISKS"};
+    ui::Label disksLabel_{&sidebar_, "Drives"};
     ui::ListBox disks_{&sidebar_};
     ui::Panel sidebarLine_{this};
     ui::Panel content_{this};
@@ -461,8 +462,14 @@ class FileBrowser : public ui::Window {
     std::uint32_t count_ = 0;
     std::uint32_t visible_[kMaxEntries] = {};
     std::uint32_t visibleCount_ = 0;
-    std::uint32_t hiddenCount_ = 0;   // system folders left out of the root
+    std::uint32_t hiddenCount_ = 0;   // dot files and the root's system folders left out
+    // Places (Zandex design): Home and its usual folders, then Root, then the
+    // Unix folders at the root when system folders are shown.
+    enum PlaceKind { PlaceHome, PlaceDocuments, PlaceDownloads, PlacePictures, PlaceMusic, PlaceDesktop, PlaceFolder,
+                     PlaceRoot, kPlaceKinds };
     char placeNames_[kMaxPlaces][64] = {};
+    char placePaths_[kMaxPlaces][256] = {};
+    int placeKinds_[kMaxPlaces] = {};
     int placeCount_ = 0;
     char diskNames_[kMaxDisks][64] = {};
     int diskCount_ = 0;
@@ -479,7 +486,7 @@ class FileBrowser : public ui::Window {
     bool messageIsError_ = false;
 
     ui::Image folderIcon_, programIcon_, fileIcon_;
-    ui::Image placeIcon_, placeIconSelected_, diskIcon_, diskIconSelected_;
+    ui::Image placeIcons_[kPlaceKinds], placeIconsSelected_[kPlaceKinds], diskIcon_, diskIconSelected_;
     ui::Image backIcon_, backIconOff_, forwardIcon_, forwardIconOff_, upIcon_, upIconOff_;
     ui::Image searchIcon_, chevronIcon_, shownIcon_, hiddenIcon_, rootIcon_;
     ui::Image bundleIcons_[kMaxBundleIcons];
@@ -505,7 +512,7 @@ class FileBrowser : public ui::Window {
         system_.set_icon(&hiddenIcon_).set_flat(true)
             .set_bounds({ size.width - kSearchWidth - kNavButton - 18, navY, kNavButton, kNavButton })
             .set_anchor(ui::AnchorTop | ui::AnchorRight);
-        search_.set_icon(&searchIcon_).set_placeholder("Search").set_filled(true)
+        search_.set_icon(&searchIcon_).set_placeholder("Search")
             .set_bounds({ size.width - kSearchWidth - 12, navY, kSearchWidth, kNavButton })
             .set_anchor(ui::AnchorTop | ui::AnchorRight);
         toolbarLine_.set_bounds({ 0, 0, size.width, 1 }).set_dock(ui::Dock::Top);
@@ -521,7 +528,7 @@ class FileBrowser : public ui::Window {
         const int bodyHeight = size.height - t.toolbarHeight - t.statusHeight - 1;
         sidebar_.set_bounds({ 0, 0, t.sidebarWidth, bodyHeight }).set_dock(ui::Dock::Left);
         sidebar_.set_background(&ui::Theme::panel);
-        placesLabel_.set_font(&t.fontLabel()).set_color(&ui::Theme::textDim).set_bounds({ 20, 10, t.sidebarWidth - 40, 20 });
+        placesLabel_.set_font(&t.fontLabel()).set_color(&ui::Theme::textDim).set_bounds({ 16, 12, t.sidebarWidth - 32, 20 });
         disksLabel_.set_font(&t.fontLabel()).set_color(&ui::Theme::textDim);
         places_.set_sidebar(true);
         disks_.set_sidebar(true);
@@ -579,6 +586,9 @@ class FileBrowser : public ui::Window {
             copy_string(currentPath_, sizeof(currentPath_), gStartFolder);
             load_directory(gStartSelect[0] != '\0' ? gStartSelect : nullptr);
         } else {
+            if (const char* home = home_dir(); home && is_directory(home)) {
+                copy_string(currentPath_, sizeof(currentPath_), home);
+            }
             load_directory();
         }
         list_.focus();
@@ -642,10 +652,17 @@ class FileBrowser : public ui::Window {
         load_icon(folderIcon_, "folder", kIconSize, t.kindFolder);
         load_icon(programIcon_, "app", kIconSize, t.kindProgram);
         load_icon(fileIcon_, "file", kIconSize, t.kindFile);
-        load_icon(placeIcon_, "folder", kIconSize, t.text);
-        load_icon(placeIconSelected_, "folder", kIconSize, t.accent);
-        load_icon(diskIcon_, "hard-drive", kIconSize, t.text);
-        load_icon(diskIconSelected_, "hard-drive", kIconSize, t.accent);
+        // Sidebar icons: strong ink, the selected one in the deep accent.
+        static const char* const kPlaceIcons[kPlaceKinds] = { "home", "file", "download", "image", "headphones",
+                                                              "monitor", "folder", "hard-drive" };
+        const ui::Color rest = t.color("text/strong", t.text);
+        const ui::Color on = t.color("accent/soft-text", t.accent);
+        for (int i = 0; i < kPlaceKinds; ++i) {
+            load_icon(placeIcons_[i], kPlaceIcons[i], kIconSize, rest);
+            load_icon(placeIconsSelected_[i], kPlaceIcons[i], kIconSize, on);
+        }
+        load_icon(diskIcon_, "hard-drive", kIconSize, rest);
+        load_icon(diskIconSelected_, "hard-drive", kIconSize, on);
         load_icon(backIcon_, "back", kIconSize, t.text);
         load_icon(backIconOff_, "back", kIconSize, t.textDisabled);
         load_icon(forwardIcon_, "forward", kIconSize, t.text);
@@ -720,7 +737,8 @@ class FileBrowser : public ui::Window {
     }
 
     void draw_place(ui::Canvas& canvas, int row, const ui::Rect& rect, bool selected) {
-        draw_side_row(canvas, rect, selected ? placeIconSelected_ : placeIcon_, placeNames_[row], selected);
+        const int kind = placeKinds_[row];
+        draw_side_row(canvas, rect, selected ? placeIconsSelected_[kind] : placeIcons_[kind], placeNames_[row], selected);
     }
 
     void draw_disk(ui::Canvas& canvas, int row, const ui::Rect& rect, bool selected) {
@@ -734,30 +752,75 @@ class FileBrowser : public ui::Window {
             canvas.image(icon, ui::Point { rect.x + 16, rect.y + (rect.height - icon.height()) / 2 });
         }
         canvas.text({ rect.x + 40, rect.y, rect.width - 48, rect.height }, name,
-                    selected ? t.fontMedium() : t.font(), selected ? t.accent : t.text, ui::AlignLeft | ui::AlignMiddle);
+                    selected ? t.fontMedium() : t.font(), selected ? t.text : t.color("text/strong", t.text),
+                    ui::AlignLeft | ui::AlignMiddle);
     }
 
     // ---- places ----------------------------------------------------------------
 
+    static const char* home_dir() {
+        const char* home = getenv("HOME");
+        return home && home[0] == '/' && home[1] != '\0' ? home : nullptr;
+    }
+
+    static bool is_directory(const char* path) {
+        std::Stat st = {};
+        return std::stat(path, &st) != fail && (st.st_mode & 0170000) == 0040000;
+    }
+
+    void add_place(const char* name, const char* path, int kind) {
+        if (placeCount_ >= kMaxPlaces) {
+            return;
+        }
+        copy_string(placeNames_[placeCount_], sizeof(placeNames_[0]), name);
+        copy_string(placePaths_[placeCount_], sizeof(placePaths_[0]), path);
+        placeKinds_[placeCount_] = kind;
+        ++placeCount_;
+    }
+
     void load_places() {
         placeCount_ = 0;
-        copy_string(placeNames_[placeCount_++], sizeof(placeNames_[0]), "Root");
-        const std::uint64_t found = std::readdir("/", gDirScratch, kMaxEntries);
-        for (std::uint64_t i = 0; found != fail && i < found && placeCount_ < kMaxPlaces; ++i) {
-            const std::DirEntry& dir = gDirScratch[i];
-            if (dir.type != std::FileType::Directory || dir.name[0] == '.' ||
-                (!showSystem_ && is_system_folder(dir.name))) {
-                continue;
+        if (const char* home = home_dir()) {
+            add_place("Home", home, PlaceHome);
+            static const struct { const char* name; int kind; } kUsual[] = {
+                { "Desktop", PlaceDesktop }, { "Documents", PlaceDocuments }, { "Downloads", PlaceDownloads },
+                { "Pictures", PlacePictures }, { "Music", PlaceMusic }, { "Videos", PlaceFolder },
+            };
+            for (const auto& usual : kUsual) {
+                char path[256] = {};
+                copy_string(path, sizeof(path), home);
+                append_text(path, sizeof(path), "/");
+                append_text(path, sizeof(path), usual.name);
+                if (is_directory(path)) {
+                    add_place(usual.name, path, usual.kind);
+                }
             }
-            copy_string(placeNames_[placeCount_++], sizeof(placeNames_[0]), dir.name);
         }
-        // By name, Root first.
-        for (int i = 2; i < placeCount_; ++i) {
-            for (int j = i; j > 1 && compare_names(placeNames_[j], placeNames_[j - 1]) < 0; --j) {
-                char temp[64];
-                copy_string(temp, sizeof(temp), placeNames_[j]);
-                copy_string(placeNames_[j], sizeof(temp), placeNames_[j - 1]);
-                copy_string(placeNames_[j - 1], sizeof(temp), temp);
+        add_place("Root", "/", PlaceRoot);
+        if (showSystem_) {
+            // The folders at the root, by name.
+            const int first = placeCount_;
+            const std::uint64_t found = std::readdir("/", gDirScratch, kMaxEntries);
+            for (std::uint64_t i = 0; found != fail && i < found && placeCount_ < kMaxPlaces; ++i) {
+                const std::DirEntry& dir = gDirScratch[i];
+                if (dir.type != std::FileType::Directory || dir.name[0] == '.') {
+                    continue;
+                }
+                char path[256] = "/";
+                append_text(path, sizeof(path), dir.name);
+                add_place(dir.name, path, PlaceFolder);
+            }
+            for (int i = first + 1; i < placeCount_; ++i) {
+                for (int j = i; j > first && compare_names(placeNames_[j], placeNames_[j - 1]) < 0; --j) {
+                    char name[64];
+                    char path[256];
+                    copy_string(name, sizeof(name), placeNames_[j]);
+                    copy_string(path, sizeof(path), placePaths_[j]);
+                    copy_string(placeNames_[j], sizeof(name), placeNames_[j - 1]);
+                    copy_string(placePaths_[j], sizeof(path), placePaths_[j - 1]);
+                    copy_string(placeNames_[j - 1], sizeof(name), name);
+                    copy_string(placePaths_[j - 1], sizeof(path), path);
+                }
             }
         }
         places_.set_count(placeCount_);
@@ -892,7 +955,7 @@ class FileBrowser : public ui::Window {
         places_.set_bounds({ 0, placesTop, t.sidebarWidth, placesHeight })
             .set_anchor(ui::AnchorLeft | ui::AnchorTop | ui::AnchorRight);
         const int labelTop = placesTop + placesHeight + 16;
-        disksLabel_.set_bounds({ 18, labelTop, t.sidebarWidth - 36, 20 });
+        disksLabel_.set_bounds({ 16, labelTop, t.sidebarWidth - 32, 20 });
         const int disksTop = labelTop + 24;
         disks_.set_bounds({ 0, disksTop, t.sidebarWidth, bodyHeight - disksTop }).set_anchor(ui::AnchorAll);
     }
@@ -911,26 +974,33 @@ class FileBrowser : public ui::Window {
             }
         }
         disks_.clear_selection();
-        const char* p = currentPath_ + 1;
-        int match = 0;
-        for (int i = 1; i < placeCount_; ++i) {
-            const std::size_t n = std::strlen(placeNames_[i]);
-            if (std::strncmp(p, placeNames_[i], n) == 0 && (p[n] == '\0' || p[n] == '/')) {
+        // The place whose folder holds this one most closely (Root at the
+        // least).
+        int match = -1;
+        std::size_t best = 0;
+        for (int i = 0; i < placeCount_; ++i) {
+            const char* path = placePaths_[i];
+            const std::size_t n = std::strlen(path);
+            const bool root = n == 1 && path[0] == '/';
+            const bool holds = root || (std::strncmp(currentPath_, path, n) == 0 &&
+                                        (currentPath_[n] == '\0' || currentPath_[n] == '/'));
+            if (holds && (match < 0 || n > best)) {
                 match = i;
-                break;
+                best = n;
             }
         }
-        places_.set_selected(match);
+        if (match >= 0) {
+            places_.set_selected(match);
+        } else {
+            places_.clear_selection();
+        }
     }
 
     void open_place(int row) {
-        if (row <= 0) {
-            navigate("/");
+        if (row < 0 || row >= placeCount_) {
             return;
         }
-        char path[256] = "/";
-        append_text(path, sizeof(path), placeNames_[row]);
-        navigate(path);
+        navigate(placePaths_[row]);
     }
 
     void open_disk(int row) {
@@ -1042,8 +1112,9 @@ class FileBrowser : public ui::Window {
             if (std::strcmp(dir.name, ".") == 0 || std::strcmp(dir.name, "..") == 0) {
                 continue;
             }
-            // The root shows Apps, System, Users, XTDrives and your files.
-            if (atRoot && !showSystem_ && (dir.name[0] == '.' || is_system_folder(dir.name))) {
+            // The root shows Apps, System, Users, XTDrives and your files;
+            // dot files are hidden everywhere until system folders are shown.
+            if (!showSystem_ && (dir.name[0] == '.' || (atRoot && is_system_folder(dir.name)))) {
                 ++hiddenCount_;
                 continue;
             }
@@ -1148,7 +1219,7 @@ class FileBrowser : public ui::Window {
         if (hiddenCount_ > 0) {
             append_text(line, sizeof(line), " \xC2\xB7 ");
             append_uint(line, sizeof(line), hiddenCount_);
-            append_text(line, sizeof(line), " system folders hidden");
+            append_text(line, sizeof(line), " hidden");
         }
         status_.set_text(line).set_color(&ui::Theme::textDim);
     }
@@ -1244,5 +1315,5 @@ int main(int argc, char** argv) {
             copy_string(gStartSelect, sizeof(gStartSelect), slash + 1);
         }
     }
-    return ui::run<FileBrowser>({ .width = 820, .height = 540, .title = "File Browser" });
+    return ui::run<FileBrowser>({ .width = 820, .height = 540, .title = "Files" });
 }

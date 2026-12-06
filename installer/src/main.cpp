@@ -386,13 +386,12 @@ protected:
         const Rect r = { 0, 0, bounds().width, bounds().height };
         canvas.fill(r, t.canvas);
         canvas.fill({ r.width - 1, 0, 1, r.height }, t.divider);
-        canvas.text({ 24, 22, r.width - 48, 16 }, "STEPS", t.fontLabel(), t.textDim);
+        canvas.text({ 24, 22, r.width - 48, 16 }, "Steps", t.fontLabel(), t.textDim);
         for (int i = 0; i < 5; ++i) {
             const Rect row = { 12, 52 + i * 44, r.width - 24, 36 };
             const bool current = i == step_;
             if (current) {
-                canvas.fill_rounded(row, t.rowRadius, t.accentSoft);
-                canvas.fill_rounded({ row.x, row.y + 10, 3, 16 }, 1, t.accent);
+                canvas.fill_rounded(row, t.rowRadius, t.selection);
             }
             const ui::Point centre = { row.x + 24, row.y + 18 };
             if (i < step_) {
@@ -410,7 +409,7 @@ protected:
                             current ? t.accentText : t.textDim, ui::AlignCenter | ui::AlignMiddle);
             }
             canvas.text({ row.x + 46, row.y, row.width - 50, row.height }, kSteps[i],
-                        current ? t.fontMedium() : t.font(), current ? t.accent : (i < step_ ? t.text : t.textDim));
+                        current ? t.fontMedium() : t.font(), current ? t.text : (i < step_ ? t.text : t.textDim));
         }
         canvas.text({ 24, r.height - 36, r.width - 32, 18 }, footer_, t.fontSmall(), t.textDim);
     }
@@ -553,7 +552,7 @@ protected:
                         if (end > diskBytes) diskBytes = end;
                     }
                 }
-                char label[64] = "DISK ";
+                char label[64] = "Disk ";
                 append_u64(label, sizeof(label), p.rec.disk);
                 append(label, sizeof(label), " \xC2\xB7 ");
                 append_bytes(label, sizeof(label), diskBytes);

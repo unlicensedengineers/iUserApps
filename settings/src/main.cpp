@@ -16,8 +16,8 @@ namespace settings {
 namespace {
 
 constexpr const char* kOpenFile = "/tmp/settings.open";
-constexpr int kNavRow = 40;
-constexpr int kNavTop = 124;
+constexpr int kNavRow = 36;    // a 34 px row and a 2 px gap (Zandex design)
+constexpr int kNavTop = 118;
 constexpr int kResultRow = 52;
 constexpr int kMaxResults = 6;
 constexpr int kPendingNone = 0;
@@ -65,25 +65,28 @@ protected:
         const char initial[2] = { ac_initial(&me), '\0' };
         canvas.text({ account.x + 8, account.y + 8, 40, 40 }, initial, t.fontTitle(), t.accent, ui::AlignCenter | ui::AlignMiddle);
         canvas.text({ account.x + 60, account.y + 9, account.width - 64, 20 }, me.display_name, t.fontTitle(), t.text);
-        canvas.text({ account.x + 60, account.y + 29, account.width - 64, 18 },
-                    (me.flags & AC_ADMIN) ? "Administrator \xC2\xB7 Local account" : "Standard user \xC2\xB7 Local account",
+        canvas.text({ account.x + 60, account.y + 29, bounds().width - account.x - 66, 18 },
+                    (me.flags & AC_ADMIN) ? "Administrator \xC2\xB7 local account" : "Standard user \xC2\xB7 local account",
                     t.fontSmall(), t.textDim);
         const int selected = this->selected();
         for (int i = 0; i < kCategoryCount; ++i) {
             const PageInfo* page = find_page(kCategories[i]);
-            const Rect row = { 12, kNavTop + i * kNavRow, bounds().width - 24, kNavRow - 4 };
+            // Zandex: the selected row in the soft selection colour with the
+            // text in ink and the icon in the deep accent; the others in the
+            // strong secondary ink.
+            const Rect row = { 12, kNavTop + i * kNavRow, bounds().width - 24, kNavRow - 2 };
             const bool on = i == selected;
+            const ui::Color rest = t.color("text/strong", t.text);
             if (on) {
-                canvas.fill_rounded(row, t.radius, t.window);
-                canvas.fill_rounded({ row.x, row.y + (row.height - 16) / 2, 3, 16 }, 2, t.selectionMarker);
+                canvas.fill_rounded(row, t.rowRadius, t.selection);
             } else if (i == hot_) {
-                canvas.fill_rounded(row, t.radius, t.subtle);
+                canvas.fill_rounded(row, t.rowRadius, t.subtle);
             }
-            if (const ui::Image* image = icon(page->icon, on ? t.accent : t.text, 20)) {
-                canvas.image(*image, ui::Point { row.x + 14, row.y + (row.height - 20) / 2 });
+            if (const ui::Image* image = icon(page->icon, on ? t.color("accent/soft-text", t.accent) : rest, 16)) {
+                canvas.image(*image, ui::Point { row.x + 10, row.y + (row.height - 16) / 2 });
             }
-            canvas.text({ row.x + 44, row.y, row.width - 52, row.height }, page->title, on ? t.fontMedium() : t.font(),
-                        on ? t.accent : t.text);
+            canvas.text({ row.x + 34, row.y, row.width - 42, row.height }, page->title, on ? t.fontMedium() : t.font(),
+                        on ? t.text : rest);
             if (focused() && i == cursor_ && showCursor_) {
                 canvas.frame(row.inset(-2), t.focus, 2, t.radius + 2);
             }
@@ -190,8 +193,7 @@ protected:
             const SearchEntry& e = entries[indices[i]];
             const Rect row = { 6, 6 + i * kResultRow, all.width - 12, kResultRow - 4 };
             if (i == selected) {
-                canvas.fill_rounded(row, t.radius, t.selection);
-                canvas.fill_rounded({ row.x, row.y + (row.height - 16) / 2, 3, 16 }, 2, t.selectionMarker);
+                canvas.fill_rounded(row, t.rowRadius, t.selection);
             } else if (i == hot_) {
                 canvas.fill_rounded(row, t.radius, t.subtle);
             }
@@ -292,7 +294,7 @@ SettingsApp::~SettingsApp() {
 
 void SettingsApp::on_create() {
     const ui::Theme& t = ui::theme();
-    titleFont_.load(INSTANTOS_FONTS_DIR "Inter-SemiBold.ttf", 28);
+    titleFont_.load(INSTANTOS_FONTS_DIR "Inter-SemiBold.ttf", 24);
     clockFont_.load(INSTANTOS_FONTS_DIR "Inter-SemiBold.ttf", 44);
     nav_ = new NavList(this, this);
     search_.bring_to_front();
@@ -337,9 +339,11 @@ void SettingsApp::on_size(ui::Size) {
 void SettingsApp::layout_shell() {
     const ui::Size size = client_size();
     if (nav_) nav_->set_bounds({ 0, 0, kNavWidth, size.height });
-    search_.set_bounds({ 12, 74, kNavWidth - 24, 40 });
+    search_.set_bounds({ 12, 74, kNavWidth - 24, 32 });
     const int viewWidth = size.width - kNavWidth;
-    columnWidth_ = viewWidth - 64 < 880 ? viewWidth - 64 : 880;
+    // 40 px from the nav pane, as in the design; centred once the column
+    // reaches its widest.
+    columnWidth_ = viewWidth - 80 < 960 ? viewWidth - 80 : 960;
     if (columnWidth_ < 200) columnWidth_ = viewWidth - 16;
     columnX_ = (viewWidth - columnWidth_) / 2;
     view_.set_bounds({ kNavWidth, kHeaderHeight, viewWidth, size.height - kHeaderHeight });
@@ -380,7 +384,12 @@ void SettingsApp::on_theme_changed() {
 
 void SettingsApp::on_paint(ui::Canvas& canvas, const Rect& dirty) {
     const ui::Theme& t = ui::theme();
-    canvas.fill(dirty, t.canvas);
+    // Zandex: the page on the window colour, the nav pane on the sidebar
+    // colour with a quiet line on its right.
+    const ui::Size size = client_size();
+    canvas.fill(dirty, t.window);
+    canvas.fill({ 0, 0, kNavWidth - 1, size.height }, t.canvas);
+    canvas.fill({ kNavWidth - 1, 0, 1, size.height }, t.divider);
     // The breadcrumb's chevron.
     if (crumb_.visible()) {
         if (const ui::Image* chevron = icon("chevron", t.textDim, 16)) {

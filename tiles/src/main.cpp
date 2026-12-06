@@ -398,7 +398,7 @@ private:
         const ui::Theme& t = ui::theme();
         int cardWidth = (headerRect_.width - t.spacing) / 2;
         if (cardWidth > kScoreCardWidth) cardWidth = kScoreCardWidth;
-        const char* const labels[2] = { "SCORE", "BEST" };
+        const char* const labels[2] = { "Score", "Best" };
         const unsigned values[2] = { board_.score, best_ };
         for (int i = 0; i < 2; ++i) {
             const ui::Rect card = { headerRect_.x + i * (cardWidth + t.spacing), headerRect_.y, cardWidth, kHeaderHeight };

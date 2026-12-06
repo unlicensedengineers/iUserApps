@@ -36,7 +36,7 @@ constexpr int kHeight = 620;
 constexpr int kMaxApps = 48;
 constexpr int kMaxPinned = 16;
 constexpr int kFooterY = 556;
-constexpr int kCellH = 96;
+constexpr int kCellH = 104;     // a pinned cell (96) and the gap below it
 constexpr int kListTop = 120;     // All apps: the first row
 constexpr int kListRow = 48;      // a row and the gap below it
 constexpr int kMaxFiles = 1500;   // names the file search walks at most
@@ -51,7 +51,7 @@ const char* const kDefaultPins[][2] = {
 enum class View { Main, AllApps, Search };
 
 // What has the keyboard's focus in the main view.
-enum class Focus { Search, Pinned, AllAppsButton, Account, FilesButton, SettingsButton, Power };
+enum class Focus { Search, Pinned, AllAppsButton, Account, LockButton, SettingsButton, Power };
 
 struct App {
     char name[64];
@@ -104,7 +104,6 @@ int gMenuX = 0, gMenuY = 0;   // relative to the card
 MenuAction gMenuActions[3];
 int gMenuCount = 0;
 bool gHasSettings = false;
-bool gHasFiles = false;
 
 FileEntry* gFiles = nullptr;   // the home folder's names, made at the first search of an opening
 int gFileCount = 0;
@@ -286,7 +285,6 @@ void load_catalog() {
         }
     }
     gHasSettings = app_named("Settings") >= 0;
-    gHasFiles = app_named("Files") >= 0;
     // Recent files that are still there.
     gRecentCount = 0;
     char showKey[96];
@@ -588,9 +586,9 @@ void search() {
 const char* group_of(int index) {
     if (index == 0) return gResults[0].kind == ResultKind::Command ? "Command" : "Best match";
     switch (gResults[index].kind) {
-    case ResultKind::App: return "APPS";
+    case ResultKind::App: return "Apps";
     case ResultKind::File:
-    case ResultKind::Folder: return "FILES";
+    case ResultKind::Folder: return "Files";
     default: return "";
     }
 }
@@ -831,41 +829,68 @@ void close_menu() {
 
 // ---- layout -------------------------------------------------------------------
 
+int pinned_columns(int width) { return width < 520 ? 3 : width < 660 ? 4 : 6; }
+// Recent shows the newest three as rows (Zandex design).
+int recent_count() { return gRecentCount < 3 ? gRecentCount : 3; }
+bool recent_shown() { return gRecentCount > 0; }
+// Pinned's rows: as many as the pins need, one for the hint when none, at
+// most three.
+int pinned_rows(int width) {
+    const int cols = pinned_columns(width);
+    const int rows = (gPinnedCount + cols - 1) / cols;
+    return rows < 1 ? 1 : rows > 3 ? 3 : rows;
+}
+// The main page's height: search, Pinned, Recent and the footer, so the card
+// is as tall as what it shows. Search and All apps get more room for lists.
+int main_height(int width) {
+    int h = 124 + pinned_rows(width) * kCellH + 4;
+    if (recent_shown()) h += 52 + recent_count() * 44 + 8;
+    return h + 64;
+}
+
 Rect card_rect(const TaskbarLayout& layout, std::uint32_t screenW, std::uint32_t screenH) {
     // 8 above the taskbar and from the screen's left edge.
     const int bottom = layout.bar.height > 0 ? layout.bar.y - 8 : static_cast<int>(screenH) - 8;
     int width = kWidth < static_cast<int>(screenW) - 16 ? kWidth : static_cast<int>(screenW) - 16;
-    int height = kHeight < bottom - 8 ? kHeight : bottom - 8;
+    int wanted = main_height(width);
+    if (gView != View::Main && wanted < kHeight) wanted = kHeight;
+    const int height = wanted < bottom - 8 ? wanted : bottom - 8;
     const int x = 8;
     return { x, bottom - height, width, height };
 }
 
 // Rectangles relative to the card's origin (Figma 01c/01d).
-Rect search_box(const Rect& c) { return { c.x + 24, c.y + 24, c.width - 48, 40 }; }
-Rect all_apps_button(const Rect& c) { return { c.right() - 120, c.y + 82, 96, 28 }; }
+Rect search_box(const Rect& c) { return { c.x + 20, c.y + 20, c.width - 40, 44 }; }
+Rect all_apps_button(const Rect& c) { return { c.right() - 20 - 92, c.y + 84, 92, 28 }; }
 Rect back_button(const Rect& c) { return { c.x + 24, c.y + 80, 80, 28 }; }
-int pinned_columns(const Rect& c) { return c.width < 520 ? 3 : c.width < 660 ? 4 : 6; }
+int pinned_columns(const Rect& c) { return pinned_columns(c.width); }
 Rect pinned_cell(const Rect& c, int i) {
     const int cols = pinned_columns(c);
-    const int w = (c.width - 48) / cols;
-    return { c.x + 24 + (i % cols) * w, c.y + 120 + (i / cols) * kCellH, w, 92 };
-}
-bool recent_shown() { return gRecentCount > 0; }
-Rect recent_rect(const Rect& c, int i) {
-    const int w = (c.width - 48 - 8) / 2;
-    return { c.x + 24 + (i % 2) * (w + 8), c.y + 340 + (i / 2) * 52, w, 48 };
+    const int w = (c.width - 40) / cols;
+    return { c.x + 20 + (i % cols) * w, c.y + 124 + (i / cols) * kCellH, w, 96 };
 }
 int pinned_visible(const Rect& c) {
-    int rows = (c.height - 64 - 120) / kCellH;
-    if (recent_shown() && rows > 2) rows = 2;   // Recent takes the rest
+    int rows = pinned_rows(c.width);
+    const int fit = (c.height - 64 - 124) / kCellH;   // a short screen
+    if (rows > fit) rows = fit < 1 ? 1 : fit;
     const int max = rows * pinned_columns(c);
     return gPinnedCount < max ? gPinnedCount : max;
 }
+// Recent: its heading under Pinned, then a row of 44 per file.
+int recent_heading_y(const Rect& c) {
+    const int cols = pinned_columns(c);
+    const int rows = (pinned_visible(c) + cols - 1) / cols;
+    return c.y + 124 + (rows < 1 ? 1 : rows) * kCellH + 4;
+}
+Rect recent_rect(const Rect& c, int i) { return { c.x + 20, recent_heading_y(c) + 40 + i * 44, c.width - 40, 44 }; }
 Rect footer(const Rect& c) { return { c.x, c.bottom() - 64, c.width, 64 }; }
 Rect account_rect(const Rect& c) { return { c.x + 16, c.bottom() - 54, 220, 44 }; }
-Rect power_button(const Rect& c) { return { c.right() - 60, c.bottom() - 50, 36, 36 }; }
-Rect settings_button(const Rect& c) { return { c.right() - 100, c.bottom() - 50, 36, 36 }; }
-Rect files_button(const Rect& c) { return { c.right() - (gHasSettings ? 140 : 100), c.bottom() - 50, 36, 36 }; }
+// The footer's buttons, right to left: power, lock (when the session can be
+// locked), settings (Zandex design).
+bool can_lock() { return greeter_enabled() && session_account() != nullptr; }
+Rect power_button(const Rect& c) { return { c.right() - 60, c.bottom() - 48, 36, 36 }; }
+Rect lock_button(const Rect& c) { return { c.right() - 108, c.bottom() - 48, 36, 36 }; }
+Rect settings_button(const Rect& c) { return { c.right() - (can_lock() ? 156 : 108), c.bottom() - 48, 36, 36 }; }
 Rect power_menu(const Rect& c) { return { c.right() - 244, c.bottom() - 64 - 8 - 132, 220, 132 }; }
 Rect power_item(const Rect& c, int i) { const Rect m = power_menu(c); return { m.x + 6, m.y + 6 + i * 40, m.width - 12, 40 }; }
 enum class AccountItem { Settings, Lock, Switch, SignOut };
@@ -918,7 +943,7 @@ Rect action_rect(const Rect& c, int i) { return { c.x + 309, c.y + 268 + i * 40,
 // Hit codes for the pointer.
 enum Hit {
     HitNone = -1,
-    HitSearch = 1000, HitAllApps, HitBack, HitAccount, HitFiles, HitSettings, HitPower,
+    HitSearch = 1000, HitAllApps, HitBack, HitAccount, HitLock, HitSettings, HitPower,
     HitPowerItem = 1100,   // + i
     HitAccountItem = 1200, // + i
     HitConfirmOk = 1300, HitConfirmCancel,
@@ -957,13 +982,13 @@ int hit_test(const Rect& c, int x, int y) {
     if (account_rect(c).contains(x, y)) return HitAccount;
     if (power_button(c).contains(x, y)) return HitPower;
     if (gHasSettings && settings_button(c).contains(x, y)) return HitSettings;
-    if (gHasFiles && files_button(c).contains(x, y)) return HitFiles;
+    if (can_lock() && lock_button(c).contains(x, y)) return HitLock;
     if (gView == View::Main) {
         if (all_apps_button(c).contains(x, y)) return HitAllApps;
         for (int i = 0; i < pinned_visible(c); ++i) {
             if (pinned_cell(c, i).contains(x, y)) return HitPinned + i;
         }
-        for (int i = 0; recent_shown() && i < gRecentCount; ++i) {
+        for (int i = 0; i < recent_count(); ++i) {
             if (recent_rect(c, i).contains(x, y)) return HitRecent + i;
         }
     } else if (gView == View::AllApps) {
@@ -1110,8 +1135,9 @@ void activate(int hit, const Rect& c) {
     } else if (hit == HitAccount) {
         gAccountOpen = !gAccountOpen;
         gPowerOpen = false;
-    } else if (hit == HitFiles) {
-        open_in_files(home_dir());
+    } else if (hit == HitLock) {
+        close_menu();
+        session_lock();
     } else if (hit == HitSettings) {
         close_menu();
         launch_settings(nullptr);
@@ -1225,8 +1251,8 @@ void main_key(std::uint16_t key, bool shift, const Rect& c) {
         if (count) order[n++] = Focus::Pinned;
         order[n++] = Focus::AllAppsButton;
         order[n++] = Focus::Account;
-        if (gHasFiles) order[n++] = Focus::FilesButton;
         if (gHasSettings) order[n++] = Focus::SettingsButton;
+        if (can_lock()) order[n++] = Focus::LockButton;
         order[n++] = Focus::Power;
         int at = 0;
         for (int i = 0; i < n; ++i) {
@@ -1262,19 +1288,19 @@ void main_key(std::uint16_t key, bool shift, const Rect& c) {
         switch (gFocus) {
         case Focus::AllAppsButton: activate(HitAllApps, c); break;
         case Focus::Account: activate(HitAccount, c); break;
-        case Focus::FilesButton: activate(HitFiles, c); break;
+        case Focus::LockButton: activate(HitLock, c); break;
         case Focus::SettingsButton: activate(HitSettings, c); break;
         case Focus::Power: activate(HitPower, c); break;
         default: break;
         }
         return;
     }
-    if (key == std::KeyUp && (gFocus == Focus::Account || gFocus == Focus::Power || gFocus == Focus::FilesButton ||
+    if (key == std::KeyUp && (gFocus == Focus::Account || gFocus == Focus::Power || gFocus == Focus::LockButton ||
                               gFocus == Focus::SettingsButton)) {
         gFocus = count ? Focus::Pinned : Focus::Search;
         gPinnedFocus = count ? count - 1 : 0;
     } else if (key == std::KeyLeft || key == std::KeyRight) {
-        const Focus row[] = { Focus::Account, Focus::FilesButton, Focus::SettingsButton, Focus::Power };
+        const Focus row[] = { Focus::Account, Focus::SettingsButton, Focus::LockButton, Focus::Power };
         int at = -1;
         for (int i = 0; i < 4; ++i) {
             if (row[i] == gFocus) at = i;
@@ -1282,7 +1308,7 @@ void main_key(std::uint16_t key, bool shift, const Rect& c) {
         if (at >= 0) {
             do {
                 at += key == std::KeyLeft ? -1 : 1;
-            } while (at >= 0 && at < 4 && ((row[at] == Focus::FilesButton && !gHasFiles) ||
+            } while (at >= 0 && at < 4 && ((row[at] == Focus::LockButton && !can_lock()) ||
                                             (row[at] == Focus::SettingsButton && !gHasSettings)));
             if (at >= 0 && at < 4) gFocus = row[at];
         }
@@ -1561,16 +1587,22 @@ void draw_search_box(ui::Canvas& canvas, const Rect& c) {
     const bool active = gView != View::AllApps || gQueryLength;
     canvas.fill_rounded(box, t.radius, t.window);
     canvas.frame(box, active ? t.accent : t.borderControl, active ? 2 : 1, t.radius);
-    draw_image(canvas, gIcons.search, box.x + 12, box.y + 12);
-    const Rect text = { box.x + 38, box.y, box.width - 50, box.height };
+    draw_image(canvas, gIcons.search, box.x + 14, box.y + (box.height - 16) / 2);
+    const Rect text = { box.x + 42, box.y, box.width - 54, box.height };
     if (gQueryLength) {
         canvas.text(text, gQuery, t.font(), t.text, ui::AlignLeft | ui::AlignMiddle);
     } else {
-        canvas.text(text, "Type to search apps, files and settings", t.font(), t.textDim, ui::AlignLeft | ui::AlignMiddle);
+        canvas.text(text, "Search apps, files and settings", t.font(), t.textDim, ui::AlignLeft | ui::AlignMiddle);
+        // The key that opens this, as a small key cap on the right.
+        const ui::Font& mono = mono_small();
+        const int capW = mono.width("Super") + 20;
+        const Rect cap = { box.right() - 10 - capW, box.y + (box.height - 22) / 2, capW, 22 };
+        canvas.frame(cap, t.border, 1, 4);
+        canvas.text(cap, "Super", mono, t.textDim, ui::AlignCenter | ui::AlignMiddle);
     }
     if (active) {
         const int caretX = text.x + (gQueryLength ? t.font().width(gQuery) : 0);
-        if (caretX < box.right() - 8) canvas.fill({ caretX, box.y + 10, 1, 20 }, t.accent);
+        if (caretX < box.right() - 8) canvas.fill({ caretX, box.y + 12, 1, 20 }, t.accent);
     }
 }
 
@@ -1590,12 +1622,18 @@ void draw_button(ui::Canvas& canvas, const Rect& r, const char* label, const ui:
 
 void draw_main(ui::Canvas& canvas, const Rect& c) {
     const ui::Theme& t = ui::theme();
-    canvas.text({ c.x + 24, c.y + 84, 200, 24 }, "Pinned", t.fontTitle(), t.text, ui::AlignLeft | ui::AlignMiddle);
-    draw_button(canvas, all_apps_button(c), "All apps", nullptr, &gIcons.chevron, gHover == HitAllApps);
+    canvas.text({ c.x + 20, c.y + 84, 200, 28 }, "Pinned", t.fontTitle(), t.text, ui::AlignLeft | ui::AlignMiddle);
+    // "All apps" as a link with its chevron; a soft fill under the pointer.
+    {
+        const Rect r = all_apps_button(c);
+        if (gHover == HitAllApps) canvas.fill_rounded(r, t.rowRadius, t.subtle);
+        canvas.text({ r.x, r.y, r.width - 26, r.height }, "All apps", t.font(), t.text, ui::AlignRight | ui::AlignMiddle);
+        draw_image(canvas, gIcons.chevron, r.right() - 22, r.y + (r.height - 16) / 2);
+    }
     if (gFocus == Focus::AllAppsButton) focus_ring(canvas, all_apps_button(c), t.rowRadius);
     const int count = pinned_visible(c);
     if (count == 0) {
-        canvas.text({ c.x + 24, c.y + 130, c.width - 48, 40 }, "Pin apps you use often: right-click any app in All apps.",
+        canvas.text({ c.x + 20, c.y + 130, c.width - 40, 40 }, "Pin apps you use often: right-click any app in All apps.",
                     t.font(), t.textDim, ui::AlignLeft | ui::AlignMiddle);
     }
     for (int i = 0; i < count; ++i) {
@@ -1604,31 +1642,31 @@ void draw_main(ui::Canvas& canvas, const Rect& c) {
         const Rect cell = pinned_cell(c, i);
         const bool focused = gFocus == Focus::Pinned && gPinnedFocus == i;
         if (gHover == HitPinned + i || (focused && gFocusVisible)) canvas.fill_rounded(cell, t.radius, t.subtle);
-        const Rect tile = { cell.x + (cell.width - 48) / 2, cell.y + 10, 48, 48 };
+        const Rect tile = { cell.x + (cell.width - 48) / 2, cell.y + 12, 48, 48 };
         canvas.fill_rounded(tile, t.tileRadius, t.subtle);
         canvas.frame(tile, t.divider, 1, t.tileRadius);
         draw_centered(canvas, app.tile, tile);
-        canvas.text({ cell.x + 4, cell.y + 64, cell.width - 8, 18 }, app.name, t.fontSmall(), t.text,
+        canvas.text({ cell.x + 4, cell.y + 66, cell.width - 8, 18 }, app.name, t.fontSmall(), t.text,
                     ui::AlignCenter | ui::AlignMiddle);
         if (focused) focus_ring(canvas, cell, t.radius);
     }
     if (!recent_shown()) return;
-    canvas.text({ c.x + 24, c.y + 308, 200, 24 }, "Recent", t.fontTitle(), t.text, ui::AlignLeft | ui::AlignMiddle);
-    for (int i = 0; i < gRecentCount; ++i) {
+    canvas.text({ c.x + 20, recent_heading_y(c), 200, 28 }, "Recent", t.fontTitle(), t.text, ui::AlignLeft | ui::AlignMiddle);
+    for (int i = 0; i < recent_count(); ++i) {
         const Rect r = recent_rect(c, i);
-        if (gHover == HitRecent + i) canvas.fill_rounded(r, t.radius, t.subtle);
+        if (gHover == HitRecent + i) canvas.fill_rounded(r, t.rowRadius, t.subtle);
         const bool folder = is_dir(gRecent[i]);
-        const Rect tile = { r.x + 6, r.y + 6, 36, 36 };
-        canvas.fill_rounded(tile, t.radius, t.canvas);
+        const Rect tile = { r.x + 8, r.y + 8, 28, 28 };
+        canvas.fill_rounded(tile, 6, t.subtle);
         draw_centered(canvas, folder ? gIcons.folderAccent : gIcons.file, tile);
         const char* slash = last_of(gRecent[i], '/');
-        canvas.text({ r.x + 52, r.y + 5, r.width - 60, 20 }, slash ? slash + 1 : gRecent[i], t.font(), t.text,
+        canvas.text({ r.x + 48, r.y + 4, r.width - 56, 20 }, slash ? slash + 1 : gRecent[i], t.font(), t.text,
                     ui::AlignLeft | ui::AlignMiddle);
         char where[IS_VALUE_MAX] = {};
         copy(where, sizeof(where), gRecent[i]);
         char* cut = last_of(where, '/');
         if (cut) *(cut == where ? cut + 1 : cut) = '\0';
-        canvas.text({ r.x + 52, r.y + 25, r.width - 60, 18 }, where, t.fontSmall(), t.textDim,
+        canvas.text({ r.x + 48, r.y + 22, r.width - 56, 18 }, where, t.fontSmall(), t.textDim,
                     ui::AlignLeft | ui::AlignMiddle);
     }
 }
@@ -1842,8 +1880,8 @@ void draw_footer(ui::Canvas& canvas, const Rect& c) {
         draw_centered(canvas, image, r);
         if (gFocus == focus) focus_ring(canvas, r, t.radius);
     };
-    if (gHasFiles) button(files_button(c), gIcons.folder, HitFiles, Focus::FilesButton, false);
     if (gHasSettings) button(settings_button(c), gIcons.gear, HitSettings, Focus::SettingsButton, false);
+    if (can_lock()) button(lock_button(c), gIcons.lock, HitLock, Focus::LockButton, false);
     button(power_button(c), gIcons.power, HitPower, Focus::Power, gPowerOpen);
 }
 

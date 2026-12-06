@@ -438,7 +438,7 @@ void draw_taskbar(ui::Canvas& canvas, const std::WindowInfo* windows, std::uint6
     format_date(now, dateText, sizeof(dateText));
     // The clock in the figures' face (JetBrains Mono): the time over the date.
     const Rect clock = { bar.right() - 12 - kClockWidth, bar.y + 6, kClockWidth, 36 };
-    canvas.text({ clock.x, clock.y + 1, clock.width, 17 }, timeText.value, t.fontMono(), t.text,
+    canvas.text({ clock.x, clock.y + 1, clock.width, 17 }, timeText.value, mono_medium(), t.text,
                 ui::AlignRight | ui::AlignMiddle);
     canvas.text({ clock.x, clock.y + 18, clock.width, 16 }, dateText, mono_small(), t.textDim,
                 ui::AlignRight | ui::AlignMiddle);

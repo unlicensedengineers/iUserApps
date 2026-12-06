@@ -183,6 +183,8 @@ struct IconPair {
 ui::Color app_icon_color(int icon);
 // JetBrains Mono at 11 px em: the taskbar date and other small figures.
 const ui::Font& mono_small();
+// JetBrains Mono Medium at 13 px em: the taskbar clock.
+const ui::Font& mono_medium();
 
 struct TaskbarAssets {
     // The app icons at tile size, picked by title, and the pinned apps' own

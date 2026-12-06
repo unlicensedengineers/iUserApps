@@ -160,7 +160,7 @@ Rect window_control_rect(const std::WindowInfo& window, int control) {
 }
 
 int title_icon_index(const char* title) {
-    static const char* const kTitles[kTitleIconCount - 1] = { "Terminal", "File Browser", "Background Switcher",
+    static const char* const kTitles[kTitleIconCount - 1] = { "Terminal", "Files", "Background Switcher",
                                                                "Cube", "NetSurf", "Notepad", "Task Manager",
                                                                "Settings", "Install Zandex", "Store" };
     for (int i = 0; i < kTitleIconCount - 1; ++i) {

@@ -588,7 +588,6 @@ protected:
             const bool on = static_cast<int>(chosen) == i;
             if (on) {
                 canvas.fill_rounded(tile, t.rowRadius, focused() ? t.selection : t.subtle);
-                canvas.fill_rounded({ tile.x, tile.y + (tile.height - 16) / 2, 3, 16 }, 2, t.selectionMarker);
             }
             const ui::Rect mini = { tile.x + 12, tile.y + 12, 64, tile.height - 24 };
             char title[48] = {};

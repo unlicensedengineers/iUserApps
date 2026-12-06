@@ -79,7 +79,7 @@ struct PinnedSlot {
 };
 constexpr PinnedSlot kPinnedSlots[kPinnedCount] = {
     { { { "Terminal", "/bin/terminal", "Terminal", "terminal" } }, 1 },
-    { { { "Files", "/bin/file-browser", "File Browser", "folder" } }, 1 },
+    { { { "Files", "/bin/file-browser", "Files", "folder" } }, 1 },
     { { { "Wallpapers", "/bin/background-switcher", "Background Switcher", "image" } }, 1 },
     { { { "Cube", "/bin/cube", "Cube", "cube" } }, 1 },
     // The Web slot: Ladybird when it is installed, else NetSurf (part of the system image).
