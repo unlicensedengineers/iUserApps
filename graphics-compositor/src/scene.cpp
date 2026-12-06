@@ -249,12 +249,19 @@ TaskbarLayout taskbar_layout(std::uint32_t screenWidth, std::uint32_t screenHeig
         return layout;   // hidden under a fullscreen window: nothing to draw or hit
     }
     layout.bar = taskbar_bar_rect(screenWidth, screenHeight);
-    layout.start = { layout.bar.x + 8, layout.bar.y + (kTaskbarHeight - kStartSize) / 2, kStartSize, kStartSize };
-    // The tray's buttons left of the clock (Figma 01: 36x36, 160 and 120
-    // from the bar's right edge).
+    // The launcher button and the search field (Figma "Screens · Shell",
+    // 02 Desktop: 40x36 at 6, the 220x32 field 4 right of it).
+    layout.start = { layout.bar.x + 6, layout.bar.y + (kTaskbarHeight - kStartSize) / 2, kStartWidth, kStartSize };
+    layout.search = { layout.start.right() + 4, layout.bar.y + (kTaskbarHeight - kSearchHeight) / 2, kSearchWidth,
+                      kSearchHeight };
+    if (layout.search.right() > layout.bar.x + layout.bar.width / 3) {
+        layout.search = {};   // a narrow screen: the button alone
+    }
+    // The tray's buttons left of the clock.
     const int trayY = layout.bar.y + (kTaskbarHeight - kTrayButtonSize) / 2;
-    layout.sound = { layout.bar.right() - 120, trayY, kTrayButtonSize, kTrayButtonSize };
-    layout.network = { layout.sound.x - 4 - kTrayButtonSize, trayY, kTrayButtonSize, kTrayButtonSize };
+    layout.sound = { layout.bar.right() - 12 - kClockWidth - 4 - kTrayButtonSize, trayY, kTrayButtonSize,
+                     kTrayButtonSize };
+    layout.network = { layout.sound.x - kTrayButtonSize, trayY, kTrayButtonSize, kTrayButtonSize };
 
     for (int slot = 0; slot < kPinnedCount; ++slot) {
         layout.tiles[layout.tileCount++] = { {}, slot, 0 };
@@ -278,8 +285,8 @@ TaskbarLayout taskbar_layout(std::uint32_t screenWidth, std::uint32_t screenHeig
     const int total = layout.tileCount * kTileSize + (layout.tileCount - 1) * kTileGap;
     const int x0 = layout.bar.x + (layout.bar.width - total) / 2;
     for (int i = 0; i < layout.tileCount; ++i) {
-        layout.tiles[i].rect = { x0 + i * (kTileSize + kTileGap), layout.bar.y + (kTaskbarHeight - kTileSize) / 2,
-                                 kTileSize, kTileSize };
+        layout.tiles[i].rect = { x0 + i * (kTileSize + kTileGap), layout.bar.y + (kTaskbarHeight - kTileHeight) / 2,
+                                 kTileSize, kTileHeight };
     }
     return layout;
 }
@@ -288,7 +295,7 @@ TaskbarHit taskbar_hit(const TaskbarLayout& layout, int x, int y) {
     if (!layout.bar.contains(x, y)) {
         return { TaskbarHitKind::None, -1 };
     }
-    if (layout.start.contains(x, y)) {
+    if (layout.start.contains(x, y) || layout.search.contains(x, y)) {
         return { TaskbarHitKind::Start, -1 };
     }
     if (layout.sound.contains(x, y) || layout.network.contains(x, y)) {
@@ -352,19 +359,32 @@ void draw_taskbar(ui::Canvas& canvas, const std::WindowInfo* windows, std::uint6
 
     draw_bar_backdrop(canvas, bar, background);
     canvas.fill_rounded(bar, kTaskbarRadius, t.taskbar);
-    canvas.frame(bar, t.taskbarBorder, 1, kTaskbarRadius);
+    canvas.fill({ bar.x, bar.y, bar.width, 1 }, t.taskbarBorder);   // the hairline along its top
 
-    // Start button (the InstantOS mark) and wordmark.
-    canvas.fill_rounded(layout.start, kStartRadius, start_menu_open() ? t.accentPressed : t.startButton);
-    if (assets && assets->startMark.valid()) {
-        canvas.image(assets->startMark, ui::Point { layout.start.x + (kStartSize - kStartMarkSize) / 2,
-                                                    layout.start.y + (kStartSize - kStartMarkSize) / 2 });
+    // The launcher button (the Zandex mark; in the accent on a soft accent
+    // tile while the launcher is open) and the search field that opens it.
+    const bool launcherOpen = start_menu_open();
+    if (launcherOpen) {
+        canvas.fill_rounded(layout.start, kStartRadius, t.startButton);
     }
-    canvas.text({ layout.start.right() + 10, bar.y, 120, bar.height }, "InstantOS", t.fontTitle(), t.text,
-                ui::AlignLeft | ui::AlignMiddle);
+    if (assets) {
+        const ui::Image& mark = launcherOpen ? assets->startMarkOpen : assets->startMark;
+        if (mark.valid()) {
+            canvas.image(mark, ui::Point { layout.start.x + (layout.start.width - kStartMarkSize) / 2,
+                                           layout.start.y + (layout.start.height - kStartMarkSize) / 2 });
+        }
+    }
+    if (!layout.search.empty()) {
+        canvas.fill_rounded(layout.search, t.radius, t.color("taskbar/search", t.subtle));
+        if (assets && assets->search.valid()) {
+            canvas.image(assets->search, ui::Point { layout.search.x + 12, layout.search.y + (kSearchHeight - 14) / 2 });
+        }
+        canvas.text({ layout.search.x + 34, layout.search.y, layout.search.width - 40, kSearchHeight },
+                    "Search apps and files", t.font(), t.textDim, ui::AlignLeft | ui::AlignMiddle);
+    }
 
-    // App tiles: a running app has a dot under it; the focused one a soft
-    // accent tile, its icon in the accent and a 16x3 accent bar.
+    // App tiles, each icon in its app's colour: a running app has a short
+    // bar under it; the focused one a raised tile and a 16x3 accent bar.
     for (int i = 0; i < layout.tileCount; ++i) {
         const TaskbarTile& tile = layout.tiles[i];
         const std::WindowInfo* window = tile_window(tile, windows, windowCount);
@@ -381,13 +401,15 @@ void draw_taskbar(ui::Canvas& canvas, const std::WindowInfo* windows, std::uint6
                                                                       : &assets->apps[icon].pick(active);
         }
         if (image && image->valid()) {
-            canvas.image(*image, ui::Point { tile.rect.x + (kTileSize - kTileIconSize) / 2,
-                                             tile.rect.y + (kTileSize - kTileIconSize) / 2 });
+            canvas.image(*image, ui::Point { tile.rect.x + (tile.rect.width - kTileIconSize) / 2,
+                                             tile.rect.y + 8 });
         }
         if (active) {
-            canvas.fill_rounded({ tile.rect.x + (kTileSize - 16) / 2, tile.rect.bottom() - 4, 16, 3 }, 2, t.accent);
+            canvas.fill_rounded({ tile.rect.x + (tile.rect.width - 16) / 2, tile.rect.bottom() - 3, 16, 3 }, 1,
+                                t.accent);
         } else if (window) {
-            canvas.fill_rounded({ tile.rect.x + (kTileSize - 6) / 2, tile.rect.bottom() - 4, 6, 3 }, 2, t.running);
+            canvas.fill_rounded({ tile.rect.x + (tile.rect.width - 6) / 2, tile.rect.bottom() - 3, 6, 3 }, 1,
+                                t.running);
         }
     }
 
@@ -414,9 +436,11 @@ void draw_taskbar(ui::Canvas& canvas, const std::WindowInfo* windows, std::uint6
     const std::Time::TimeString timeText = std::Time::time_string(now);
     char dateText[24] = {};
     format_date(now, dateText, sizeof(dateText));
-    canvas.text({ bar.right() - 16 - 72, bar.y + 8, 72, 18 }, timeText.value, t.fontMedium(), t.text,
+    // The clock in the figures' face (JetBrains Mono): the time over the date.
+    const Rect clock = { bar.right() - 12 - kClockWidth, bar.y + 6, kClockWidth, 36 };
+    canvas.text({ clock.x, clock.y + 1, clock.width, 17 }, timeText.value, t.fontMono(), t.text,
                 ui::AlignRight | ui::AlignMiddle);
-    canvas.text({ bar.right() - 16 - 72, bar.y + 27, 72, 16 }, dateText, t.fontSmall(), t.textDim,
+    canvas.text({ clock.x, clock.y + 18, clock.width, 16 }, dateText, mono_small(), t.textDim,
                 ui::AlignRight | ui::AlignMiddle);
 
     // The hovered tile's tooltip.

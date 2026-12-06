@@ -1174,7 +1174,7 @@ void StoreApp::banner(const char* text, const char* iconName, Color fill, Color 
 void StoreApp::common_banners() {
     const ui::Theme& t = ui::theme();
     if (live_) {
-        banner("This is the live image: install InstantOS to a disk to get things from the Store.", "info", t.infoSoft,
+        banner("This is the live image: install Zandex to a disk to get things from the Store.", "info", t.infoSoft,
                t.infoSoft, t.info);
     } else if (offline_) {
         banner("The Store can't be reached. This is the catalog from last time; F5 tries again.", "network-off",

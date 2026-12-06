@@ -236,7 +236,7 @@ const PageInfo kPages[] = {
     PAGE("display", "Display", "system", "monitor", "Resolution, graphics", &A::build_display),
     PAGE("sound", "Sound", "system", "volume-2", "Output, volume, latency", &A::build_sound),
     SOON("notifications", "Notifications", "system", "bell", "Alerts from apps and the system",
-         "InstantOS has no notification service yet."),
+         "Zandex has no notification service yet."),
     PAGE("power", "Power", "system", "power", "Restart, shut down", &A::build_power),
     PAGE("storage", "Storage", "system", "hard-drive", "Disks and how full they are", &A::build_storage),
     PAGE("clipboard", "Clipboard", "system", "clipboard", "Clipboard history (Super+V)", &A::build_clipboard),
@@ -249,7 +249,7 @@ const PageInfo kPages[] = {
     SOON("usb", "USB", "devices", "plug", "Connected USB devices", "Listing USB devices needs a device list from the kernel."),
     PAGE("network", "Network & internet", nullptr, "network", nullptr, &A::build_network),
     PAGE("ethernet", "Ethernet", "network", "network", "Address, DNS, adapter", &A::build_ethernet),
-    SOON("wifi", "Wi-Fi", "network", "wifi", "Wireless networks", "InstantOS has no Wi-Fi driver yet."),
+    SOON("wifi", "Wi-Fi", "network", "wifi", "Wireless networks", "Zandex has no Wi-Fi driver yet."),
     SOON("vpn", "VPN", "network", "shield", "Virtual private networks", "VPN support (WireGuard first) is planned."),
     SOON("proxy", "Proxy", "network", "globe", "Proxy server for apps", "Proxy settings aren't passed to apps yet."),
     PAGE("network-advanced", "Advanced network settings", "network", "sliders", "Properties, data usage, reset",
@@ -272,7 +272,7 @@ const PageInfo kPages[] = {
     PAGE("time", "Time & language", nullptr, "globe", nullptr, &A::build_category),
     PAGE("datetime", "Date & time", "time", "clock", "Time sync, time zone", &A::build_datetime),
     SOON("language", "Language & region", "time", "globe", "Display language, formats",
-         "InstantOS is in English (United States) only for now."),
+         "Zandex is in English (United States) only for now."),
     SOON("typing", "Typing", "time", "keyboard", "Keyboard layouts", "The kernel types the US layout only for now."),
     PAGE("accessibility", "Accessibility", nullptr, "accessibility", nullptr, &A::build_category),
     PAGE("visual-effects", "Visual effects", "accessibility", "sparkles", "Animation effects",
@@ -478,7 +478,7 @@ void SettingsApp::build_home() {
     append_u64(detail, sizeof(detail), fb.width);
     append(detail, sizeof(detail), " \xC3\x97 ");
     append_u64(detail, sizeof(detail), fb.height);
-    StatusCard* device = status("monitor", t.accentSoft, t.accent, "InstantOS", detail, 96);
+    StatusCard* device = status("monitor", t.accentSoft, t.accent, "Zandex", detail, 96);
     ui::Button* about = own(new ui::Button(device, "About"));
     about->set_bounds({ columnWidth_ - 20 - 96, 32, 96, 32 });
     about->on_click = [this] { navigate("about"); };
@@ -782,7 +782,7 @@ void SettingsApp::build_sound() {
 
 void SettingsApp::build_power() {
     begin_card();
-    Row* restart = row("reload", "Restart", "Closes every app and starts InstantOS again");
+    Row* restart = row("reload", "Restart", "Closes every app and starts Zandex again");
     button(restart, "Restart")->on_click = [this] {
         ask("Restart now?", live_system() ? "Changes on the live system are lost when you restart." : "Every app closes.",
             "Restart", "Cancel", [](int choice) {
@@ -801,7 +801,7 @@ void SettingsApp::build_power() {
     begin_card();
     unavailable(row("power", "Power mode"), "Coming in a future update: it needs CPU and GPU power states");
     unavailable(row("monitor", "Screen off after"), "Coming in a future update");
-    unavailable(row("moon", "Sleep after"), "Coming in a future update: InstantOS doesn't sleep yet");
+    unavailable(row("moon", "Sleep after"), "Coming in a future update: Zandex doesn't sleep yet");
     end_card();
 }
 
@@ -819,7 +819,7 @@ void SettingsApp::build_storage() {
         card->set_bar(static_cast<int>((root.totalBlocks - root.freeBlocks) * 1000 / root.totalBlocks));
     } else {
         status("hard-drive", t.subtle, t.textDim, "Running from the live image",
-               "Nothing is kept on a disk: install InstantOS to keep your files", 96);
+               "Nothing is kept on a disk: install Zandex to keep your files", 96);
     }
     heading("Disks & volumes");
     static char mtab[4096];
@@ -925,7 +925,7 @@ void SettingsApp::build_screen_capture() {
     user_key(prefix, sizeof(prefix), "capture.allow.");
     static char lines[4096];
     const int listed = is_list(prefix, lines, sizeof(lines));
-    note("The first time an app wants to see your screen (to share or record it), InstantOS asks you. "
+    note("The first time an app wants to see your screen (to share or record it), Zandex asks you. "
          "Your answers are kept here; an app you remove is asked again next time.", t.textDim);
     begin_card();
     int count = 0;
@@ -1005,7 +1005,7 @@ void SettingsApp::build_about() {
     std::sys_stats(&stats);
     std::FBInfo fb = {};
     std::fb_info(&fb);
-    status("info", t.accentSoft, t.accent, "InstantOS", "Development build", 96);
+    status("info", t.accentSoft, t.accent, "Zandex", "Development build", 96);
     heading("Device specifications");
     begin_card();
     char cpu[96] = {};
@@ -1041,7 +1041,7 @@ void SettingsApp::build_about() {
         std::sys_stats(&s);
         std::FBInfo f = {};
         std::fb_info(&f);
-        char text[512] = "InstantOS (development build)\nProcessor: ";
+        char text[512] = "Zandex (development build)\nProcessor: ";
         append(text, sizeof(text), s.cpuName);
         append(text, sizeof(text), "\nCPUs: ");
         append_u64(text, sizeof(text), s.cpuCount);
@@ -1072,7 +1072,7 @@ void network_status(char* headline, std::size_t hs, char* detail, std::size_t ds
     detail[0] = '\0';
     if (!ok) {
         copy(headline, hs, "No network adapter found");
-        copy(detail, ds, "InstantOS knows e1000, rtl8169, virtio-net, vmxnet3, PCnet and USB CDC-ECM");
+        copy(detail, ds, "Zandex knows e1000, rtl8169, virtio-net, vmxnet3, PCnet and USB CDC-ECM");
     } else if (!n.linkUp) {
         copy(headline, hs, "Not connected");
         copy(detail, ds, "The cable is unplugged");
@@ -1099,7 +1099,7 @@ void SettingsApp::build_network() {
     Row* ethernet = row("network", "Ethernet", "Address, DNS, adapter");
     link(ethernet, "ethernet");
     ethernet->set_value(!netOk_ ? "No adapter" : connected ? "Connected" : "Not connected");
-    unavailable(row("wifi", "Wi-Fi"), "No Wi-Fi adapter found: InstantOS has no Wi-Fi driver yet");
+    unavailable(row("wifi", "Wi-Fi"), "No Wi-Fi adapter found: Zandex has no Wi-Fi driver yet");
     unavailable(row("shield", "VPN"), "Coming in a future update");
     unavailable(row("globe", "Proxy"), "Coming in a future update");
     link(row("sliders", "Advanced network settings", "Properties, data usage, network reset"), "network-advanced");
@@ -1926,7 +1926,7 @@ void SettingsApp::build_datetime() {
     heading("Time zone");
     begin_card();
     Row* zone = row("globe", "Time zone");
-    unavailable(zone, "Coming in a future update: InstantOS keeps time in UTC for now");
+    unavailable(zone, "Coming in a future update: Zandex keeps time in UTC for now");
     zone->set_value("(UTC) Coordinated Universal Time");
     Row* rtc = row("hard-drive", "Hardware clock keeps");
     unavailable(rtc, "Coming in a future update: the clock is read as UTC at boot");

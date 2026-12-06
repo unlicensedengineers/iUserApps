@@ -859,7 +859,7 @@ private:
         const char* argv[] = { path, nullptr };
         if (std::spawn(path, argv) == static_cast<std::uint64_t>(-1)) {
             char line[160];
-            std::snprintf(line, sizeof(line), "InstantOS cannot find \"%s\".", text);
+            std::snprintf(line, sizeof(line), "Zandex cannot find \"%s\".", text);
             status_.set_text(line);
             return;
         }
@@ -1598,7 +1598,7 @@ class TaskManager : public ui::Window {
         }
         char title[128];
         std::snprintf(title, sizeof(title), "Do you want to end %s?", what);
-        confirm_.show(title, "If it is part of InstantOS, the system may stop working until you restart it.",
+        confirm_.show(title, "If it is part of Zandex, the system may stop working until you restart it.",
                       "End process", "Cancel");
     }
 };

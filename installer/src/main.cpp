@@ -243,7 +243,7 @@ int read_partitions(Part* parts, int capacity, std::uint64_t need, bool updating
         const bool esp = (p.rec.flags & std::PartitionEsp) != 0;
         const bool reserved = same_guid(p.rec.typeGuid, kMsReserved);
         if (p.det.label[0]) copy(p.name, sizeof(p.name), p.det.label);
-        else if (p.installed || p.instantos) copy(p.name, sizeof(p.name), "InstantOS");
+        else if (p.installed || p.instantos) copy(p.name, sizeof(p.name), "Zandex");
         else if (esp) copy(p.name, sizeof(p.name), "EFI system partition");
         else if (reserved) copy(p.name, sizeof(p.name), "Microsoft reserved");
         else if (p.rec.name[0] && std::strcmp(p.rec.name, "Basic data partition") != 0) copy(p.name, sizeof(p.name), p.rec.name);
@@ -253,7 +253,7 @@ int read_partitions(Part* parts, int capacity, std::uint64_t need, bool updating
         }
         if (esp) copy(p.owner, sizeof(p.owner), "Boot menu");
         else if (reserved || same_guid(p.rec.typeGuid, kWinRecovery)) copy(p.owner, sizeof(p.owner), "Windows");
-        else if (p.instantos) copy(p.owner, sizeof(p.owner), "InstantOS");
+        else if (p.instantos) copy(p.owner, sizeof(p.owner), "Zandex");
         else if (std::strcmp(fs, "ntfs") == 0 || std::strcmp(fs, "bitlocker") == 0) copy(p.owner, sizeof(p.owner), "Windows");
         else if (std::strcmp(fs, "ext4") == 0 || std::strcmp(fs, "btrfs") == 0 || std::strcmp(fs, "luks") == 0 ||
                  std::strcmp(fs, "swap") == 0) copy(p.owner, sizeof(p.owner), "Linux");
@@ -807,7 +807,7 @@ private:
 class EraseSheet : public ui::Sheet {
 public:
     explicit EraseSheet(ui::Window* window)
-        : ui::Sheet(window), title_(this), body_(this), target_(this), first_(this, "Start InstantOS first when the PC turns on"),
+        : ui::Sheet(window), title_(this), body_(this), target_(this), first_(this, "Start Zandex first when the PC turns on"),
           firstNote_(this), cancel_(this, "Cancel"), erase_(this, "Erase and install") {
         const ui::Theme& t = ui::theme();
         title_.set_font(&t.fontTitle());
@@ -1013,12 +1013,12 @@ void InstallerApp::on_create() {
     languageNote_.set_font(&t.fontSmall()).set_color(&ui::Theme::textDim)
         .set_text("More languages and layouts come later. You can change both in Settings.");
     needs_.set("hard-drive", "Pick any partition for it",
-               "It\xE2\x80\x99s erased and made into InstantOS\xE2\x80\x99s. The other partitions, and the systems on them, stay as they are.",
+               "It\xE2\x80\x99s erased and made into Zandex\xE2\x80\x99s. The other partitions, and the systems on them, stay as they are.",
                &ui::Theme::canvas, &ui::Theme::border, &ui::Theme::textDim, &ui::Theme::accent, false);
-    update_.set("reload", "Update InstantOS",
+    update_.set("reload", "Update Zandex",
                 "Replaces the system\xE2\x80\x99s files and keeps everything else: your files, accounts, settings and apps.", nullptr);
     clean_.set("download", "Clean install",
-               "Erases a partition and puts a new InstantOS on it. Choose this for a first install or to start over.", nullptr);
+               "Erases a partition and puts a new Zandex on it. Choose this for a first install or to start over.", nullptr);
     update_.on_choose = [this] {
         updating_ = true;
         update_.set_selected(true);
@@ -1059,7 +1059,7 @@ void InstallerApp::on_create() {
     ac_status_info status = {};
     const bool live = ac_status(&status) == 0 && (status.flags & AC_LIVE);
     char footer[64] = {};
-    append(footer, sizeof(footer), live ? "Live image \xC2\xB7 built " : "InstantOS \xC2\xB7 built ");
+    append(footer, sizeof(footer), live ? "Live image \xC2\xB7 built " : "Zandex \xC2\xB7 built ");
     // __DATE__ is "Dec  1 2026".
     const char* date = __DATE__;
     char day[3] = { date[4] == ' ' ? date[5] : date[4], date[4] == ' ' ? static_cast<char>(0) : date[5], static_cast<char>(0) };
@@ -1252,10 +1252,10 @@ void InstallerApp::start_install(bool bootFirst) {
     argv[n++] = dev;
     argv[n] = nullptr;
     static const char* kInstallSteps[] = { "Erasing the partition", "Making the file system", "Copying the system",
-                                           "Unpacking the toolchain and the browser", "Adding InstantOS to the boot menu",
+                                           "Unpacking the toolchain and the browser", "Adding Zandex to the boot menu",
                                            "Finishing up" };
-    static const char* kUpdateSteps[] = { "Opening InstantOS", "Replacing the system\xE2\x80\x99s files",
-                                          "Updating the toolchain and the browser", "Adding InstantOS to the boot menu",
+    static const char* kUpdateSteps[] = { "Opening Zandex", "Replacing the system\xE2\x80\x99s files",
+                                          "Updating the toolchain and the browser", "Adding Zandex to the boot menu",
                                           "Finishing up" };
     steps_.begin(updating_ ? kUpdateSteps : kInstallSteps, updating_ ? 5 : 6);
     stepCount_ = updating_ ? 5 : 6;
@@ -1293,10 +1293,10 @@ void InstallerApp::update_where() {
     if (i < 0) {
         bool any = false;
         for (int k = 0; k < partCount_; ++k) any = any || parts_[k].kind == Kind::Choosable;
-        if (updating_) copy(text, sizeof(text), "Choose the InstantOS to update.");
-        else if (any) copy(text, sizeof(text), "Choose the partition to install InstantOS onto.");
+        if (updating_) copy(text, sizeof(text), "Choose the Zandex to update.");
+        else if (any) copy(text, sizeof(text), "Choose the partition to install Zandex onto.");
         else {
-            copy(text, sizeof(text), "No partition can take InstantOS. It needs ");
+            copy(text, sizeof(text), "No partition can take Zandex. It needs ");
             append_bytes(text, sizeof(text), need_);
             append(text, sizeof(text), " or more; make room with Windows\xE2\x80\x99 Disk Management.");
         }
@@ -1390,7 +1390,7 @@ void InstallerApp::back() {
 
 bool InstallerApp::on_close() {
     if (pid_ && !needRun_) {
-        message_.show("InstantOS is being installed",
+        message_.show("Zandex is being installed",
                       "Closing now would leave the partition half written. Wait until it\xE2\x80\x99s done.", "OK");
         return false;
     }
@@ -1476,10 +1476,10 @@ void InstallerApp::show(Page page) {
     switch (page) {
         case Page::Welcome:
             rail_.set_step(0);
-            title_.set_text("Install InstantOS");
-            subtitle_.set("Put InstantOS on this PC to keep your files, accounts and settings between restarts. It takes about five minutes.",
+            title_.set_text("Install Zandex");
+            subtitle_.set("Put Zandex on this PC to keep your files, accounts and settings between restarts. It takes about five minutes.",
                           &t.font(), &ui::Theme::textDim, 22);
-            left_.set_text("Try InstantOS first");
+            left_.set_text("Try Zandex first");
             left_.set_style(ui::Button::Style::Standard);
             next_.set_text("Install now");
             break;
@@ -1488,18 +1488,18 @@ void InstallerApp::show(Page page) {
             title_.set_text("Which type of install?");
             char meta[96] = {};
             if (installedIndex_ >= 0) {
-                subtitle_.set("An InstantOS is already on this PC. You can update it or start over.", &t.font(), &ui::Theme::textDim, 22);
-                copy(meta, sizeof(meta), "InstantOS on ");
+                subtitle_.set("A Zandex is already on this PC. You can update it or start over.", &t.font(), &ui::Theme::textDim, 22);
+                copy(meta, sizeof(meta), "Zandex on ");
                 append(meta, sizeof(meta), parts_[installedIndex_].dev);
                 append(meta, sizeof(meta), " \xC2\xB7 ");
                 append_bytes(meta, sizeof(meta), parts_[installedIndex_].rec.lengthByte);
                 update_.set_enabled(true);
             } else {
-                subtitle_.set("There\xE2\x80\x99s no InstantOS on this PC yet, so this is a clean install.", &t.font(), &ui::Theme::textDim, 22);
-                copy(meta, sizeof(meta), "No installed InstantOS was found");
+                subtitle_.set("There\xE2\x80\x99s no Zandex on this PC yet, so this is a clean install.", &t.font(), &ui::Theme::textDim, 22);
+                copy(meta, sizeof(meta), "No installed Zandex was found");
                 update_.set_enabled(false);
             }
-            update_.set("reload", "Update InstantOS",
+            update_.set("reload", "Update Zandex",
                         "Replaces the system\xE2\x80\x99s files and keeps everything else: your files, accounts, settings and apps.",
                         meta);
             next_.set_text("Next");
@@ -1507,9 +1507,9 @@ void InstallerApp::show(Page page) {
         }
         case Page::Where:
             rail_.set_step(2);
-            title_.set_text(updating_ ? "Which InstantOS should be updated?" : "Where do you want to install it?");
-            subtitle_.set(updating_ ? "Only installed InstantOS partitions can be chosen."
-                                    : "Pick any partition. It\xE2\x80\x99s erased and made into InstantOS\xE2\x80\x99s; the others stay as they are.",
+            title_.set_text(updating_ ? "Which Zandex should be updated?" : "Where do you want to install it?");
+            subtitle_.set(updating_ ? "Only installed Zandex partitions can be chosen."
+                                    : "Pick any partition. It\xE2\x80\x99s erased and made into Zandex\xE2\x80\x99s; the others stay as they are.",
                           &t.font(), &ui::Theme::textDim, 22);
             left_.set_text("Refresh");
             left_.set_style(ui::Button::Style::Ghost);
@@ -1518,7 +1518,7 @@ void InstallerApp::show(Page page) {
             break;
         case Page::Installing:
             rail_.set_step(3);
-            title_.set_text(updating_ ? "Updating InstantOS" : "Installing InstantOS");
+            title_.set_text(updating_ ? "Updating Zandex" : "Installing Zandex");
             subtitle_.set(updating_ ? "Your files, accounts, settings and apps stay where they are."
                                     : "Keep the PC on. You can go on using the live system meanwhile.",
                           &t.font(), &ui::Theme::textDim, 22);
@@ -1531,7 +1531,7 @@ void InstallerApp::show(Page page) {
             break;
         case Page::Done: {
             rail_.set_step(4);
-            title_.set_text(updating_ ? "InstantOS is updated" : "InstantOS is installed");
+            title_.set_text(updating_ ? "Zandex is updated" : "Zandex is installed");
             subtitle_.set(updating_ ? "It starts when the PC restarts, with your files as they were."
                                     : "It starts when the PC restarts. The first start asks you to make your account.",
                           &t.font(), &ui::Theme::textDim, 22);
@@ -1689,5 +1689,5 @@ void InstallerApp::on_paint(ui::Canvas& canvas, const Rect& dirty) {
 }  // namespace installer
 
 int main(int, char**) {
-    return ui::run<installer::InstallerApp>({ .width = 880, .height = 600, .title = "Install InstantOS" });
+    return ui::run<installer::InstallerApp>({ .width = 880, .height = 600, .title = "Install Zandex" });
 }

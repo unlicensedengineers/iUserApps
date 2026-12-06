@@ -29,43 +29,52 @@ constexpr std::uint32_t kCompositorBufferCount = 3;
 constexpr std::uint32_t kBackground = 0x00101820;
 constexpr std::uint32_t kBackgroundBottom = 0x001d2b3a;
 constexpr std::uint32_t kTitleText = 0x00f2f5f7;
-// Window frames (Aster, plans/aster.md): one rounded surface with a
-// hairline border, a 40 px title bar holding the app's mark (its icon on a
-// soft accent tile) and name, the 46x40 controls flush right, and a soft
-// shadow in the theme's shadow colour reaching kShadowMargin past it.
+// Window frames (Zandex, Figma "Screens · Shell"): one rounded surface with a
+// hairline border, a 40 px title bar in the chrome colour holding the app's
+// icon (in its app colour) and name, the 40x32 controls 8 apart at the
+// right, and a soft shadow in the theme's shadow colour reaching
+// kShadowMargin past it.
 constexpr int kBorder = 1;
 constexpr int kTitleBarHeight = 40;
-constexpr int kWindowCornerRadius = 16;
-constexpr int kControlWidth = 46;
+constexpr int kWindowCornerRadius = 12;
+constexpr int kControlWidth = 48;         // a control's slot: the 40 px button and the gap
+constexpr int kControlButtonWidth = 40;
+constexpr int kControlButtonHeight = 32;
+constexpr int kControlButtonRadius = 6;
 constexpr int kControlGlyphSize = 12;
-constexpr int kAppMarkSize = 24;
-constexpr int kAppMarkX = 12;
-constexpr int kAppMarkRadius = 6;
+constexpr int kAppMarkSize = 16;
+constexpr int kAppMarkX = 14;
+constexpr int kAppMarkRadius = 0;
 constexpr int kTitleIconSize = 16;
-constexpr int kTitleTextX = 46;
-constexpr int kShadowBlur = 36;
-constexpr int kShadowOffsetY = 14;
-constexpr int kShadowAlphaFocused = 46;     // of 255, at the frame's edge
-constexpr int kShadowAlphaUnfocused = 24;
+constexpr int kTitleTextX = 38;
+constexpr int kShadowBlur = 40;
+constexpr int kShadowOffsetY = 16;
+constexpr int kShadowAlphaFocused = 40;     // of 255, at the frame's edge
+constexpr int kShadowAlphaUnfocused = 20;
 constexpr int kShadowMargin = kShadowBlur + kShadowOffsetY;
 constexpr int kTitleIconCount = 11;   // terminal, folder, image, cube, globe, notepad, activity, settings, download (the installer), store, app
 
-// The taskbar: one floating bar kTaskbarMargin from the screen's sides and
-// bottom. Start button on the left, app tiles centred (the pinned apps, then
-// a tile per window of any other app), the tray and clock on the right.
-// Windows stay kWorkAreaGap above it.
-constexpr int kTaskbarHeight = 52;
-constexpr int kTaskbarMargin = 12;
-constexpr int kTaskbarRadius = 14;
+// The taskbar: one bar along the bottom edge, in the chrome colour with a
+// hairline on top. The launcher button and a search field on the left, app
+// tiles centred (the pinned apps, then a tile per window of any other app),
+// the tray and clock on the right. Windows stay kWorkAreaGap above it.
+constexpr int kTaskbarHeight = 48;
+constexpr int kTaskbarMargin = 0;
+constexpr int kTaskbarRadius = 0;
 constexpr int kWorkAreaGap = 12;
-constexpr int kStartSize = 36;
-constexpr int kStartRadius = 10;
-constexpr int kTileSize = 44;
+constexpr int kStartSize = 36;          // the launcher button's height
+constexpr int kStartWidth = 40;
+constexpr int kStartRadius = 8;
+constexpr int kSearchWidth = 220;       // the search field beside it (opens the launcher)
+constexpr int kSearchHeight = 32;
+constexpr int kTileSize = 40;           // an app tile's width
+constexpr int kTileHeight = 36;
 constexpr int kTileGap = 4;
-constexpr int kTileRadius = 10;
-constexpr int kTileIconSize = 22;
-constexpr int kTrayIconSize = 20;
-constexpr int kTrayButtonSize = 36;
+constexpr int kTileRadius = 8;
+constexpr int kTileIconSize = 20;
+constexpr int kTrayIconSize = 16;
+constexpr int kTrayButtonSize = 32;
+constexpr int kClockWidth = 80;
 constexpr int kStartMarkSize = 20;
 constexpr int kTooltipHeight = 26;
 constexpr int kPinnedCount = 5;
@@ -76,7 +85,7 @@ constexpr int kResizeGripSize = 14;
 constexpr std::uint64_t kMaxWindows = 64;
 constexpr std::uint64_t kMaxSurfaceCache = 64;
 constexpr char kBackgroundDirectory[] = INSTANTOS_BACKGROUNDS_DIR;
-constexpr char kDefaultBackground[] = INSTANTOS_BACKGROUNDS_DIR "/instantos_2.png";
+constexpr char kDefaultBackground[] = INSTANTOS_BACKGROUNDS_DIR "/zandex-orbit-light.png";
 constexpr char kDefaultCursorPath[] = INSTANTOS_CURSORS_DIR "default.png";
 constexpr char kIconDirectory[] = INSTANTOS_ICONS_DIR;
 constexpr int kMaxCursorSize = 24;
@@ -99,6 +108,7 @@ struct TaskbarTile {
 struct TaskbarLayout {
     Rect bar;
     Rect start;
+    Rect search;  // the search field: opens the launcher, as the start button does
     Rect network; // the tray's buttons; either opens the tray popup
     Rect sound;
     int tileCount;
@@ -169,13 +179,20 @@ struct IconPair {
     bool load(const char* name, int size);
 };
 
+// An app icon's colour (the theme's app/* tokens), by title_icon_index().
+ui::Color app_icon_color(int icon);
+// JetBrains Mono at 11 px em: the taskbar date and other small figures.
+const ui::Font& mono_small();
+
 struct TaskbarAssets {
     // The app icons at tile size, picked by title, and the pinned apps' own
     // (their bundles'; apps[slot] stands in when one has none).
     IconPair apps[kTitleIconCount];
     IconPair pinned[kPinnedCount];
     bool pinnedValid[kPinnedCount];
-    ui::Image startMark;          // the InstantOS mark on the start button
+    ui::Image startMark;          // the Zandex mark on the start button
+    ui::Image startMarkOpen;      // ... while the launcher is open
+    ui::Image search;             // the search field's magnifier
     // The tray's buttons.
     IconPair network;
     IconPair networkOff;

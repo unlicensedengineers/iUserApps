@@ -122,14 +122,14 @@ void load_assets() {
     if (gAssets) return;
     gAssets = true;
     const ui::Theme& t = ui::theme();
-    gClockFont.load(INSTANTOS_FONTS_DIR "Inter-SemiBold.ttf", 112);
-    gHeadingFont.load(INSTANTOS_FONTS_DIR "Inter-SemiBold.ttf", 26);
+    gClockFont.load_em(INSTANTOS_FONTS_DIR "JetBrainsMono-Regular.ttf", 112.0f);
+    gHeadingFont.load_em(INSTANTOS_FONTS_DIR "Inter-SemiBold.ttf", 18.0f);
     gTitleFont.load(INSTANTOS_FONTS_DIR "Inter-SemiBold.ttf", 30);
     gHeroFont.load(INSTANTOS_FONTS_DIR "Inter-SemiBold.ttf", 44);
     gLeadFont.load(INSTANTOS_FONTS_DIR "Inter-Regular.ttf", 17);
-    icon(gMark, "instantos-mark", 20, t.accentText);
-    icon(gMarkBig, "instantos-mark", 40, t.accentText);
-    icon(gMarkMid, "instantos-mark", 24, t.accentText);
+    icon(gMark, "zandex-mark", 20, t.accentText);
+    icon(gMarkBig, "zandex-mark", 40, t.accentText);
+    icon(gMarkMid, "zandex-mark", 24, t.accentText);
     icon(gNetwork, "network", 20, t.text);
     icon(gVolume, "volume-2", 20, t.text);
     icon(gPower, "power", 20, t.text);
@@ -435,9 +435,11 @@ int card_height() {
     if (u.flags & AC_NO_PASSWORD) return 320;
     return 372 + ((gError[0] || waiting() || gCaps) ? 28 : 0);
 }
+// The sign-in form, bottom left under the clock (Figma "Screens · Shell",
+// 01 Lock screen): no card, its content 96 px from the left.
 Rect card_rect() {
     const int h = card_height();
-    return { (gW - 432) / 2, (gH - h) / 2 - 16, 432, h };
+    return { 96 - 32, gH - h - 48, 432, h };
 }
 // Where the password (or name) field and the button are, in the card.
 int field_y() { return gOtherUser ? 206 : 214; }
@@ -447,8 +449,9 @@ int button_y() {
     return 266 + ((gError[0] || waiting() || gCaps) ? 28 : 0);
 }
 Rect users_rect() {
+    // Bottom right, above the status pill.
     const int h = 12 + gUserCount * 52 + 36;
-    return { 24, gH - 24 - h, 248, h };
+    return { gW - 24 - 248, gH - 24 - 52 - 12 - h, 248, h };
 }
 Rect user_row(int i) { const Rect r = users_rect(); return { r.x + 6, r.y + 6 + i * 52, r.width - 12, 48 }; }
 Rect other_row() { const Rect r = users_rect(); return { r.x + 6, r.bottom() - 40, r.width - 12, 34 }; }
@@ -540,7 +543,7 @@ ui::Color with_alpha(ui::Color c, std::uint8_t a) {
 void draw_text_field(ui::Canvas& canvas, const Rect& r, const Field& f, bool focused, bool error, bool disabled,
                      const char* placeholder) {
     const ui::Theme& t = ui::theme();
-    canvas.fill_rounded(r, t.radius, disabled ? t.subtle : t.canvas);
+    canvas.fill_rounded(r, t.radius, disabled ? t.subtle : t.field);
     canvas.frame(r, error ? t.danger : focused ? t.accent : t.borderControl, error || focused ? 2 : 1, t.radius);
     const int textX = r.x + 12;
     int caretX = textX;
@@ -604,8 +607,8 @@ void draw_status(ui::Canvas& canvas, bool full) {
     const ui::Theme& t = ui::theme();
     const int n = full ? 4 : 2;
     const Rect r = status_rect(n);
-    canvas.fill_rounded(r, 14, with_alpha(t.window, 230));
-    canvas.frame(r, t.border, 1, 14);
+    canvas.fill_rounded(r, 12, with_alpha(t.window, 235));
+    canvas.frame(r, t.border, 1, 12);
     const ui::Image* images[4] = { &gAccess, &gNetwork, &gVolume, &gPower };
     const ui::Image* shown[4] = { full ? images[0] : images[1], full ? images[1] : images[2], images[2], images[3] };
     for (int i = 0; i < n; ++i) {
@@ -631,22 +634,21 @@ void draw_status(ui::Canvas& canvas, bool full) {
 
 void date_text(char* out, std::size_t size);
 
+// The time, large in the figures' face, and the date under it, top left
+// (the lock screen and the sign-in screen both show it).
 void draw_top(ui::Canvas& canvas) {
     const ui::Theme& t = ui::theme();
-    const Rect mark = { 32, 28, 36, 36 };
-    canvas.fill_rounded(mark, 10, t.accent);
-    if (gMark.valid()) canvas.image(gMark, ui::Point { mark.x + 8, mark.y + 8 });
-    canvas.text({ 80, 28, 200, 36 }, "InstantOS", heading(), t.accentText);
-    std::uint64_t ns = 0;
-    const std::uint64_t r = _syscall_impl(static_cast<std::uint64_t>(std::Syscall::GetUnixTimeNs), 0, 0, 0);
-    ns = r;
+    const std::uint64_t ns = _syscall_impl(static_cast<std::uint64_t>(std::Syscall::GetUnixTimeNs), 0, 0, 0);
     const std::uint64_t s = ns / 1000000000ull;
     char clock[8] = { static_cast<char>('0' + (s / 3600 % 24) / 10), static_cast<char>('0' + (s / 3600 % 24) % 10), ':',
                       static_cast<char>('0' + (s / 60 % 60) / 10), static_cast<char>('0' + (s / 60 % 60) % 10), '\0' };
-    canvas.text({ gW - 232, 22, 200, 28 }, clock, heading(), t.accentText, ui::AlignRight | ui::AlignMiddle);
+    const ui::Font& big = gClockFont.valid() ? gClockFont : title();
+    const int top = gH * 11 / 100;
+    canvas.text({ 92, top, gW - 184, 120 }, clock, big, t.text, ui::AlignLeft | ui::AlignMiddle);
     char date[48];
     date_text(date, sizeof(date));
-    canvas.text({ gW - 332, 50, 300, 18 }, date, t.fontSmall(), t.accentText, ui::AlignRight | ui::AlignMiddle);
+    canvas.text({ 96, top + 122, gW - 192, 28 }, date, heading(), t.color("text/strong", t.text),
+                ui::AlignLeft | ui::AlignMiddle);
 }
 
 // Weekday, day month: "Friday, 27 November".
@@ -675,45 +677,32 @@ void date_text(char* out, std::size_t size) {
 
 void draw_lock(ui::Canvas& canvas) {
     const ui::Theme& t = ui::theme();
-    const std::uint64_t ns = _syscall_impl(static_cast<std::uint64_t>(std::Syscall::GetUnixTimeNs), 0, 0, 0);
-    const std::uint64_t s = ns / 1000000000ull;
-    char clock[8] = { static_cast<char>('0' + (s / 3600 % 24) / 10), static_cast<char>('0' + (s / 3600 % 24) % 10), ':',
-                      static_cast<char>('0' + (s / 60 % 60) / 10), static_cast<char>('0' + (s / 60 % 60) % 10), '\0' };
-    const ui::Font& big = gClockFont.valid() ? gClockFont : title();
-    const int clockY = gH * 22 / 100;
-    canvas.text({ 0, clockY, gW, 136 }, clock, big, t.accentText, ui::AlignCenter | ui::AlignMiddle);
-    char date[48];
-    date_text(date, sizeof(date));
-    canvas.text({ 0, clockY + 140, gW, 36 }, date, heading(), t.accentText, ui::AlignCenter | ui::AlignMiddle);
-    // Who locked it.
-    int hintY = gH - 150;
+    draw_top(canvas);
+    // Who locked it, bottom left where the sign-in form will be.
+    int hintY = gH - 48 - 22;
     if (gActive >= 0) {
         const ac_account& a = gSessions[gActive].account;
-        const Rect pill = { (gW - 264) / 2, gH - 220, 264, 64 };
-        canvas.fill_rounded(pill, 32, with_alpha(t.window, 230));
-        canvas.frame(pill, t.border, 1, 32);
-        draw_avatar(canvas, pill.x + 32, pill.y + 32, 24, &a, t.fontTitle(), t.accentSoft);
-        canvas.text({ pill.x + 68, pill.y + 12, 180, 20 }, a.display_name, t.fontMedium(), t.text);
-        if (gLock.valid()) canvas.image(gLock, ui::Point { pill.x + 68, pill.y + 36 });
-        canvas.text({ pill.x + 88, pill.y + 32, 160, 20 }, "Locked", t.fontSmall(), t.textDim);
-        hintY = pill.bottom() + 16;
+        const int y = hintY - 24 - 48;
+        draw_avatar(canvas, 96 + 24, y + 24, 24, &a, t.fontTitle(), t.accentSoft);
+        canvas.text({ 96 + 60, y + 4, 300, 24 }, a.display_name, heading(), t.text);
+        if (gLock.valid()) canvas.image(gLock, ui::Point { 96 + 60, y + 30 });
+        canvas.text({ 96 + 80, y + 27, 240, 18 }, "Locked", t.fontSmall(), t.textDim);
     }
-    canvas.text({ 0, hintY, gW, 22 }, "Press any key or click to sign in", t.font(), t.accentText,
-                ui::AlignCenter | ui::AlignMiddle);
+    canvas.text({ 96, hintY, gW - 192, 22 }, "Press any key or click to sign in", t.font(), t.textDim,
+                ui::AlignLeft | ui::AlignMiddle);
     draw_status(canvas, false);
 }
 
 void draw_sign_in(ui::Canvas& canvas) {
     const ui::Theme& t = ui::theme();
     draw_top(canvas);
+    // The form sits on the wallpaper (no card): the account's avatar and
+    // name in a row, the field and the button under them.
     const Rect c = card_rect();
-    draw_card_shadow(canvas, c);
-    canvas.fill_rounded(c, 16, with_alpha(t.window, 242));
-    canvas.frame(c, t.border, 1, 16);
     const bool wait = waiting();
     if (gOtherUser) {
-        draw_avatar(canvas, c.x + 216, c.y + 60, 32, nullptr, title(), t.subtle);
-        canvas.text({ c.x, c.y + 100, c.width, 32 }, "Other user", heading(), t.text, ui::AlignCenter | ui::AlignMiddle);
+        draw_avatar(canvas, c.x + 32 + 24, c.y + 90, 24, nullptr, title(), t.subtle);
+        canvas.text({ c.x + 32 + 60, c.y + 76, 300, 28 }, "Other user", heading(), t.text);
         canvas.text({ c.x + 32, c.y + field_y() - 84, 200, 18 }, "User name", t.fontSmallMedium(), t.text);
         draw_text_field(canvas, { c.x + 32, c.y + field_y() - 64, 368, 40 }, gFields[FOtherName],
                         gFocusField == FOtherName, false, false, nullptr);
@@ -729,12 +718,13 @@ void draw_sign_in(ui::Canvas& canvas) {
         return;
     }
     const ac_account& u = gUsers[gSelected];
-    draw_avatar(canvas, c.x + 216, c.y + 76, 48, &u, title(), t.accentSoft);
-    canvas.text({ c.x, c.y + 136, c.width, 34 }, u.display_name, heading(), t.text, ui::AlignCenter | ui::AlignMiddle);
+    const int rowY = c.y + field_y() - 24 - 48;
+    draw_avatar(canvas, c.x + 32 + 24, rowY + 24, 24, &u, t.fontTitle(), t.accentSoft);
+    canvas.text({ c.x + 32 + 60, rowY + 2, 340, 26 }, u.display_name, heading(), t.text);
     char sub[96] = {};
     copy(sub, sizeof(sub), u.name);
     append(sub, sizeof(sub), (u.flags & AC_ADMIN) ? " \xC2\xB7 Administrator" : " \xC2\xB7 Standard user");
-    canvas.text({ c.x, c.y + 172, c.width, 18 }, sub, t.fontSmall(), t.textDim, ui::AlignCenter | ui::AlignMiddle);
+    canvas.text({ c.x + 32 + 60, rowY + 28, 340, 18 }, sub, t.fontSmall(), t.textDim);
     if (u.flags & AC_NO_PASSWORD) {
         draw_button(canvas, { c.x + 32, c.y + button_y(), 368, 40 }, "Sign in", true, false, gHover == HitButton);
         ac_status_info st = {};
@@ -744,7 +734,7 @@ void draw_sign_in(ui::Canvas& canvas) {
                     live ? "Changes last until you restart." : "This account has no password.", t.fontSmall(), t.textDim,
                     ui::AlignCenter | ui::AlignMiddle);
         if (live) {
-            canvas.text({ c.x + 32, c.y + button_y() + 70, 368, 18 }, "Install InstantOS to keep them.", t.fontSmall(),
+            canvas.text({ c.x + 32, c.y + button_y() + 70, 368, 18 }, "Install Zandex to keep them.", t.fontSmall(),
                         t.textDim, ui::AlignCenter | ui::AlignMiddle);
         }
         return;
@@ -840,7 +830,7 @@ void draw_welcome(ui::Canvas& canvas) {
     draw_mark(canvas, (gW - 72) / 2, y, 72);
     const ui::Font& hero = gHeroFont.valid() ? gHeroFont : title();
     const ui::Font& lead = gLeadFont.valid() ? gLeadFont : t.font();
-    canvas.text({ 0, y + 72 + 22, gW, 56 }, "Welcome to InstantOS", hero, t.text, ui::AlignCenter | ui::AlignMiddle);
+    canvas.text({ 0, y + 72 + 22, gW, 56 }, "Welcome to Zandex", hero, t.text, ui::AlignCenter | ui::AlignMiddle);
     canvas.text({ 0, y + 72 + 22 + 56 + 6, gW, 26 }, "Let's get this PC ready for you. It takes about a minute.", lead,
                 t.text, ui::AlignCenter | ui::AlignMiddle);
     const Rect b = ob_start();
@@ -860,7 +850,7 @@ void draw_steps_card(ui::Canvas& canvas) {
     pane.fill_rounded(c, 16, t.accentSoft);
     canvas.frame(c, t.border, 1, 16);
     draw_mark(canvas, c.x + 32, c.y + 32, 44);
-    canvas.text({ c.x + 32, c.y + 98, 236, 22 }, "Set up InstantOS", t.fontTitle(), t.text);
+    canvas.text({ c.x + 32, c.y + 98, 236, 22 }, "Set up Zandex", t.fontTitle(), t.text);
     const char* steps[3] = { "Welcome", "Your account", "Root password" };
     const int now = gStep == Step::Account ? 1 : 2;
     for (int i = 0; i < 3; ++i) {
@@ -1437,9 +1427,10 @@ void draw_greeter(ui::Canvas& canvas, const DesktopBackground* background) {
     load_assets();
     const ui::Theme& t = ui::theme();
     draw_background(canvas, background);
-    // A veil, so the white text and the cards read on any picture.
-    if (gPhase != Phase::Setup) {
-        canvas.fill({ 0, 0, gW, gH }, with_alpha(t.text, gPhase == Phase::Lock ? 56 : 40));
+    // Over a picture of the user's own, a light veil in the wallpaper colour
+    // so the dark text reads; the theme's wallpaper needs none.
+    if (gPhase != Phase::Setup && background && std::strcmp(background->currentPath, kThemeWallpaper) != 0) {
+        canvas.fill({ 0, 0, gW, gH }, with_alpha(t.color("wallpaper/base", t.window), 150));
     }
     switch (gPhase) {
     case Phase::Lock:

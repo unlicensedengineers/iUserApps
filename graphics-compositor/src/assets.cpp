@@ -154,26 +154,54 @@ static bool load_line_icon(ui::Image* image, const char* name, int size, ui::Col
 
 bool IconPair::load(const char* name, int size) {
     const ui::Theme& t = ui::theme();
-    return load_line_icon(&normal, name, size, t.text) && load_line_icon(&accent, name, size, t.accent);
+    return load_line_icon(&normal, name, size, t.color("text/strong", t.text)) &&
+           load_line_icon(&accent, name, size, t.accent);
+}
+
+// terminal, folder, image, cube, globe, notepad, activity, settings, download, store, app
+ui::Color app_icon_color(int icon) {
+    static const char* const kTokens[kTitleIconCount] = { "app/green", "app/blue", "app/orange", "app/violet",
+                                                          "app/teal", "app/yellow", "app/green", "text/strong",
+                                                          "app/blue", "app/violet", "text/secondary" };
+    const ui::Theme& t = ui::theme();
+    if (icon < 0 || icon >= kTitleIconCount) {
+        return t.textDim;
+    }
+    return t.color(kTokens[icon], t.text);
+}
+
+const ui::Font& mono_small() {
+    static ui::Font font;
+    static bool tried = false;
+    if (!tried) {
+        tried = true;
+        font.load_em(INSTANTOS_FONTS_DIR "JetBrainsMono-Regular.ttf", 11.0f);
+    }
+    return font.valid() ? font : ui::theme().fontSmall();
 }
 
 bool TaskbarAssets::load() {
     const ui::Theme& t = ui::theme();
     static const char* const kApps[kTitleIconCount] = { "terminal", "folder", "image", "cube", "globe", "notepad", "activity", "settings", "download", "store", "app" };
     bool ok = true;
+    // App icons keep their app colour, focused or not (the tile and the bar
+    // under it say which is focused).
     for (int a = 0; a < kTitleIconCount; ++a) {
-        ok = apps[a].load(kApps[a], kTileIconSize) && ok;
+        ok = load_line_icon(&apps[a].normal, kApps[a], kTileIconSize, app_icon_color(a)) && ok;
+        ok = load_line_icon(&apps[a].accent, kApps[a], kTileIconSize, app_icon_color(a)) && ok;
     }
     for (int slot = 0; slot < kPinnedCount; ++slot) {
         const char* path = taskbar_slot_icon(slot);
         pinnedValid[slot] = path[0] != '\0' && pinned[slot].normal.load_svg(path, kTileIconSize, kTileIconSize) &&
                             pinned[slot].accent.load_svg(path, kTileIconSize, kTileIconSize);
         if (pinnedValid[slot]) {
-            pinned[slot].normal.tint(t.text);
-            pinned[slot].accent.tint(t.accent);
+            pinned[slot].normal.tint(app_icon_color(slot));
+            pinned[slot].accent.tint(app_icon_color(slot));
         }
     }
-    ok = load_line_icon(&startMark, "instantos-mark", kStartMarkSize, t.startMark) && ok;
+    ok = load_line_icon(&startMark, "zandex-mark", kStartMarkSize, t.startMark) && ok;
+    ok = load_line_icon(&startMarkOpen, "zandex-mark", kStartMarkSize, t.accent) && ok;
+    ok = load_line_icon(&search, "search", 14, t.textDim) && ok;
     ok = network.load("network", kTrayIconSize) && ok;
     ok = networkOff.load("network-off", kTrayIconSize) && ok;
     ok = volumeOff.load("volume-x", kTrayIconSize) && ok;
@@ -200,13 +228,13 @@ bool WindowControlAssets::load() {
     static const char* const kApps[kTitleIconCount] = { "terminal", "folder", "image", "cube", "globe", "notepad", "activity", "settings", "download", "store", "app" };
     bool ok = true;
     for (int g = 0; g < 4; ++g) {
-        ok = load_line_icon(&glyphs[g][0], kGlyphs[g], kControlGlyphSize, t.textDim) && ok;
+        ok = load_line_icon(&glyphs[g][0], kGlyphs[g], kControlGlyphSize, t.color("text/strong", t.textDim)) && ok;
         ok = load_line_icon(&glyphs[g][1], kGlyphs[g], kControlGlyphSize, t.text) && ok;
         ok = load_line_icon(&glyphs[g][2], kGlyphs[g], kControlGlyphSize, t.closeGlyph) && ok;
     }
     for (int a = 0; a < kTitleIconCount; ++a) {
-        ok = load_line_icon(&apps[a][0], kApps[a], kTitleIconSize, t.appMarkGlyph) && ok;
-        ok = load_line_icon(&apps[a][1], kApps[a], kTitleIconSize, t.appMarkGlyph) && ok;
+        ok = load_line_icon(&apps[a][0], kApps[a], kTitleIconSize, app_icon_color(a)) && ok;
+        ok = load_line_icon(&apps[a][1], kApps[a], kTitleIconSize, t.textDisabled) && ok;
     }
     return ok;
 }

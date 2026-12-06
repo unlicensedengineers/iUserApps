@@ -31,12 +31,11 @@ bool gStartOpen = false;
 
 namespace {
 
-constexpr int kWidth = 600;
+constexpr int kWidth = 680;
 constexpr int kHeight = 620;
 constexpr int kMaxApps = 48;
 constexpr int kMaxPinned = 16;
 constexpr int kFooterY = 556;
-constexpr int kCellW = 138;
 constexpr int kCellH = 96;
 constexpr int kListTop = 120;     // All apps: the first row
 constexpr int kListRow = 48;      // a row and the gap below it
@@ -352,17 +351,39 @@ void load_icons() {
     gIcons.loaded = true;
 }
 
+// An app's colour (the theme's app/* tokens; Figma "Screens · Shell", 03
+// Launcher), by its name; the accent for one the design gives none.
+ui::Color app_colour(const App& app) {
+    struct Pick { const char* name; const char* token; };
+    static const Pick kPicks[] = {
+        { "Terminal", "app/green" },   { "Files", "app/blue" },      { "Wallpapers", "app/orange" },
+        { "Cube", "app/violet" },      { "Tiles", "app/coral" },     { "Notepad", "app/yellow" },
+        { "Task", "app/green" },       { "Settings", "text/strong" }, { "Store", "app/violet" },
+        { "Install", "app/blue" },     { "NetSurf", "app/teal" },    { "Ladybird", "app/teal" },
+        { "Chromium", "app/teal" },    { "Browser", "app/teal" },
+    };
+    const ui::Theme& t = ui::theme();
+    for (const Pick& pick : kPicks) {
+        std::size_t n = 0;
+        while (pick.name[n] && pick.name[n] == app.name[n]) ++n;
+        if (pick.name[n] == 0) return t.color(pick.token, t.accent);
+    }
+    return t.accent;
+}
+
 void app_icons(App& app) {
     if (app.iconsLoaded) return;
     const ui::Theme& t = ui::theme();
+    const ui::Color colour = app_colour(app);
     char path[256] = {};
     copy(path, sizeof(path), app.icon);
     if (!path[0]) {
         copy(path, sizeof(path), INSTANTOS_ICONS_DIR "app.svg");
     }
-    tinted(app.tile, path, 24, t.accent);
-    tinted(app.row, path, 18, t.accent);
-    tinted(app.big, path, 36, t.accent);
+    tinted(app.tile, path, 24, colour);
+    tinted(app.row, path, 18, colour);
+    tinted(app.big, path, 36, colour);
+    (void)t;
     app.iconsLoaded = true;
 }
 
@@ -811,10 +832,11 @@ void close_menu() {
 // ---- layout -------------------------------------------------------------------
 
 Rect card_rect(const TaskbarLayout& layout, std::uint32_t screenW, std::uint32_t screenH) {
-    const int bottom = layout.bar.height > 0 ? layout.bar.y - 12 : static_cast<int>(screenH) - 12;
-    int width = kWidth < static_cast<int>(screenW) - 24 ? kWidth : static_cast<int>(screenW) - 24;
-    int height = kHeight < bottom - 12 ? kHeight : bottom - 12;
-    const int x = layout.bar.height > 0 ? layout.bar.x : 12;
+    // 8 above the taskbar and from the screen's left edge.
+    const int bottom = layout.bar.height > 0 ? layout.bar.y - 8 : static_cast<int>(screenH) - 8;
+    int width = kWidth < static_cast<int>(screenW) - 16 ? kWidth : static_cast<int>(screenW) - 16;
+    int height = kHeight < bottom - 8 ? kHeight : bottom - 8;
+    const int x = 8;
     return { x, bottom - height, width, height };
 }
 
@@ -822,10 +844,11 @@ Rect card_rect(const TaskbarLayout& layout, std::uint32_t screenW, std::uint32_t
 Rect search_box(const Rect& c) { return { c.x + 24, c.y + 24, c.width - 48, 40 }; }
 Rect all_apps_button(const Rect& c) { return { c.right() - 120, c.y + 82, 96, 28 }; }
 Rect back_button(const Rect& c) { return { c.x + 24, c.y + 80, 80, 28 }; }
-int pinned_columns(const Rect& c) { return c.width < 520 ? 3 : 4; }
+int pinned_columns(const Rect& c) { return c.width < 520 ? 3 : c.width < 660 ? 4 : 6; }
 Rect pinned_cell(const Rect& c, int i) {
     const int cols = pinned_columns(c);
-    return { c.x + 24 + (i % cols) * kCellW, c.y + 120 + (i / cols) * kCellH, kCellW, 92 };
+    const int w = (c.width - 48) / cols;
+    return { c.x + 24 + (i % cols) * w, c.y + 120 + (i / cols) * kCellH, w, 92 };
 }
 bool recent_shown() { return gRecentCount > 0; }
 Rect recent_rect(const Rect& c, int i) {
@@ -1581,8 +1604,9 @@ void draw_main(ui::Canvas& canvas, const Rect& c) {
         const Rect cell = pinned_cell(c, i);
         const bool focused = gFocus == Focus::Pinned && gPinnedFocus == i;
         if (gHover == HitPinned + i || (focused && gFocusVisible)) canvas.fill_rounded(cell, t.radius, t.subtle);
-        const Rect tile = { cell.x + 45, cell.y + 10, 48, 48 };
-        canvas.fill_rounded(tile, 12, t.accentSoft);
+        const Rect tile = { cell.x + (cell.width - 48) / 2, cell.y + 10, 48, 48 };
+        canvas.fill_rounded(tile, t.tileRadius, t.subtle);
+        canvas.frame(tile, t.divider, 1, t.tileRadius);
         draw_centered(canvas, app.tile, tile);
         canvas.text({ cell.x + 4, cell.y + 64, cell.width - 8, 18 }, app.name, t.fontSmall(), t.text,
                     ui::AlignCenter | ui::AlignMiddle);
