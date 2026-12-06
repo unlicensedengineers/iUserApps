@@ -219,6 +219,7 @@ struct TaskbarAssets {
     IconPair volumeHigh;
     IconPair battery;
     ui::Image bell;               // notifications, 16 px
+    ui::Image bellOn;             // the bell while the centre is open
     // Quick settings: the tiles' 18 px icons on (on the accent) and off, the
     // split tiles' chevron, the sliders' and footer's 16 px icons.
     ui::Image qsOn[kQuickTiles];
@@ -475,6 +476,14 @@ void load_display_settings();
 // The power dialog (Figma "10 Power dialog"): lock, sign out, sleep,
 // restart, shut down over the dimmed desktop.
 void power_dialog_open();
+// The notification centre and calendar (notify.cpp; Figma 06): the clock or
+// the bell opens it.
+bool notify_center_open();
+long notify_unread();   // the bell's badge
+Rect notify_center_rect(const TaskbarLayout& layout);
+bool notify_key(const std::Event& event, Rect* dirty, const TaskbarLayout& layout);
+bool notify_pointer(const std::Event& event, const TaskbarLayout& layout, std::uint16_t previousButtons, Rect* dirty);
+void draw_notify_center(ui::Canvas& canvas, const TaskbarLayout& layout);
 bool power_dialog_active();
 bool power_dialog_key(const std::Event& event);
 bool power_dialog_pointer(const std::Event& event, std::uint16_t previousButtons);

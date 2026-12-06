@@ -249,6 +249,7 @@ bool TaskbarAssets::load() {
     ok = volumeHigh.load("volume-2", kTrayIconSize) && ok;
     ok = battery.load("battery", kTrayIconSize) && ok;
     ok = load_line_icon(&bell, "bell", 16, t.color("text/strong", t.text)) && ok;
+    ok = load_line_icon(&bellOn, "bell", 16, t.color("accent/soft-text", t.accent)) && ok;
     {
         const ui::Color strong = t.color("text/strong", t.text);
         static const char* const kTileIcons[kQuickTiles] = { "network", "bluetooth", "bell-off", "moon", "plane", "zap" };

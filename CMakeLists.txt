@@ -128,6 +128,7 @@ add_subdirectory(store)
 add_subdirectory(installer)
 add_subdirectory(settings-manager)
 add_subdirectory(setting)
+add_subdirectory(notify)
 add_subdirectory(runas)
 # posix-smoke / net-smoke are conformance test apps (not runtime substrate and
 # not shipped in the os-testsuite ISO). posix-smoke uses a few declarations

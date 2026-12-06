@@ -252,6 +252,14 @@ bool handle_pointer_event(const std::Event& event, const std::WindowInfo* window
         if (took) {
             return false;
         }
+        Rect notifyDirty = { 0, 0, 0, 0 };
+        const bool notifyTook = notify_pointer(event, layout, previousButtons, &notifyDirty);
+        if (windowDirty) {
+            *windowDirty = windowDirty->unite(notifyDirty);
+        }
+        if (notifyTook) {
+            return false;
+        }
     }
     const bool leftWasDown = (previousButtons & 0x1u) != 0;
     const bool leftIsDown = (event.pointer.buttons & 0x1u) != 0;

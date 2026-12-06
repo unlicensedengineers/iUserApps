@@ -610,6 +610,10 @@ private:
                 *windowDirty = windowDirty->unite(soundDirty);
                 return;   // a volume key, whatever has the focus, or Escape on the tray popup
             }
+            if (notify_key(event, &soundDirty, layout)) {
+                *windowDirty = windowDirty->unite(soundDirty);
+                return;   // Escape on the notification centre
+            }
         }
         if (event.type == std::EventType::Key && event.key.action == std::KeyEventAction::Press) {
             handleKeyPress(event);

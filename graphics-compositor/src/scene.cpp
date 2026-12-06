@@ -457,14 +457,23 @@ void draw_taskbar(ui::Canvas& canvas, const std::WindowInfo* windows, std::uint6
     // The clock in the figures' face: the time (JetBrains Mono Medium 13)
     // over the date (Regular 11), right-aligned 10 inside its box.
     const Rect& clock = layout.clock;
-    if (gTrayHover == TrayHover::Clock) canvas.fill_rounded(clock, t.radius, t.tileHover);
+    const bool centre = notify_center_open();
+    if (centre) canvas.fill_rounded(clock, t.radius, t.selection);
+    else if (gTrayHover == TrayHover::Clock) canvas.fill_rounded(clock, t.radius, t.tileHover);
     canvas.text({ clock.x, clock.y + 2, clock.width - 10, 16 }, timeText.value, mono_medium(), t.text,
                 ui::AlignRight | ui::AlignMiddle);
     canvas.text({ clock.x, clock.y + 18, clock.width - 10, 16 }, dateText, mono_small(), t.textDim,
                 ui::AlignRight | ui::AlignMiddle);
-    if (gTrayHover == TrayHover::Bell) canvas.fill_rounded(layout.bell, t.radius, t.tileHover);
-    if (assets && assets->bell.valid()) {
-        canvas.image(assets->bell, ui::Point { layout.bell.x + 10, layout.bell.y + 10 });
+    // The bell (in the deep accent on the selection while the centre is
+    // open) and its badge while something is unread.
+    if (centre) canvas.fill_rounded(layout.bell, t.radius, t.selection);
+    else if (gTrayHover == TrayHover::Bell) canvas.fill_rounded(layout.bell, t.radius, t.tileHover);
+    if (assets) {
+        const ui::Image& bell = centre ? assets->bellOn : assets->bell;
+        if (bell.valid()) canvas.image(bell, ui::Point { layout.bell.x + 10, layout.bell.y + 10 });
+    }
+    if (notify_unread() > 0) {
+        canvas.fill_circle({ layout.bell.x + 26, layout.bell.y + 12 }, 4, t.accent);
     }
 
     // The hovered tile's tooltip.
@@ -484,6 +493,7 @@ void draw_taskbar(ui::Canvas& canvas, const std::WindowInfo* windows, std::uint6
             draw_sound_popup(canvas, layout, assets);
         }
     }
+    draw_notify_center(canvas, layout);
     draw_capture_popup(canvas, layout);
 }
 
