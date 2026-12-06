@@ -487,6 +487,12 @@ bool desktops_key(const std::Event& event);
 // Tells the launcher Super was used in a shortcut (no tap opens it).
 void start_super_used();
 bool switcher_pointer(const std::Event& event, std::uint16_t previousButtons, int screenW, int screenH);
+// Snap layouts (snap.cpp; Figma 08): the card under a maximize button.
+bool snap_open();
+void snap_hover(const std::WindowInfo* windows, std::uint64_t count, int x, int y, int hoverWindowControl,
+                std::uint64_t hoverWindow, Rect* dirty);
+bool snap_press(const std::WindowInfo* windows, std::uint64_t count, int x, int y, int screenW, int barY, Rect* dirty);
+void draw_snap(ui::Canvas& canvas);
 // The window switcher (switcher.cpp; Figma 07): Alt+Tab.
 bool switcher_open();
 bool switcher_key(const std::Event& event, const std::WindowInfo* windows, std::uint64_t count);

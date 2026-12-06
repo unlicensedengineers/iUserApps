@@ -556,6 +556,7 @@ static void draw_scene(ui::Canvas& canvas, const std::WindowInfo* windows, std::
         }
     }
 
+    draw_snap(canvas);
     draw_switcher(canvas, windows, windowCount, cache, taskbar);   // under the bar, over the windows
     draw_taskbar(canvas, windows, windowCount, taskbar, background);
     const std::uint32_t w = static_cast<std::uint32_t>(canvas.width()), h = static_cast<std::uint32_t>(canvas.height());

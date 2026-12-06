@@ -171,6 +171,9 @@ static void update_control_hover(const std::Event& event, const std::WindowInfo*
             hover = { top->id, control };
         }
     }
+    // Snap layouts follow the maximize button.
+    snap_hover(windows, windowCount, event.pointer.x, event.pointer.y, hover.windowId ? hover.control : -1, hover.windowId,
+               windowDirty);
     if (hover.windowId == gWindowHover.windowId && hover.control == gWindowHover.control) {
         return;
     }
@@ -294,6 +297,12 @@ bool handle_pointer_event(const std::Event& event, const std::WindowInfo* window
     if (!leftWasDown && leftIsDown) {
         // The taskbar first: it is drawn over the windows.
         const TaskbarLayout layout = taskbar_layout(screenWidth, screenHeight, windows, windowCount);
+        // A snap layout's zone (its card is over the window).
+        if (snap_press(windows, windowCount, event.pointer.x, event.pointer.y, static_cast<int>(screenWidth),
+                       layout.bar.height > 0 ? layout.bar.y : static_cast<int>(screenHeight), windowDirty)) {
+            clear_drag(drag);
+            return true;
+        }
         const TaskbarHit hit = taskbar_hit(layout, event.pointer.x, event.pointer.y);
         if (hit.kind == TaskbarHitKind::Tile) {
             clear_drag(drag);
