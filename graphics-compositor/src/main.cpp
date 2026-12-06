@@ -641,6 +641,14 @@ private:
             }
             return;
         }
+        // The window switcher: the pointer is its own while it is up.
+        if (switcher_open()) {
+            move_cursor(framebuffer, &cursor, event.pointer.x, event.pointer.y);
+            switcher_pointer(event, pointerButtons, static_cast<int>(fbInfo.width), static_cast<int>(fbInfo.height));
+            pointerButtons = event.pointer.buttons;
+            *fullSceneDirty = true;
+            return;
+        }
         // The power dialog: the pointer is its own while it is up.
         if (power_dialog_active()) {
             const CursorState previousCursor = cursor;

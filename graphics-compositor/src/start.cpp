@@ -1315,6 +1315,13 @@ void activate(int hit, const Rect& c) {
 
 bool gSuperDown = false;
 bool gSuperAlone = false;
+}  // namespace
+
+// Super was part of a shortcut taken elsewhere (Super+Left ...): its release
+// is not a tap.
+void start_super_used() { gSuperAlone = false; }
+
+namespace {
 
 void set_query(const char* text, std::size_t length) {
     if (length >= sizeof(gQuery)) length = sizeof(gQuery) - 1;

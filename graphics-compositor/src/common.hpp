@@ -476,6 +476,17 @@ void load_display_settings();
 // The power dialog (Figma "10 Power dialog"): lock, sign out, sleep,
 // restart, shut down over the dimmed desktop.
 void power_dialog_open();
+// Virtual desktops (desktops.cpp): Super+Left/Right, the switcher's tabs.
+int desktop_count();
+int desktop_current();
+int desktop_of(std::uint64_t windowId);
+void desktops_track(const std::WindowInfo* windows, std::uint64_t count);
+void desktop_switch(int target);
+void desktop_add();
+bool desktops_key(const std::Event& event);
+// Tells the launcher Super was used in a shortcut (no tap opens it).
+void start_super_used();
+bool switcher_pointer(const std::Event& event, std::uint16_t previousButtons, int screenW, int screenH);
 // The window switcher (switcher.cpp; Figma 07): Alt+Tab.
 bool switcher_open();
 bool switcher_key(const std::Event& event, const std::WindowInfo* windows, std::uint64_t count);

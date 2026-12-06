@@ -3,7 +3,7 @@
 // letting go of Alt brings the chosen one forward; Q closes the chosen one,
 // Escape leaves it. A preview a window: its content, scaled.
 //
-// Not yet: the desktops above it (there are no virtual desktops yet).
+// Above it, the desktops (desktops.cpp): a click switches, + adds one.
 #include "common.hpp"
 
 namespace {
@@ -18,11 +18,13 @@ bool listed(const std::WindowInfo& w) {
     return (w.state & std::WindowStateClosed) == 0 && !is_popup(w) && w.title[0] != '\0' && session_owns(w);
 }
 
-// The windows, the top one first.
+// The current desktop's windows, the top one first.
 void collect(const std::WindowInfo* windows, std::uint64_t count) {
+    desktops_track(windows, count);
     gCount = 0;
     for (std::uint64_t i = count; i > 0 && gCount < kMax; --i) {
-        if (listed(windows[i - 1])) gIds[gCount++] = windows[i - 1].id;
+        const std::WindowInfo& w = windows[i - 1];
+        if (listed(w) && desktop_of(w.id) == desktop_current()) gIds[gCount++] = w.id;
     }
 }
 
@@ -52,6 +54,23 @@ Rect card(int w, int h) {
 }
 Rect item(const Rect& c, int i) { return { c.x + 1 + 17 + i * 260, c.y + 1 + 16, 248, 196 }; }
 
+// The desktops' tabs (Figma: 32 tall, 8 apart, 60 above the card, centred)
+// and the + button.
+int tab_width(int i) {
+    char label[16] = "Desktop ";
+    const char digit[2] = { static_cast<char>('1' + i), 0 };
+    append_text(label, sizeof(label), digit);
+    return ui::theme().fontMedium().width(label) + 26;
+}
+Rect tab(const Rect& c, int i) {
+    int total = 0;
+    for (int k = 0; k < desktop_count(); ++k) total += tab_width(k) + 8;
+    total += desktop_count() < 4 ? 32 : -8;
+    int x = c.x + (c.width - total) / 2;
+    for (int k = 0; k < i; ++k) x += tab_width(k) + 8;
+    return { x, c.y - 60, i < desktop_count() ? tab_width(i) : 32, 32 };
+}
+
 // The window's content scaled into `box` (filling it, cut to its shape).
 void draw_preview(ui::Canvas& canvas, const Rect& box, const std::WindowInfo& window, SurfaceCacheEntry* cache) {
     const SurfaceCacheEntry* entry = find_surface_cache(cache, window.surfaceID);
@@ -79,7 +98,48 @@ void draw_preview(ui::Canvas& canvas, const Rect& box, const std::WindowInfo& wi
 
 }  // namespace
 
+const ui::Image& gPlusIcon() {
+    static ui::Image image;
+    static bool loaded = false;
+    if (!loaded) {
+        loaded = true;
+        load_line_icon(&image, "plus", 16, ui::theme().color("text/strong", ui::theme().text));
+    }
+    return image;
+}
+
 bool switcher_open() { return gOpen; }
+
+// While it is up the pointer is its own: a tab switches desktops, + adds
+// one, a window brings it forward.
+bool switcher_pointer(const std::Event& event, std::uint16_t previousButtons, int screenW, int screenH) {
+    if (!gOpen || event.type != std::EventType::Pointer) return false;
+    const bool pressed = (event.pointer.buttons & 0x1u) && !(previousButtons & 0x1u);
+    if (!pressed) return true;
+    const Rect c = card(screenW, screenH);
+    const int x = event.pointer.x, y = event.pointer.y;
+    for (int i = 0; i <= desktop_count() && i < 4; ++i) {
+        if (!tab(c, i).contains(x, y)) continue;
+        if (i == desktop_count()) desktop_add();
+        else desktop_switch(i);
+        std::WindowInfo all[64];
+        const std::uint64_t n = fetch_windows(all, 64);
+        collect(all, n);
+        gSelected = 0;
+        return true;
+    }
+    const int shown = shown_count(screenW);
+    const int first = gSelected >= shown ? gSelected - shown + 1 : 0;
+    for (int k = 0; k < shown; ++k) {
+        if (item(c, k).contains(x, y)) {
+            gSelected = first + k;
+            close_switcher(true);
+            return true;
+        }
+    }
+    if (!c.contains(x, y)) close_switcher(false);
+    return true;
+}
 
 bool switcher_key(const std::Event& event, const std::WindowInfo* windows, std::uint64_t count) {
     if (event.type != std::EventType::Key) return false;
@@ -88,6 +148,7 @@ bool switcher_key(const std::Event& event, const std::WindowInfo* windows, std::
     const bool shift = (key.modifiers & std::KeyModifierShift) != 0;
     const bool release = key.action == std::KeyEventAction::Release;
     if (!gOpen) {
+        if (desktops_key(event)) return true;
         if (release || !alt || key.keycode != std::KeyTab) return false;
         collect(windows, count);
         if (gCount == 0) return true;
@@ -99,6 +160,15 @@ bool switcher_key(const std::Event& event, const std::WindowInfo* windows, std::
     // Open: every key is its own.
     if (release) {
         if (key.keycode == std::KeyLeftAlt || key.keycode == std::KeyRightAlt) close_switcher(true);
+        return true;
+    }
+    if ((key.modifiers & std::KeyModifierSuper) && (key.keycode == std::KeyLeft || key.keycode == std::KeyRight)) {
+        desktops_key(event);
+        std::WindowInfo all[64];
+        const std::uint64_t n = fetch_windows(all, 64);
+        collect(all, n);
+        gSelected = 0;
+        if (gCount == 0) close_switcher(false);
         return true;
     }
     switch (key.keycode) {
@@ -174,9 +244,29 @@ void draw_switcher(ui::Canvas& canvas, const std::WindowInfo* windows, std::uint
         canvas.text({ thumb.x + 28, thumb.bottom() + 10, thumb.width - 28, 20 }, window->title,
                     on ? semi13_font() : t.font(), ink, ui::AlignLeft | ui::AlignMiddle);
     }
+    // The desktops above it: the current one white with an accent line,
+    // the others raised; + while there may be more.
+    for (int i = 0; i <= desktop_count() && i < 4; ++i) {
+        const Rect r = tab(c, i);
+        if (i == desktop_count()) {
+            canvas.fill_rounded(r, 8, t.subtle);
+            canvas.frame(r, t.border, 1, 8);
+            const ui::Image& plus = gPlusIcon();
+            if (plus.valid()) canvas.image(plus, ui::Point { r.x + 8, r.y + 8 });
+            break;
+        }
+        const bool current = i == desktop_current();
+        canvas.fill_rounded(r, 8, current ? t.color("overlay/bg", t.window) : t.subtle);
+        canvas.frame(r, current ? t.accent : t.border, 1, 8);
+        char label[16] = "Desktop ";
+        const char digit[2] = { static_cast<char>('1' + i), 0 };
+        append_text(label, sizeof(label), digit);
+        canvas.text(r, label, t.fontMedium(), current ? ink : t.color("text/strong", t.text), ui::AlignCenter | ui::AlignMiddle);
+    }
     // The keys, under the card.
     struct Hint { const char* key; const char* what; };
-    static const Hint kHints[] = { { "Alt Tab", "Next window" }, { "Alt Shift Tab", "Previous" }, { "Q", "Close window" } };
+    static const Hint kHints[] = { { "Alt Tab", "Next window" }, { "Alt Shift Tab", "Previous" },
+                                   { "Super \xE2\x86\x90/\xE2\x86\x92", "Switch desktop" }, { "Q", "Close window" } };
     int width = 15;
     for (const Hint& hint : kHints) width += mono_small().width(hint.key) + 14 + 6 + t.fontSmall().width(hint.what) + 16;
     width += 15 - 16;
