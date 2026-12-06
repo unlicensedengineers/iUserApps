@@ -570,6 +570,11 @@ private:
             *fullSceneDirty = true;
             return;
         }
+        // Renaming a desktop icon, or Escape on its menu.
+        if (desktop_key(event)) {
+            *fullSceneDirty = true;
+            return;
+        }
         // Alt+Tab, and every key while the switcher is up.
         if (switcher_key(event, windowSnapshot, windowSnapshotCount)) {
             *fullSceneDirty = true;

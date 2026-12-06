@@ -340,6 +340,8 @@ int taskbar_slot_icon_index(int slot);
 bool taskbar_slot_present(int slot);
 // Starts an app by its bundle's name (Wallpapers, Cube ...).
 bool launch_app_bundle(const char* name);
+// The same with up to two arguments (a file to open ...).
+bool launch_app_bundle_with(const char* name, const char* first, const char* second);
 bool title_is_slot(const char* title, int slot);
 // Whether the interface has an address (kept by a thread following
 // NetGetConfig); the taskbar shows the "no internet" icon only when not.
@@ -515,6 +517,16 @@ void draw_power_dialog(ui::Canvas& canvas, std::uint32_t width, std::uint32_t he
 const ui::Font& semi18_font();
 // A line icon of /System/Assets/icons, `size` px, tinted.
 bool load_line_icon(ui::Image* image, const char* name, int size, ui::Color color);
+// The same, loaded once (a small cache by name, size and colour).
+const ui::Image& named_line_icon(const char* name, int size, ui::Color color);
+// The desktop's icons and context menus (desktop.cpp; Figma 09).
+bool desktop_menu_open();
+void desktop_icons_changed();
+bool desktop_key(const std::Event& event);
+bool desktop_pointer(const std::Event& event, std::uint16_t previousButtons, bool onDesktop, int screenW, int barY,
+                     Rect* dirty);
+void draw_desktop_icons(ui::Canvas& canvas, int barY);
+void draw_desktop_menus(ui::Canvas& canvas);
 SoundPopupLayout sound_popup_layout(const TaskbarLayout& layout);
 // The popup's part of a pointer event: the icon (opens/closes it), the
 // wheel over the icon or popup, presses and drags in it, a press outside

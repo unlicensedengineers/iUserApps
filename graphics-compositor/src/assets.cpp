@@ -133,6 +133,26 @@ static bool load_icon(ui::Image* icon, const char* path, int size, const char* n
 
 
 // A /System/Assets/icons line icon at `size`, in `color`.
+const ui::Image& named_line_icon(const char* name, int size, ui::Color color) {
+    struct Entry { char name[48]; int size; std::uint32_t colour; ui::Image image; bool used; };
+    static Entry entries[64];
+    static int next = 0;
+    const std::uint32_t key = (static_cast<std::uint32_t>(color.r) << 16) | (color.g << 8) | color.b;
+    for (Entry& e : entries) {
+        if (e.used && e.size == size && e.colour == key && std::strcmp(e.name, name) == 0) return e.image;
+    }
+    Entry& e = entries[next++ % 64];
+    std::size_t n = 0;
+    for (; name[n] && n + 1 < sizeof(e.name); ++n) e.name[n] = name[n];
+    e.name[n] = '\0';
+    e.size = size;
+    e.colour = key;
+    e.used = true;
+    e.image = ui::Image();
+    load_line_icon(&e.image, name, size, color);
+    return e.image;
+}
+
 bool load_line_icon(ui::Image* image, const char* name, int size, ui::Color color) {
     char path[96] = {};
     std::size_t length = 0;

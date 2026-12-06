@@ -294,6 +294,21 @@ bool handle_pointer_event(const std::Event& event, const std::WindowInfo* window
         }
     }
 
+    // The desktop's icons and menus: a press on the wallpaper (no window,
+    // not the bar) or anything while a menu is open; moves over a menu.
+    if (!drag->moving && !drag->resizing) {
+        const TaskbarLayout layout = taskbar_layout(screenWidth, screenHeight, windows, windowCount);
+        const bool onBar = taskbar_hit(layout, event.pointer.x, event.pointer.y).kind != TaskbarHitKind::None;
+        const bool onWindow = top_window_at(windows, windowCount, event.pointer.x, event.pointer.y) != nullptr;
+        Rect desktopDirty = { 0, 0, 0, 0 };
+        const bool took = desktop_pointer(event, previousButtons, !onBar && !onWindow, static_cast<int>(screenWidth),
+                                          layout.bar.height > 0 ? layout.bar.y : static_cast<int>(screenHeight), &desktopDirty);
+        if (windowDirty) *windowDirty = windowDirty->unite(desktopDirty);
+        if (took) {
+            clear_drag(drag);
+            return false;
+        }
+    }
     if (!leftWasDown && leftIsDown) {
         // The taskbar first: it is drawn over the windows.
         const TaskbarLayout layout = taskbar_layout(screenWidth, screenHeight, windows, windowCount);

@@ -211,11 +211,15 @@ bool launch_file_browser() {
 }
 
 bool launch_app_bundle(const char* name) {
+    return launch_app_bundle_with(name, nullptr, nullptr);
+}
+
+bool launch_app_bundle_with(const char* name, const char* first, const char* second) {
     static ui::AppManifest manifest;
     if (!ui::find_app(name, manifest) || manifest.launch[0] == '\0') {
         return false;
     }
-    const char* argv[] = { manifest.launch, nullptr };
+    const char* argv[] = { manifest.launch, first, first ? second : nullptr, nullptr };
     return spawn_in_session(manifest.launch, argv);
 }
 
