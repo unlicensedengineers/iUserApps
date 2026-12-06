@@ -79,6 +79,20 @@ ui::Color icon_colour(const char* icon) {
     return t.color("text/strong", t.text);
 }
 
+// A notification is data any program may write (the settings store does not
+// check who writes an account's keys), so nothing in it is trusted: its icon
+// must be a plain icon name, and its button may only open an installed app.
+bool plain_name(const char* text, bool spaces) {
+    int n = 0;
+    for (const char* p = text; *p; ++p, ++n) {
+        const char c = *p;
+        const bool ok = (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '-' ||
+                        (spaces && ((c >= 'A' && c <= 'Z') || c == ' '));
+        if (!ok || n >= 32) return false;
+    }
+    return n > 0;
+}
+
 void load_notes() {
     gNoteCount = 0;
     for (int i = 0; i < 30 && gNoteCount < kMaxNotes; ++i) {
@@ -102,6 +116,9 @@ void load_notes() {
         field(note.id, "time", time, sizeof(time));
         note.time = 0;
         for (const char* p = time; *p >= '0' && *p <= '9'; ++p) note.time = note.time * 10 + static_cast<std::uint64_t>(*p - '0');
+        if (!plain_name(note.icon, false)) note.icon[0] = '\0';           // not a plain icon name: none
+        if (!plain_name(note.run, true)) note.run[0] = '\0';                  // not an app's name: no button
+        if (!note.run[0]) note.action[0] = '\0';
         note.image = ui::Image();
         load_line_icon(&note.image, note.icon[0] ? note.icon : "bell", 14, icon_colour(note.icon));
         ++gNoteCount;
@@ -355,10 +372,7 @@ bool notify_pointer(const std::Event& event, const TaskbarLayout& layout, std::u
         dismiss(id);
     } else if (hit >= HitAction && hit < HitAction + kMaxNotes) {
         Note& n = gNotes[hit - HitAction];
-        if (n.run[0]) {
-            const char* argv[] = { n.run, nullptr };
-            spawn_in_session(n.run, argv);
-        }
+        if (n.run[0]) launch_app_bundle(n.run);   // an installed app, by its verified manifest
         char id[24];
         std::memcpy(id, n.id, sizeof(id));
         set_open(false);

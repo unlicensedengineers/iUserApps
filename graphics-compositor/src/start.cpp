@@ -62,6 +62,7 @@ struct App {
     char launch[256];
     char dir[256];
     char icon[256];
+    char window[64];   // the title of its windows
     ui::Image tile;    // 24 px in the accent: the grid, best match
     ui::Image row;     // 18 px in the accent: the lists
     ui::Image big;     // 36 px: the search preview
@@ -75,17 +76,32 @@ struct FileEntry {
     bool folder;
 };
 
-enum class ResultKind { App, File, Folder, Command, RunInTerminal, SearchFiles };
+enum class ResultKind { App, File, Folder, Command, RunInTerminal, SearchFiles, Setting, Web };
 
 struct Result {
     ResultKind kind;
     int app;              // ResultKind::App
     int file;             // File, Folder
+    int setting;          // Setting: in kSettings
     int score;
     int matchAt, matchLength;   // in the name, for the highlight
 };
 
-enum class Action { Open, OpenLocation, CopyPath, Run };
+enum class Action { Open, OpenNew, OpenLocation, CopyPath, Run };
+
+// The Settings app's search index (the same table its own search uses), for
+// the launcher's Settings results.
+struct SettingEntry {
+    const char* title;
+    const char* page;
+    const char* words;
+    const char* icon;
+    const char* path;   // "Settings > Apps > Defaults"
+};
+const SettingEntry kSettings[] = {
+#include "../../settings/src/search_index.inc"
+};
+constexpr int kSettingCount = static_cast<int>(sizeof(kSettings) / sizeof(kSettings[0]));
 
 App gApps[kMaxApps];
 int gAppCount = 0;
@@ -220,6 +236,7 @@ void add_bundles(const char* root) {
         copy(app.keywords, sizeof(app.keywords), manifest.keywords);
         copy(app.description, sizeof(app.description), manifest.description);
         copy(app.launch, sizeof(app.launch), manifest.launch);
+        copy(app.window, sizeof(app.window), manifest.window);
         copy(app.dir, sizeof(app.dir), manifest.dir);
         copy(app.icon, sizeof(app.icon), manifest.icon);
         app.iconsLoaded = false;
@@ -577,15 +594,43 @@ void search() {
         while (j > 0 && better(v, files[j - 1])) { files[j] = files[j - 1]; --j; }
         files[j] = v;
     }
-    // Best match first, then the groups: apps, files (3 each).
-    int ai = 0, fi = 0;
-    if (appCount && (!fileCount || apps[0].score >= files[0].score)) {
-        add_result(apps[ai++]);
-    } else if (fileCount) {
-        add_result(files[fi++]);
+    // Settings: the start of a word of the title > anywhere in it > a word.
+    Result settings[kMaxResults];
+    int settingCount = 0;
+    for (int i = 0; i < kSettingCount && settingCount < kMaxResults; ++i) {
+        Result r = {};
+        r.kind = ResultKind::Setting;
+        r.setting = i;
+        r.matchAt = find_ci(kSettings[i].title, needle);
+        r.matchLength = static_cast<int>(n);
+        if (r.matchAt >= 0) {
+            r.score = r.matchAt == 0 ? 75 : word_start(kSettings[i].title, r.matchAt) ? 65 : 50;
+        } else if (n >= 3 && find_ci(kSettings[i].words, needle) >= 0) {
+            r.score = 40;
+        } else {
+            continue;
+        }
+        int j = settingCount++;
+        while (j > 0 && settings[j - 1].score < r.score) { settings[j] = settings[j - 1]; --j; }
+        settings[j] = r;
     }
+    // Best match first (the best of all), then the groups (Figma 04):
+    // apps, settings, files (3 each), then the web.
+    int ai = 0, si = 0, fi = 0;
+    const int bestApp = appCount ? apps[0].score : -1;
+    const int bestSetting = settingCount ? settings[0].score : -1;
+    const int bestFile = fileCount ? files[0].score : -1;
+    if (bestApp >= 0 && bestApp >= bestSetting && bestApp >= bestFile) add_result(apps[ai++]);
+    else if (bestSetting >= 0 && bestSetting >= bestFile) add_result(settings[si++]);
+    else if (bestFile >= 0) add_result(files[fi++]);
     for (int k = 0; ai < appCount && k < 3; ++k) add_result(apps[ai++]);
+    for (int k = 0; si < settingCount && k < 3; ++k) add_result(settings[si++]);
     for (int k = 0; fi < fileCount && k < 3; ++k) add_result(files[fi++]);
+    if (gResultCount > 0 && (app_named("Ladybird") >= 0 || app_named("NetSurf") >= 0)) {
+        Result r = {};
+        r.kind = ResultKind::Web;
+        add_result(r);
+    }
     if (gResultCount == 0) {
         Result r = {};
         r.kind = ResultKind::SearchFiles;
@@ -603,8 +648,10 @@ const char* group_of(int index) {
     if (index == 0) return gResults[0].kind == ResultKind::Command ? "Command" : "Best match";
     switch (gResults[index].kind) {
     case ResultKind::App: return "Apps";
+    case ResultKind::Setting: return "Settings";
     case ResultKind::File:
     case ResultKind::Folder: return "Files";
+    case ResultKind::Web: return "Web";
     default: return "";
     }
 }
@@ -696,7 +743,7 @@ void run_in_terminal(const char* command) {
 
 int action_count(const Result& r) {
     switch (r.kind) {
-    case ResultKind::App: return 2;      // Open, Open file location
+    case ResultKind::App: return 3;      // Open, Open new window, Open file location
     case ResultKind::File: return 3;     // Open, Open file location, Copy path
     case ResultKind::Folder: return 2;   // Open, Copy path
     default: return 1;
@@ -705,7 +752,9 @@ int action_count(const Result& r) {
 
 Action action_at(const Result& r, int i) {
     switch (r.kind) {
-    case ResultKind::App: return i == 0 ? Action::Open : Action::OpenLocation;
+    case ResultKind::App: return i == 0 ? Action::Open : i == 1 ? Action::OpenNew : Action::OpenLocation;
+    case ResultKind::Setting:
+    case ResultKind::Web: return Action::Open;
     case ResultKind::File: return i == 0 ? Action::Open : i == 1 ? Action::OpenLocation : Action::CopyPath;
     case ResultKind::Folder: return i == 0 ? Action::Open : Action::CopyPath;
     default: return Action::Run;
@@ -715,6 +764,7 @@ Action action_at(const Result& r, int i) {
 const char* action_label(const Result& r, Action action) {
     switch (action) {
     case Action::Open: return "Open";
+    case Action::OpenNew: return "Open new window";
     case Action::OpenLocation: return "Open file location";
     case Action::CopyPath: return "Copy path";
     case Action::Run:
@@ -726,9 +776,53 @@ const char* action_label(const Result& r, Action action) {
 void act(const Result& r, Action action) {
     switch (r.kind) {
     case ResultKind::App:
-        if (action == Action::Open) launch_app(r.app);
-        else open_in_files(gApps[r.app].dir);
+        if (action == Action::Open) {
+            // Its window when it has one, else it starts.
+            std::WindowInfo windows[64];
+            const std::uint64_t count = fetch_windows(windows, 64);
+            for (std::uint64_t i = 0; i < count; ++i) {
+                if ((windows[i].state & std::WindowStateClosed) == 0 && gApps[r.app].window[0] &&
+                    std::strcmp(windows[i].title, gApps[r.app].window) == 0) {
+                    close_menu();
+                    std::compositor_focus_window(windows[i].id);
+                    return;
+                }
+            }
+            launch_app(r.app);
+        } else if (action == Action::OpenNew) {
+            launch_app(r.app);
+        } else {
+            open_in_files(gApps[r.app].dir);
+        }
         return;
+    case ResultKind::Setting:
+        close_menu();
+        launch_settings(kSettings[r.setting].page);
+        return;
+    case ResultKind::Web: {
+        // The browser with a search for the query.
+        char url[sizeof(gQuery) * 3 + 40] = "https://duckduckgo.com/?q=";
+        std::size_t n = std::strlen(url);
+        for (const char* q = gQuery; *q && n + 4 < sizeof(url); ++q) {
+            const unsigned char ch = static_cast<unsigned char>(*q);
+            if ((ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') || (ch >= '0' && ch <= '9') || ch == '-' || ch == '.') {
+                url[n++] = static_cast<char>(ch);
+            } else if (ch == ' ') {
+                url[n++] = '+';
+            } else {
+                static const char kHex[] = "0123456789ABCDEF";
+                url[n++] = '%';
+                url[n++] = kHex[ch >> 4];
+                url[n++] = kHex[ch & 15];
+            }
+        }
+        url[n] = '\0';
+        int a = app_named("Ladybird");
+        if (a < 0) a = app_named("NetSurf");
+        close_menu();
+        if (a >= 0) spawn_with(gApps[a].launch, url);
+        return;
+    }
     case ResultKind::File:
     case ResultKind::Folder: {
         const FileEntry& f = gFiles[r.file];
@@ -872,12 +966,14 @@ int main_height(int width) {
     return h + kFooterH + 1;
 }
 
+int search_height();
+
 Rect card_rect(const TaskbarLayout& layout, std::uint32_t screenW, std::uint32_t screenH) {
     // 8 above the taskbar and from the screen's left edge.
     const int bottom = layout.bar.height > 0 ? layout.bar.y - 8 : static_cast<int>(screenH) - 8;
     int width = kWidth < static_cast<int>(screenW) - 16 ? kWidth : static_cast<int>(screenW) - 16;
-    int wanted = main_height(width);
-    if (gView != View::Main && wanted < kHeight) wanted = kHeight;
+    int wanted = gView == View::Search ? search_height() : main_height(width);
+    if (gView == View::AllApps && wanted < kHeight) wanted = kHeight;
     const int height = wanted < bottom - 8 ? wanted : bottom - 8;
     const int x = 8;
     return { x, bottom - height, width, height };
@@ -949,24 +1045,56 @@ Rect confirm_cancel(const Rect& c) { const Rect ok = confirm_ok(c); return { ok.
 int list_rows(const Rect& c) { return (c.height - kFooterH - 1 - kListTop) / kListRow; }
 Rect list_row(const Rect& c, int visibleIndex) { return { c.x + 52, c.y + kListTop + 4 + visibleIndex * kListRow, c.width - 68, 40 }; }
 
-// Search: the left pane's rows (y of each result), the right pane's actions.
+// Search (Figma 04): the best match as a 92 px card 16 under the field,
+// then each group: its heading (16) 16 under what came before, its rows of
+// 44 from 18 under the heading, 2 apart.
 int result_y(int index) {
-    // Headings are 20 px above the first of each group; Best match is 64 tall.
-    int y = 84;
-    for (int i = 0; i <= index; ++i) {
-        const char* g = group_of(i);
-        if (i == 0 || std::strcmp(g, group_of(i - 1)) != 0) {
-            if (g[0]) y += 20;
-        }
+    int y = kInset + 44 + 16;
+    if (index == 0) return y;
+    y += 92;
+    for (int i = 1; i <= index; ++i) {
+        if (std::strcmp(group_of(i), group_of(i - 1)) != 0 || i == 1) y += 16 + 18;
         if (i == index) return y;
-        y += i == 0 ? 72 : 48;
+        y += 44 + 2;
     }
     return y;
 }
-Rect result_rect(const Rect& c, int index) {
-    return { c.x + 16, c.y + result_y(index), 260, index == 0 ? 64 : 48 };
+// The group heading over row `index` (its first), or -1.
+int heading_y(int index) {
+    if (index < 1) return -1;
+    if (index == 1 || std::strcmp(group_of(index), group_of(index - 1)) != 0) return result_y(index) - 18;
+    return -1;
 }
-Rect action_rect(const Rect& c, int i) { return { c.x + 309, c.y + 268 + i * 40, c.width - 325, 36 }; }
+Rect result_rect(const Rect& c, int index) {
+    return { c.x + kInset, c.y + result_y(index), c.width - 2 * kInset, index == 0 ? 92 : 44 };
+}
+// The selected result's actions: the best match's two buttons in its card;
+// a row's (Tab) on its right.
+Rect action_rect(const Rect& c, int i) {
+    const ui::Theme& t = ui::theme();
+    const Result& r = gResults[gSelected];
+    const Rect row = result_rect(c, gSelected);
+    if (gSelected == 0) {
+        int x = row.x + 407;
+        for (int k = 0; k < i; ++k) x += t.fontMedium().width(action_label(r, action_at(r, k))) + 24 + 16;
+        const int w = t.fontMedium().width(action_label(r, action_at(r, i))) + 24;
+        return { x, row.y + 30, w, 32 };
+    }
+    int x = row.right() - 8;
+    Rect out = {};
+    for (int k = action_count(r) - 1; k >= i; --k) {
+        const int w = t.fontMedium().width(action_label(r, action_at(r, k))) + 20;
+        x -= w;
+        out = { x, row.y + 8, w, 28 };
+        x -= 8;
+    }
+    return out;
+}
+// The search view's height: what it shows, then 20, then the key hints.
+int search_height() {
+    if (gResultCount == 0) return kHeight;
+    return result_y(gResultCount - 1) + (gResultCount == 1 ? 92 : 44) + 20 + 45 + 1;
+}
 
 // Hit codes for the pointer.
 enum Hit {
@@ -1007,10 +1135,13 @@ int hit_test(const Rect& c, int x, int y) {
     }
     if (!c.contains(x, y)) return HitNone;
     if (search_box(c).contains(x, y)) return HitSearch;
-    if (account_rect(c).contains(x, y)) return HitAccount;
-    if (power_button(c).contains(x, y)) return HitPower;
-    if (gHasSettings && settings_button(c).contains(x, y)) return HitSettings;
-    if (can_lock() && lock_button(c).contains(x, y)) return HitLock;
+    // The footer (searching, it is the key hints: nothing to press).
+    if (gView != View::Search) {
+        if (account_rect(c).contains(x, y)) return HitAccount;
+        if (power_button(c).contains(x, y)) return HitPower;
+        if (gHasSettings && settings_button(c).contains(x, y)) return HitSettings;
+        if (can_lock() && lock_button(c).contains(x, y)) return HitLock;
+    }
     if (gView == View::Main) {
         if (all_apps_button(c).contains(x, y)) return HitAllApps;
         if (recent_shown() && more_button(c).contains(x, y)) return HitMore;
@@ -1027,13 +1158,16 @@ int hit_test(const Rect& c, int x, int y) {
             if (i < gAppCount && list_row(c, v).contains(x, y)) return HitList + i;
         }
     } else {
-        for (int i = 0; i < gResultCount; ++i) {
-            if (result_rect(c, i).contains(x, y)) return HitResult + i;
-        }
-        if (gResultCount) {
-            for (int i = 0; i < action_count(gResults[gSelected]); ++i) {
+        // The selected one's buttons first (they are inside its rect).
+        if (gResultCount && (gSelected == 0 || gInActions)) {
+            const int n = gSelected == 0 ? (action_count(gResults[0]) < 2 ? action_count(gResults[0]) : 2)
+                                         : action_count(gResults[gSelected]);
+            for (int i = 0; i < n; ++i) {
                 if (action_rect(c, i).contains(x, y)) return HitAction + i;
             }
+        }
+        for (int i = 0; i < gResultCount; ++i) {
+            if (result_rect(c, i).contains(x, y)) return HitResult + i;
         }
     }
     return HitCard;
@@ -1472,6 +1606,8 @@ bool start_key(const std::Event& event, const TaskbarLayout& layout, std::uint32
         if (ctrl) close_menu(); else escape();
     } else if (key == std::KeyBackspace) {
         backspace(ctrl);
+    } else if (ctrl && key == std::KeyK) {
+        set_query("> ", 2);   // a command, run in a new Terminal
     } else if (ctrl && key == std::KeyV) {
         // The clipboard's text, its first line.
         char text[sizeof(gQuery)] = {};
@@ -1619,10 +1755,19 @@ void draw_search_box(ui::Canvas& canvas, const Rect& c) {
     const bool active = gView != View::AllApps || gQueryLength;
     canvas.fill_rounded(box, t.radius, t.field);
     canvas.frame(box, active ? t.accent : t.borderControl, active ? 2 : 1, t.radius);
-    draw_image(canvas, gIcons.fieldSearch, box.x + 16, box.y + 13);
-    const Rect text = { box.x + 44, box.y + 14, box.width - 44 - 66, 16 };
+    // Empty: an 18 px magnifier, the text at 44; typing (Figma 04): 16 px
+    // at 13, the text at 37.
+    if (gQueryLength) draw_image(canvas, gIcons.search, box.x + 13, box.y + 14);
+    else draw_image(canvas, gIcons.fieldSearch, box.x + 16, box.y + 13);
+    const int textX = gQueryLength ? 37 : 44;
+    const Rect text = { box.x + textX, box.y + 14, box.width - textX - 66, 16 };
     if (gQueryLength) {
         canvas.text(text, gQuery, t.fontMedium(), t.text, ui::AlignLeft | ui::AlignMiddle);
+        // Esc, as a key cap 13 from the right (Figma 04).
+        const Rect cap = { box.right() - 13 - 34, box.y + 12, 34, 20 };
+        canvas.fill_rounded(cap, 4, t.subtle);
+        canvas.frame(cap, t.border, 1, 4);
+        canvas.text(cap, "Esc", mono_small(), t.color("text/strong", t.text), ui::AlignCenter | ui::AlignMiddle);
     } else {
         canvas.text(text, "Search apps, files and settings", t.fontMedium(), t.textDim, ui::AlignLeft | ui::AlignMiddle);
         // The key that opens it, as a key cap 10 from the right.
@@ -1837,6 +1982,48 @@ void draw_all_apps(ui::Canvas& canvas, const Rect& c) {
     }
 }
 
+// Icons for the results, loaded once each (a path, a size, a colour).
+const ui::Image& cached_icon(const char* path, int size, ui::Color colour) {
+    struct Entry { char path[160]; int size; std::uint32_t colour; ui::Image image; };
+    static Entry entries[48];
+    static int count = 0, next = 0;
+    const std::uint32_t key = (static_cast<std::uint32_t>(colour.r) << 16) | (colour.g << 8) | colour.b;
+    for (int i = 0; i < count; ++i) {
+        if (entries[i].size == size && entries[i].colour == key && std::strcmp(entries[i].path, path) == 0) {
+            return entries[i].image;
+        }
+    }
+    Entry& e = entries[count < 48 ? count++ : (next++ % 48)];
+    copy(e.path, sizeof(e.path), path);
+    e.size = size;
+    e.colour = key;
+    e.image = ui::Image();
+    tinted(e.image, path, size, colour);
+    return e.image;
+}
+const ui::Image& named_icon(const char* name, int size, ui::Color colour) {
+    char path[160] = INSTANTOS_ICONS_DIR;
+    append(path, sizeof(path), name);
+    append(path, sizeof(path), ".svg");
+    return cached_icon(path, size, colour);
+}
+
+// "4 KB", "18 MB": a file's size.
+void size_text(std::uint64_t bytes, char* out, std::size_t size) {
+    static const char* const kUnits[] = { "B", "KB", "MB", "GB" };
+    int unit = 0;
+    std::uint64_t v = bytes;
+    while (v >= 1024 && unit < 3) { v = (v + 512) / 1024; ++unit; }
+    char digits[24] = {};
+    int k = 0;
+    char rev[24];
+    do { rev[k++] = static_cast<char>('0' + v % 10); v /= 10; } while (v && k < 23);
+    for (int i = 0; i < k; ++i) digits[i] = rev[k - 1 - i];
+    copy(out, size, digits);
+    append(out, size, " ");
+    append(out, size, kUnits[unit]);
+}
+
 void result_texts(const Result& r, char* title, std::size_t titleSize, char* sub, std::size_t subSize) {
     title[0] = sub[0] = '\0';
     switch (r.kind) {
@@ -1844,23 +2031,38 @@ void result_texts(const Result& r, char* title, std::size_t titleSize, char* sub
         copy(title, titleSize, gApps[r.app].name);
         copy(sub, subSize, "App");
         return;
+    case ResultKind::Setting:
+        copy(title, titleSize, kSettings[r.setting].title);
+        copy(sub, subSize, kSettings[r.setting].path);
+        return;
     case ResultKind::File:
     case ResultKind::Folder: {
+        // Its folder as Recent shows it ("Documents"), and its size.
         const FileEntry& f = gFiles[r.file];
         copy(title, titleSize, f.name);
-        // The folder it is in, ~ for home.
-        char folder[256] = {};
-        copy(folder, sizeof(folder), f.path);
-        char* slash = last_of(folder, '/');
-        if (slash) *(slash == folder ? slash + 1 : slash) = '\0';
-        copy(sub, subSize, folder);
+        recent_where(f.path, sub, subSize);
+        if (r.kind == ResultKind::File) {
+            std::Stat st = {};
+            if (std::stat(f.path, &st) != fail) {
+                char size[24];
+                size_text(st.st_size, size, sizeof(size));
+                append(sub, subSize, " \xC2\xB7 ");
+                append(sub, subSize, size);
+            }
+        }
         return;
     }
+    case ResultKind::Web:
+        copy(title, titleSize, "Search the web for \xE2\x80\x9C");
+        append(title, titleSize, gQuery);
+        append(title, titleSize, "\xE2\x80\x9D");
+        copy(sub, subSize, "Opens in Browser");
+        return;
     case ResultKind::Command: {
         const char* command = gQuery;
         while (*command == ' ' || *command == '>') ++command;
         copy(title, titleSize, command[0] ? command : "Type a command");
-        copy(sub, subSize, "Run in Terminal");
+        copy(sub, subSize, "Runs in Terminal");
         return;
     }
     case ResultKind::RunInTerminal:
@@ -1871,108 +2073,150 @@ void result_texts(const Result& r, char* title, std::size_t titleSize, char* sub
         return;
     case ResultKind::SearchFiles:
         copy(title, titleSize, "Search in Files");
-        copy(sub, subSize, home_dir());
+        copy(sub, subSize, "Nothing else matches");
         return;
     }
 }
 
+// A result's icon: 28 px for the best match, 14 for a row (Figma 04).
 const ui::Image& result_icon(const Result& r, bool big) {
+    const ui::Theme& t = ui::theme();
+    const int size = big ? 28 : 14;
+    const ui::Color strong = t.color("text/strong", t.text);
     switch (r.kind) {
     case ResultKind::App: {
         App& app = gApps[r.app];
-        app_icons(app);
-        return big ? app.big : app.tile;
+        return cached_icon(app.icon[0] ? app.icon : INSTANTOS_ICONS_DIR "app.svg", size, app_colour(app));
     }
-    case ResultKind::Folder: return gIcons.folderAccent;
+    case ResultKind::Setting: return named_icon(kSettings[r.setting].icon, size, strong);
+    case ResultKind::Web: return named_icon("globe", size, t.color("app/teal", t.accent));
+    case ResultKind::Folder: return named_icon("folder", size, t.color("app/blue", t.accent));
+    case ResultKind::File: {
+        const char* name = gFiles[r.file].name;
+        const char* dot = last_of(name, '.');
+        static const char* const kImages[] = { ".png", ".jpg", ".jpeg", ".gif", ".svg", ".webp" };
+        static const char* const kCode[] = { ".sh", ".c", ".h", ".cpp", ".hpp", ".py", ".js", ".ts", ".rs", ".go", ".lua", ".json" };
+        static const char* const kPackages[] = { ".ipkg", ".zip", ".tar", ".gz", ".xz", ".iso" };
+        if (dot) {
+            for (const char* e : kImages) if (compare_names(dot, e) == 0) return named_icon("image", size, t.color("app/violet", t.accent));
+            for (const char* e : kCode) if (compare_names(dot, e) == 0) return named_icon("code", size, t.color("app/green", t.accent));
+            for (const char* e : kPackages) if (compare_names(dot, e) == 0) return named_icon("package", size, t.color("app/violet", t.accent));
+        }
+        return named_icon(text_like(name) ? "file-text" : "file", size, strong);
+    }
     case ResultKind::Command:
-    case ResultKind::RunInTerminal: return gIcons.terminal;
-    case ResultKind::SearchFiles: return gIcons.folderAccent;
-    default: return gIcons.file;
+    case ResultKind::RunInTerminal: return named_icon("terminal", size, t.color("app/green", t.accent));
+    case ResultKind::SearchFiles: return named_icon("search", size, strong);
     }
+    return named_icon("app", size, strong);
+}
+
+// The best match's button `i`: primary (the accent) or secondary (raised).
+void draw_action_button(ui::Canvas& canvas, const Rect& r, const char* label, bool primary, bool hover, bool focused) {
+    const ui::Theme& t = ui::theme();
+    if (primary) {
+        canvas.fill_rounded(r, t.radius, hover ? t.accentHover : t.accent);
+    } else {
+        canvas.fill_rounded(r, t.radius, hover ? t.controlHover : t.subtle);
+        canvas.frame(r, t.border, 1, t.radius);
+    }
+    canvas.text(r, label, t.fontMedium(), primary ? t.accentText : t.color("text/primary", t.text),
+                ui::AlignCenter | ui::AlignMiddle);
+    if (focused) focus_ring(canvas, r, t.radius);
 }
 
 void draw_search(ui::Canvas& canvas, const Rect& c) {
     const ui::Theme& t = ui::theme();
     if (gResultCount == 0) return;
-    const bool nothing = gResults[0].kind == ResultKind::SearchFiles;
-    if (nothing) {
-        char line[200] = "Nothing matches \xE2\x80\x9C";
-        append(line, sizeof(line), gQuery);
-        append(line, sizeof(line), "\xE2\x80\x9D.");
-        canvas.text({ c.x + 24, c.y + 84, 260, 24 }, line, t.fontMedium(), t.text, ui::AlignLeft | ui::AlignMiddle);
-    }
+    const ui::Color ink = t.color("text/primary", t.text);
+    const ui::Color strong = t.color("text/strong", t.text);
     for (int i = 0; i < gResultCount; ++i) {
         const Result& r = gResults[i];
         const Rect row = result_rect(c, i);
-        const char* g = group_of(i);
-        if (!nothing && g[0] && (i == 0 || std::strcmp(g, group_of(i - 1)) != 0)) {
-            canvas.text({ c.x + 24, row.y - 20, 240, 16 }, g, t.fontLabel(), t.textDim, ui::AlignLeft | ui::AlignMiddle);
-        }
-        const bool selected = i == gSelected;
-        if (selected) {
-            canvas.fill_rounded(row, t.radius, t.selection);
-            canvas.fill_rounded({ row.x, row.y + (row.height - 16) / 2, 3, 16 }, 2, t.selectionMarker);
-        } else if (gHover == HitResult + i) {
-            canvas.fill_rounded(row, t.radius, t.controlHover);
-        }
         char title[200], sub[200];
         result_texts(r, title, sizeof(title), sub, sizeof(sub));
-        const ui::Image& image = result_icon(r, false);
-        if (i == 0 && !nothing) {
-            const Rect tile = { row.x + 12, row.y + 10, 44, 44 };
-            canvas.fill_rounded(tile, 10, r.kind == ResultKind::App ? t.window : t.subtle);
-            draw_centered(canvas, image, tile);
-            draw_highlighted(canvas, { row.x + 68, row.y + 12, row.width - 76, 20 }, title,
-                             r.kind == ResultKind::Command ? -1 : r.matchAt, r.matchLength, t.font(), t.fontTitle(), t.text);
-            canvas.text({ row.x + 68, row.y + 34, row.width - 76, 16 }, sub, t.fontSmall(), t.textDim,
-                        ui::AlignLeft | ui::AlignMiddle);
-        } else {
-            draw_centered(canvas, image, { row.x + 12, row.y + 14, 20, 20 });
-            draw_highlighted(canvas, { row.x + 44, row.y + 5, row.width - 52, 20 }, title,
-                             (r.kind == ResultKind::App || r.kind == ResultKind::File || r.kind == ResultKind::Folder) ? r.matchAt : -1,
-                             r.matchLength, t.font(), t.fontMedium(), t.text);
-            canvas.text({ row.x + 44, row.y + 25, row.width - 52, 16 }, sub, t.fontSmall(), t.textDim,
+        if (i == 0) {
+            // The best match: the selection's card, the icon on a white 56 px
+            // tile, "Best match", the name (SemiBold 18) over what it is, its
+            // two first actions.
+            const bool selected = gSelected == 0;
+            canvas.fill_rounded(row, 12, selected ? t.selection : gHover == HitResult ? t.controlHover : t.subtle);
+            const Rect tile = { row.x + 16, row.y + 18, 56, 56 };
+            canvas.fill_rounded(tile, 14, t.color("overlay/bg", t.window));
+            draw_centered(canvas, result_icon(r, true), tile);
+            const bool command = r.kind == ResultKind::Command;
+            canvas.text({ row.x + 88, row.y + 16, 300, 16 }, command ? "Command" : "Best match", t.fontSmallMedium(),
+                        t.color("accent/soft-text", t.accent), ui::AlignLeft | ui::AlignMiddle);
+            canvas.text({ row.x + 88, row.y + 34, 310, 24 }, title, semi18_font(), ink, ui::AlignLeft | ui::AlignMiddle,
+                        -0.27f);
+            canvas.text({ row.x + 88, row.y + 60, 310, 16 }, sub, t.fontSmall(), t.textDim, ui::AlignLeft | ui::AlignMiddle);
+            const int n = action_count(r) < 2 ? action_count(r) : 2;
+            for (int k = 0; k < n; ++k) {
+                draw_action_button(canvas, action_rect(c, k), action_label(r, action_at(r, k)), k == 0,
+                                   gHover == HitAction + k, selected && gInActions && gAction == k);
+            }
+            continue;
+        }
+        const int hy = heading_y(i);
+        if (hy >= 0) {
+            canvas.text({ c.x + kInset, c.y + hy, 240, 16 }, group_of(i), t.fontLabel(), t.textDim,
                         ui::AlignLeft | ui::AlignMiddle);
         }
-    }
-
-    // The preview of the selected result and its actions.
-    canvas.fill({ c.x + 292, c.y + 84, 1, c.height - 64 - 84 - 24 }, t.divider);
-    const Result& r = gResults[gSelected];
-    char title[200], sub[200];
-    result_texts(r, title, sizeof(title), sub, sizeof(sub));
-    const Rect pane = { c.x + 293, c.y + 84, c.width - 293, c.height - 84 - 64 };
-    const Rect tile = { pane.x + (pane.width - 72) / 2, c.y + 108, 72, 72 };
-    canvas.fill_rounded(tile, 16, r.kind == ResultKind::App ? t.accentSoft : t.subtle);
-    draw_centered(canvas, result_icon(r, true), tile);
-    canvas.text({ pane.x + 16, c.y + 190, pane.width - 32, 28 }, title, t.fontHeading(), t.text,
-                ui::AlignCenter | ui::AlignMiddle);
-    char kind[260] = {};
-    if (r.kind == ResultKind::App) {
-        copy(kind, sizeof(kind), "App \xC2\xB7 ");
-        append(kind, sizeof(kind), gApps[r.app].dir);
-    } else if (r.kind == ResultKind::File || r.kind == ResultKind::Folder) {
-        copy(kind, sizeof(kind), r.kind == ResultKind::Folder ? "Folder \xC2\xB7 " : "File \xC2\xB7 ");
-        append(kind, sizeof(kind), sub);
-    } else {
-        copy(kind, sizeof(kind), sub);
-    }
-    canvas.text({ pane.x + 16, c.y + 220, pane.width - 32, 18 }, kind, t.fontSmall(), t.textDim,
-                ui::AlignCenter | ui::AlignMiddle);
-    canvas.fill({ pane.x + 24, c.y + 256, pane.width - 48, 1 }, t.divider);
-    for (int i = 0; i < action_count(r); ++i) {
-        const Rect a = action_rect(c, i);
-        const Action action = action_at(r, i);
-        const bool selected = gInActions && gAction == i;
-        if (selected || gHover == HitAction + i) canvas.fill_rounded(a, t.rowRadius, t.subtle);
-        const ui::Image& image = action == Action::Open ? gIcons.external
-                                 : action == Action::OpenLocation ? gIcons.folder
-                                 : action == Action::CopyPath ? gIcons.copy
-                                 : gIcons.external;
-        draw_centered(canvas, image, { a.x + 8, a.y + 8, 20, 20 });
-        canvas.text({ a.x + 36, a.y, a.width - 44, a.height }, action_label(r, action), t.font(), t.text,
+        // A row: its icon on a 28 px raised tile, the name over the detail,
+        // when (files) on the right; the selection under the selected one.
+        const bool selected = i == gSelected;
+        if (selected) canvas.fill_rounded(row, t.radius, t.selection);
+        else if (gHover == HitResult + i) canvas.fill_rounded(row, t.radius, t.subtle);
+        const Rect tile = { row.x + 8, row.y + 8, 28, 28 };
+        canvas.fill_rounded(tile, 6, t.subtle);
+        draw_centered(canvas, result_icon(r, false), tile);
+        int right = row.right() - 8;
+        if (selected && gInActions) {
+            for (int k = 0; k < action_count(r); ++k) {
+                const Rect a = action_rect(c, k);
+                if (a.x < right) right = a.x;
+                draw_action_button(canvas, a, action_label(r, action_at(r, k)), false, gHover == HitAction + k,
+                                   gAction == k);
+            }
+            right -= 8;
+        } else if (r.kind == ResultKind::File || r.kind == ResultKind::Folder) {
+            char when[16];
+            recent_when(gFiles[r.file].path, when, sizeof(when));
+            if (when[0]) {
+                canvas.text({ row.right() - 8 - 120, row.y + 14, 120, 16 }, when, mono_small(), t.textDim,
+                            ui::AlignRight | ui::AlignMiddle);
+                right -= mono_small().width(when) + 12;
+            }
+        }
+        canvas.text({ row.x + 48, row.y + 4, right - row.x - 48, 20 }, title, t.font(), ink, ui::AlignLeft | ui::AlignMiddle);
+        canvas.text({ row.x + 48, row.y + 24, right - row.x - 48, 16 }, sub, t.fontSmall(), t.textDim,
                     ui::AlignLeft | ui::AlignMiddle);
-        if (selected) focus_ring(canvas, a, t.rowRadius);
+        (void)strong;
+    }
+}
+
+// The search view's footer (Figma 04): the keys, each a cap (JetBrains Mono
+// 11) with what it does (Regular 12) beside it.
+void draw_key_hints(ui::Canvas& canvas, const Rect& c) {
+    const ui::Theme& t = ui::theme();
+    const Rect f = { c.x + 1, c.bottom() - 1 - 45, c.width - 2, 45 };
+    const ui::Color chrome = t.color("bg/chrome", t.canvas);
+    canvas.fill_rounded(f, t.windowRadius - 1, chrome);
+    canvas.fill({ f.x, f.y, f.width, t.windowRadius }, chrome);
+    canvas.fill({ f.x, f.y, f.width, 1 }, t.color("overlay/border", t.border));
+    struct Hint { const char* key; const char* what; };
+    static const Hint kHints[] = { { "\xE2\x86\x91 \xE2\x86\x93", "Move" }, { "Enter", "Open" }, { "Tab", "Actions" },
+                                   { "Ctrl K", "Run a command" } };
+    int x = f.x + 20;
+    for (const Hint& h : kHints) {
+        const int capW = mono_small().width(h.key) + 14;
+        const Rect cap = { x, f.y + 13, capW, 20 };
+        canvas.fill_rounded(cap, 4, t.subtle);
+        canvas.frame(cap, t.border, 1, 4);
+        canvas.text(cap, h.key, mono_small(), t.color("text/strong", t.text), ui::AlignCenter | ui::AlignMiddle);
+        const int w = t.fontSmall().width(h.what);
+        canvas.text({ cap.right() + 6, cap.y + 2, w + 4, 16 }, h.what, t.fontSmall(), t.textDim, ui::AlignLeft | ui::AlignMiddle);
+        x = cap.right() + 6 + w + 16;
     }
 }
 
@@ -2062,7 +2306,8 @@ void draw_start_menu(ui::Canvas& canvas, const TaskbarLayout& layout, std::uint3
     else if (gView == View::AllApps) draw_all_apps(canvas, c);
     else draw_search(canvas, c);
     if (gFocus == Focus::Search && gFocusVisible && gView == View::Main) focus_ring(canvas, search_box(c), t.radius);
-    draw_footer(canvas, c);
+    if (gView == View::Search) draw_key_hints(canvas, c);
+    else draw_footer(canvas, c);
     canvas.frame(c, t.color("overlay/border", t.border), 1, t.windowRadius);
     if (gPowerOpen) {
         const char* const labels[] = { "Sign out", "Restart", "Shut down" };

@@ -228,6 +228,7 @@ struct SearchEntry {
     const char* page;
     const char* words;
     const char* icon;
+    const char* path;   // "Settings > Apps > Defaults" (the launcher's results)
 };
 const SearchEntry* search_entries(int* count);
 
