@@ -1308,7 +1308,7 @@ std::Handle gTickQueue = fail;
 void tick_loop(void*) {
     for (;;) {
         std::sleep(1000);
-        if (greeter_active() && gTickQueue != fail) {
+        if ((greeter_active() || overlays_ticking()) && gTickQueue != fail) {
             std::IPCMessage wake = {};
             std::queue_send(gTickQueue, &wake, false);
         }

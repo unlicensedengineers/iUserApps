@@ -98,6 +98,7 @@ void set_master(std::uint32_t volume, std::uint32_t mute) {
 }
 
 void step(int delta) {
+    volume_overlay_show();
     const SoundState s = sound_state();
     if (!s.available) {
         return;
@@ -109,6 +110,7 @@ void step(int delta) {
 }
 
 void toggle_mute() {
+    volume_overlay_show();
     const SoundState s = sound_state();
     if (s.available) {
         set_master(IA_KEEP, s.muted ? 0u : 1u);

@@ -239,6 +239,7 @@ private:
         }
 
         drainMessages(&fullSceneDirty, &windowDirty);
+        overlays_update(&fullSceneDirty);
         const std::uint64_t networkKey = (gNetworkOnline ? 1u : 0u) | (gNetworkLinkUp ? 2u : 0u) |
                                          (gNetworkPresent ? 4u : 0u) | (static_cast<std::uint64_t>(gNetworkAddress) << 8);
         if (networkKey != shownNetworkKey) {

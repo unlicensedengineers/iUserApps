@@ -594,6 +594,10 @@ static void draw_scene(ui::Canvas& canvas, const std::WindowInfo* windows, std::
     }
     // "Allow X to see your screen?", over everything.
     draw_capture_recording_bar(canvas);
+    {
+        const TaskbarLayout bar = taskbar_layout(w, h, windows, windowCount);
+        draw_overlays(canvas, bar.bar.height > 0 ? bar.bar.y : static_cast<int>(h));
+    }
     draw_power_dialog(canvas, w, h);
     draw_capture_prompt(canvas, w, h);
     add_elapsed(redrawStart, &gTiming.sceneRedrawMs);

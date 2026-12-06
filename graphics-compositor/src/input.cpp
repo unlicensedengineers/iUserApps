@@ -294,6 +294,12 @@ bool handle_pointer_event(const std::Event& event, const std::WindowInfo* window
         }
     }
 
+    // A notification's banner: its buttons, or a press on it.
+    if (!(previousButtons & 0x1u) && (event.pointer.buttons & 0x1u) &&
+        overlays_press(event.pointer.x, event.pointer.y, static_cast<int>(screenWidth))) {
+        if (windowDirty) *windowDirty = { 0, 0, 1 << 15, 1 << 15 };
+        return false;
+    }
     // The desktop's icons and menus: a press on the wallpaper (no window,
     // not the bar) or anything while a menu is open; moves over a menu.
     if (!drag->moving && !drag->resizing) {

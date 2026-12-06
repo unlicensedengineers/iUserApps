@@ -519,6 +519,12 @@ const ui::Font& semi18_font();
 bool load_line_icon(ui::Image* image, const char* name, int size, ui::Color color);
 // The same, loaded once (a small cache by name, size and colour).
 const ui::Image& named_line_icon(const char* name, int size, ui::Color color);
+// Overlays (overlay.cpp; Figma 11): the volume pill, notification banners.
+void volume_overlay_show();
+bool overlays_ticking();
+void overlays_update(bool* dirty);
+bool overlays_press(int x, int y, int screenW);
+void draw_overlays(ui::Canvas& canvas, int barY);
 // The desktop's icons and context menus (desktop.cpp; Figma 09).
 bool desktop_menu_open();
 void desktop_icons_changed();
