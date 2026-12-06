@@ -570,6 +570,11 @@ private:
             *fullSceneDirty = true;
             return;
         }
+        // Alt+Tab, and every key while the switcher is up.
+        if (switcher_key(event, windowSnapshot, windowSnapshotCount)) {
+            *fullSceneDirty = true;
+            return;
+        }
         {
             // "Allow X to see your screen?" takes every key while it is up;
             // the sharing popup takes Escape.

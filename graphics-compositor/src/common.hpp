@@ -476,6 +476,11 @@ void load_display_settings();
 // The power dialog (Figma "10 Power dialog"): lock, sign out, sleep,
 // restart, shut down over the dimmed desktop.
 void power_dialog_open();
+// The window switcher (switcher.cpp; Figma 07): Alt+Tab.
+bool switcher_open();
+bool switcher_key(const std::Event& event, const std::WindowInfo* windows, std::uint64_t count);
+void draw_switcher(ui::Canvas& canvas, const std::WindowInfo* windows, std::uint64_t count, struct SurfaceCacheEntry* cache,
+                   const struct TaskbarAssets* assets);
 // The notification centre and calendar (notify.cpp; Figma 06): the clock or
 // the bell opens it.
 bool notify_center_open();
