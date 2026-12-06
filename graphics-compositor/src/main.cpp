@@ -565,6 +565,11 @@ private:
                 return;
             }
         }
+        // The power dialog takes every key while it is up.
+        if (power_dialog_key(event)) {
+            *fullSceneDirty = true;
+            return;
+        }
         {
             // "Allow X to see your screen?" takes every key while it is up;
             // the sharing popup takes Escape.
@@ -625,6 +630,16 @@ private:
             } else if (previousCursor.x != cursor.x || previousCursor.y != cursor.y) {
                 backend->presentCursorMove(*sceneBuffer, previousCursor, cursor, cursorImage);
             }
+            return;
+        }
+        // The power dialog: the pointer is its own while it is up.
+        if (power_dialog_active()) {
+            const CursorState previousCursor = cursor;
+            move_cursor(framebuffer, &cursor, event.pointer.x, event.pointer.y);
+            power_dialog_pointer(event, pointerButtons);
+            pointerButtons = event.pointer.buttons;
+            *fullSceneDirty = true;
+            (void)previousCursor;
             return;
         }
         // Selecting a screenshot's area: the pointer is the selection's alone.

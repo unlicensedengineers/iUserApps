@@ -576,6 +576,7 @@ static void draw_scene(ui::Canvas& canvas, const std::WindowInfo* windows, std::
     }
     // "Allow X to see your screen?", over everything.
     draw_capture_recording_bar(canvas);
+    draw_power_dialog(canvas, w, h);
     draw_capture_prompt(canvas, w, h);
     add_elapsed(redrawStart, &gTiming.sceneRedrawMs);
 }
@@ -584,6 +585,7 @@ void redraw_scene(ui::Canvas& canvas, const std::WindowInfo* windows, std::uint6
                   SurfaceCacheEntry* cache, const DesktopBackground* background,
                   const TaskbarAssets* taskbar, const WindowControlAssets* controls) {
     draw_scene(canvas, windows, windowCount, cache, background, taskbar, controls);
+    apply_display_filter(canvas);
 }
 
 void redraw_scene_rect(ui::Canvas& canvas, const std::WindowInfo* windows, std::uint64_t windowCount,
@@ -594,4 +596,5 @@ void redraw_scene_rect(ui::Canvas& canvas, const std::WindowInfo* windows, std::
         return;
     }
     draw_scene(clipped, windows, windowCount, cache, background, taskbar, controls);
+    apply_display_filter(clipped);
 }

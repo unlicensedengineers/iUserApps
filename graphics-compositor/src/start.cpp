@@ -1161,8 +1161,9 @@ void activate(int hit, const Rect& c) {
     } else if (hit == HitMore) {
         open_in_files(home_dir());
     } else if (hit == HitPower) {
-        gPowerOpen = !gPowerOpen;
-        gAccountOpen = false;
+        // The power dialog (Figma 10), over the desktop.
+        close_menu();
+        power_dialog_open();
     } else if (hit == HitAccount) {
         gAccountOpen = !gAccountOpen;
         gPowerOpen = false;

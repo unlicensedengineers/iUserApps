@@ -82,6 +82,8 @@ constexpr int kTooltipHeight = 26;
 // installed is left out.
 enum PinnedSlotId { SlotFiles, SlotTerminal, SlotBrowser, SlotStore, SlotMusic, SlotSettings };
 constexpr int kPinnedCount = 6;
+// Quick settings' tiles, in the design's order.
+enum QuickTile { TileNetwork, TileBluetooth, TileDnd, TileNightLight, TileAirplane, TileBatterySaver, kQuickTiles };
 constexpr int kMaxTiles = 16;
 constexpr int kBarBlurRadius = 10;
 constexpr char kNotchBoldFontPath[] = INSTANTOS_FONTS_DIR "StackSansNotch-Bold.ttf";
@@ -217,6 +219,11 @@ struct TaskbarAssets {
     IconPair volumeHigh;
     IconPair battery;
     ui::Image bell;               // notifications, 16 px
+    // Quick settings: the tiles' 18 px icons on (on the accent) and off, the
+    // split tiles' chevron, the sliders' and footer's 16 px icons.
+    ui::Image qsOn[kQuickTiles];
+    ui::Image qsOff[kQuickTiles];
+    ui::Image qsChevronOn, qsChevron, qsSun, qsVolume[3], qsBattery, qsEdit, qsSettings, qsPower;
     // The tray popup at 16 px: the mute button [0 muted, 1 low, 2 high],
     // the outputs' kinds, the picker's and rows' chevrons, the chosen
     // output's check, the network row's icon.
@@ -445,22 +452,38 @@ void user_key(char* out, std::size_t size, const char* key);
 // Starts a program as the signed-in account (argv[0] is the program).
 bool spawn_in_session(const char* program, const char* const* argv);
 
-// Whether the sound popup is open.
+// Whether Quick settings (the tray's status button's panel) is open.
 extern bool gSoundPopup;
+// Quick settings (Figma "05 Quick settings"): six tiles in two columns,
+// the brightness and volume sliders, the media card while something plays,
+// the footer.
 struct SoundPopupLayout {
     Rect card;
-    Rect title;
-    Rect picker;    // the output picker, grown around its list while open
-    int rows;       // the list's rows (Auto, then each device) while open
-    Rect mute;      // the mute button
-    Rect track;     // the slider's track
-    Rect slider;    // where a press moves the slider
-    Rect percent;
-    Rect network;   // the network row (opens Settings)
+    Rect tiles[kQuickTiles];
+    Rect tileMore[kQuickTiles];   // the split tiles' chevron strip (empty for the others)
+    Rect brightButton, brightTrack, brightSlider, brightValue;
+    Rect muteButton, track, slider, percent, volumeMore;
+    Rect media;                   // empty while nothing plays
+    Rect footer, edit, settings, power;
 };
-// The picker's row `i` (0 = Auto) and its "More sound settings" line.
-Rect sound_picker_row(const SoundPopupLayout& popup, int i);
-Rect sound_picker_more(const SoundPopupLayout& popup);
+// Night light and brightness (Quick settings), applied to the scene as it is
+// drawn (apply_display_filter).
+extern bool gNightLight;
+extern int gBrightness;           // percent, 30..100
+void apply_display_filter(ui::Canvas& canvas);
+void load_display_settings();
+// The power dialog (Figma "10 Power dialog"): lock, sign out, sleep,
+// restart, shut down over the dimmed desktop.
+void power_dialog_open();
+bool power_dialog_active();
+bool power_dialog_key(const std::Event& event);
+bool power_dialog_pointer(const std::Event& event, std::uint16_t previousButtons);
+Rect power_dialog_rect(std::uint32_t width, std::uint32_t height);
+void draw_power_dialog(ui::Canvas& canvas, std::uint32_t width, std::uint32_t height);
+// Inter SemiBold at 18 px em: dialog titles.
+const ui::Font& semi18_font();
+// A line icon of /System/Assets/icons, `size` px, tinted.
+bool load_line_icon(ui::Image* image, const char* name, int size, ui::Color color);
 SoundPopupLayout sound_popup_layout(const TaskbarLayout& layout);
 // The popup's part of a pointer event: the icon (opens/closes it), the
 // wheel over the icon or popup, presses and drags in it, a press outside

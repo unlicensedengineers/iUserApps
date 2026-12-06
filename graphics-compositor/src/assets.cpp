@@ -133,7 +133,7 @@ static bool load_icon(ui::Image* icon, const char* path, int size, const char* n
 
 
 // A /System/Assets/icons line icon at `size`, in `color`.
-static bool load_line_icon(ui::Image* image, const char* name, int size, ui::Color color) {
+bool load_line_icon(ui::Image* image, const char* name, int size, ui::Color color) {
     char path[96] = {};
     std::size_t length = 0;
     const char* const parts[3] = { kIconDirectory, name, ".svg" };
@@ -190,6 +190,16 @@ const ui::Font& semi13_font() {
     return font.valid() ? font : ui::theme().fontTitle();
 }
 
+const ui::Font& semi18_font() {
+    static ui::Font font;
+    static bool tried = false;
+    if (!tried) {
+        tried = true;
+        font.load_em(INSTANTOS_FONTS_DIR "Inter-SemiBold.ttf", 18.0f);
+    }
+    return font.valid() ? font : ui::theme().fontHeading();
+}
+
 const ui::Font& mono12() {
     static ui::Font font;
     static bool tried = false;
@@ -239,6 +249,24 @@ bool TaskbarAssets::load() {
     ok = volumeHigh.load("volume-2", kTrayIconSize) && ok;
     ok = battery.load("battery", kTrayIconSize) && ok;
     ok = load_line_icon(&bell, "bell", 16, t.color("text/strong", t.text)) && ok;
+    {
+        const ui::Color strong = t.color("text/strong", t.text);
+        static const char* const kTileIcons[kQuickTiles] = { "network", "bluetooth", "bell-off", "moon", "plane", "zap" };
+        for (int i = 0; i < kQuickTiles; ++i) {
+            ok = load_line_icon(&qsOn[i], kTileIcons[i], 18, t.accentText) && ok;
+            ok = load_line_icon(&qsOff[i], kTileIcons[i], 18, strong) && ok;
+        }
+        ok = load_line_icon(&qsChevronOn, "chevron-right", 16, t.accentText) && ok;
+        ok = load_line_icon(&qsChevron, "chevron-right", 16, strong) && ok;
+        ok = load_line_icon(&qsSun, "sun", 16, strong) && ok;
+        ok = load_line_icon(&qsVolume[0], "volume-x", 16, strong) && ok;
+        ok = load_line_icon(&qsVolume[1], "volume-1", 16, strong) && ok;
+        ok = load_line_icon(&qsVolume[2], "volume", 16, strong) && ok;
+        ok = load_line_icon(&qsBattery, "battery", 16, strong) && ok;
+        ok = load_line_icon(&qsEdit, "pencil", 16, strong) && ok;
+        ok = load_line_icon(&qsSettings, "settings", 16, strong) && ok;
+        ok = load_line_icon(&qsPower, "power", 16, strong) && ok;
+    }
     ok = load_line_icon(&soundButton[0], "volume-x", 16, t.text) && ok;
     ok = load_line_icon(&soundButton[1], "volume-1", 16, t.text) && ok;
     ok = load_line_icon(&soundButton[2], "volume-2", 16, t.text) && ok;

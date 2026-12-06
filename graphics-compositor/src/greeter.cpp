@@ -280,6 +280,7 @@ void sign_in(const ac_account& account) {
     gWaitUntil = 0;
     gError[0] = '\0';
     gWallpaperChanged = true;
+    load_display_settings();
     write_str("[greeter] signed in ");
     write_str(account.name);
     write_str("\n");
