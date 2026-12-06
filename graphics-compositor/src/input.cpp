@@ -290,7 +290,9 @@ bool handle_pointer_event(const std::Event& event, const std::WindowInfo* window
 
         const std::WindowInfo* window = top_window_at(windows, windowCount, event.pointer.x, event.pointer.y);
         if (window) {
-            std::compositor_focus_window(window->id);
+            if (!is_popup(*window)) {   // a popup leaves the keys with its owner's window
+                std::compositor_focus_window(window->id);
+            }
             fullRedraw = true;
 
             if (pointer_on_close(*window, event.pointer.x, event.pointer.y)) {

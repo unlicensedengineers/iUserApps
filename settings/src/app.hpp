@@ -78,6 +78,7 @@ public:
     void build_colors();
     void build_start();
     void build_visual_effects();
+    void build_screen_capture();
     void build_apps();
     void build_your_info();
     void build_signin();

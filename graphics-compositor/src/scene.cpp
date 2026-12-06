@@ -1,4 +1,5 @@
 #include "common.hpp"
+#include "capture.hpp"
 
 int gTaskbarHover = -1;
 
@@ -149,7 +150,7 @@ int pinned_slot_of(const char* title) {
 }
 
 bool is_open(const std::WindowInfo& window) {
-    return (window.state & std::WindowStateClosed) == 0 && session_owns(window);
+    return (window.state & std::WindowStateClosed) == 0 && !is_popup(window) && session_owns(window);
 }
 
 bool is_active(const std::WindowInfo& window) {
@@ -403,6 +404,7 @@ void draw_taskbar(ui::Canvas& canvas, const std::WindowInfo* windows, std::uint6
                                                 button.y + (button.height - kTrayIconSize) / 2 });
             }
         };
+        draw_capture_tray(canvas, layout);
         tray(layout.network, gNetworkOnline ? assets->network : assets->networkOff);
         if (const IconPair* sound = sound_tray_icon(assets, sound_state())) {
             tray(layout.sound, *sound);
@@ -434,6 +436,7 @@ void draw_taskbar(ui::Canvas& canvas, const std::WindowInfo* windows, std::uint6
             draw_sound_popup(canvas, layout, assets);
         }
     }
+    draw_capture_popup(canvas, layout);
 }
 
 // Everything the canvas's clip covers: wallpaper, the windows that reach
@@ -523,6 +526,9 @@ static void draw_scene(ui::Canvas& canvas, const std::WindowInfo* windows, std::
             draw_ghost_picture(canvas, ghost.rect, ghost.radius, ghost.pixels, ghost.motion);
         }
     }
+    // "Allow X to see your screen?", over everything.
+    draw_capture_recording_bar(canvas);
+    draw_capture_prompt(canvas, w, h);
     add_elapsed(redrawStart, &gTiming.sceneRedrawMs);
 }
 

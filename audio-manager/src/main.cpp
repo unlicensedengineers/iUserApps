@@ -115,6 +115,7 @@ struct Stream {
     float gain;                  // volume, 0 when muted
     double sourcePos;            // resampling: the source frame the next output frame starts at
     bool playing;                // has had data since it opened (for underrun counting)
+    bool monitor;                // a loopback: audio-manager writes the mix into it
 };
 
 Stream g_streams[kMaxStreams];
@@ -162,7 +163,7 @@ Device g_device;
 
 std::uint32_t streamCount() {
     std::uint32_t n = 0;
-    for (const Stream& s : g_streams) n += s.used ? 1 : 0;
+    for (const Stream& s : g_streams) n += s.used && !s.monitor ? 1 : 0;
     return n;
 }
 
@@ -425,14 +426,43 @@ std::int16_t toSample(float v) {
     return static_cast<std::int16_t>(v >= 0.0f ? v + 0.5f : v - 0.5f);
 }
 
+// The mix before the master volume (what the programs play, whatever the
+// volume or mute) into every loopback (IA_OP_OPEN_MONITOR: 48 kHz stereo
+// float). A reader that falls a whole ring behind loses the period; it is
+// counted in the ring's underruns.
+void feedMonitors(std::uint32_t frames) {
+    if (g_device.rate != IA_DEVICE_RATE) return;
+    for (Stream& s : g_streams) {
+        if (!s.used || !s.monitor) continue;
+        ia_ring* ring = s.ring;
+        const std::uint64_t at = ring->write_pos;
+        if (at - __atomic_load_n(&ring->read_pos, __ATOMIC_ACQUIRE) + frames > ring->capacity) {
+            ring->underruns = ring->underruns + 1;
+            continue;
+        }
+        float* data = reinterpret_cast<float*>(s.data);
+        for (std::uint32_t k = 0; k < frames; ++k) {
+            const std::uint64_t i = (at + k) % ring->capacity;
+            for (int c = 0; c < 2; ++c) {
+                float v = g_acc[2 * k + c];
+                data[2 * i + c] = v > 1.0f ? 1.0f : v < -1.0f ? -1.0f : v;
+            }
+        }
+        __atomic_store_n(&ring->write_pos, at + frames, __ATOMIC_RELEASE);
+        __atomic_add_fetch(&ring->read_seq, 1, __ATOMIC_RELEASE);
+        std::futex_wake(&ring->read_seq, 1);
+    }
+}
+
 // One period in the device's format (mono: the average of left and right;
 // more than two channels: left and right, the rest silent).
 void mixPeriod(std::int16_t* out) {
     const std::uint32_t frames = g_device.periodFrames;
     for (std::uint32_t i = 0; i < frames * 2; ++i) g_acc[i] = 0.0f;
     for (Stream& s : g_streams) {
-        if (s.used) mixStream(s, g_acc, frames, g_device.rate);
+        if (s.used && !s.monitor) mixStream(s, g_acc, frames, g_device.rate);
     }
+    feedMonitors(frames);
     const std::uint32_t channels = g_device.channels;
     for (std::uint32_t k = 0; k < frames; ++k) {
         std::int16_t* frame = out + k * channels;
@@ -565,7 +595,8 @@ void openStream(const ia_request& request, std::uint32_t senderPid, ia_reply& re
         reply.status = IA_ERR_BUSY;
         return;
     }
-    const int opened = openDevice();
+    const bool monitor = request.op == IA_OP_OPEN_MONITOR;
+    const int opened = monitor ? IA_OK : openDevice();   // a loopback alone keeps no device open
     if (opened != IA_OK) {
         reply.status = opened;
         return;
@@ -605,11 +636,12 @@ void openStream(const ia_request& request, std::uint32_t senderPid, ia_reply& re
     slot->ring = ring;
     slot->data = static_cast<std::uint8_t*>(mapped) + IA_RING_DATA_OFFSET;
     slot->gain = 1.0f;
+    slot->monitor = monitor;
     reply.status = IA_OK;
     reply.stream = slot->id;
     reply.ring_handle = granted;
     reply.ring_bytes = static_cast<std::uint32_t>(bytes);
-    log().s("stream ").d(slot->id).s(" of ").d(slot->tgid).s(": ").d(request.rate).s(" Hz, ").d(request.channels)
+    log().s(monitor ? "loopback " : "stream ").d(slot->id).s(" of ").d(slot->tgid).s(": ").d(request.rate).s(" Hz, ").d(request.channels)
         .s(request.format == IA_FORMAT_F32 ? " ch f32, " : " ch s16, ").d(frames).s(" frames").end();
     __atomic_add_fetch(&g_wake, 1, __ATOMIC_RELEASE);
     std::futex_wake(&g_wake, 1);
@@ -635,6 +667,15 @@ void handleRequest(const std::IPCMessage& message, ia_reply& reply) {
     case IA_OP_OPEN:
         openStream(request, message.senderPID, reply);
         break;
+    case IA_OP_OPEN_MONITOR: {
+        ia_request loop = request;
+        loop.rate = IA_DEVICE_RATE;
+        loop.channels = 2;
+        loop.format = IA_FORMAT_F32;
+        loop.frames = request.frames ? request.frames : IA_DEVICE_RATE;   // 1 s
+        openStream(loop, message.senderPID, reply);
+        break;
+    }
     case IA_OP_CLOSE: {
         Stream* s = findStream(request.stream);
         if (s) {

@@ -504,7 +504,12 @@ void route_pointer_to_window(const std::Event& event, const std::WindowInfo* win
 const std::WindowInfo* window_by_id(const std::WindowInfo* windows, std::uint64_t count, std::uint64_t id);
 // A window the compositor put over the whole screen (WindowStateFullscreen):
 // its content at the screen's origin, no frame, shadow or title bar.
+// Drawn without a frame: fullscreen, or a popup.
 bool is_fullscreen(const std::WindowInfo& window);
+// A popup (WindowFlagPopup): a program's menu, drop-down or tooltip. No frame,
+// no tile, never focused, over every ordinary window; fetch_windows lists them
+// last, at their content's position.
+bool is_popup(const std::WindowInfo& window);
 // The topmost visible window is fullscreen: the taskbar hides.
 bool fullscreen_on_top(const std::WindowInfo* windows, std::uint64_t count);
 Rect window_frame_rect(const std::WindowInfo& window);

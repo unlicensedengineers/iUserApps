@@ -37,10 +37,12 @@ enum {
     INSTANTOS_WSYS_WINDOW_EVENT_QUEUE = 52,
     INSTANTOS_WSYS_WINDOW_SET_TITLE = 53,
     INSTANTOS_WSYS_WINDOW_ATTACH_SURFACE = 54,
+    INSTANTOS_WSYS_WINDOW_CONTROL = 59,
     INSTANTOS_WSYS_QUEUE_RECEIVE = 62,
     INSTANTOS_WSYS_SERVICE_CONNECT = 66,
     INSTANTOS_WSYS_SURFACE_FROM_BUFFER = 158,
     INSTANTOS_WSYS_SURFACE_WAIT_IDLE = 159,
+    INSTANTOS_WSYS_WINDOW_SHARE = 192,
 };
 
 static inline long instantos_syscall(long number, long a1, long a2, long a3, long a4, long a5) {
@@ -136,13 +138,56 @@ struct instantos_window {
     uint64_t queue;    /* its event queue */
 };
 
+/* An ordinary window's frame (the compositor's): its content starts this far
+ * right of and below the x, y its Moved and Resized events give. */
+enum {
+    INSTANTOS_FRAME_LEFT = 1,
+    INSTANTOS_FRAME_TOP = 40,
+};
+
+/* instantos_window_create_flags' flags (WindowCreateFlags). A popup (menu,
+ * drop-down, tooltip) has no frame and no taskbar tile, is never focused,
+ * stays over the ordinary windows and starts hidden: its owner places it in
+ * screen coordinates and shows it (instantos_popup_place/show/hide). */
+enum {
+    INSTANTOS_WINDOW_POPUP = 1,
+};
+
+/* WindowControl actions a window's owner may ask for. */
+enum {
+    INSTANTOS_CONTROL_REQUEST_FULLSCREEN = 6,
+    INSTANTOS_CONTROL_REQUEST_WINDOWED = 7,
+    INSTANTOS_CONTROL_POPUP_PLACE = 10,
+    INSTANTOS_CONTROL_POPUP_SHOW = 11,
+    INSTANTOS_CONTROL_POPUP_HIDE = 12,
+    INSTANTOS_CONTROL_REQUEST_MINIMIZE = 13,
+};
+
+static inline long instantos_window_control(uint64_t window, long action) {
+    return instantos_syscall(INSTANTOS_WSYS_WINDOW_CONTROL, (long)window, action, 0, 0, 0);
+}
+
+static inline long instantos_popup_place(uint64_t window, int32_t x, int32_t y, int32_t width, int32_t height) {
+    const long xy = (long)(uint32_t)x | ((long)(uint32_t)y << 32);
+    return instantos_syscall(INSTANTOS_WSYS_WINDOW_CONTROL, (long)window, INSTANTOS_CONTROL_POPUP_PLACE, xy, width,
+                             height);
+}
+
+static inline int instantos_window_create_flags(struct instantos_window* out, int width, int height,
+                                                const char* title, uint32_t flags);
+
 /* A window of width x height, titled, focused. 0, or -1. */
 static inline int instantos_window_create(struct instantos_window* out, int width, int height, const char* title) {
+    return instantos_window_create_flags(out, width, height, title, 0);
+}
+
+static inline int instantos_window_create_flags(struct instantos_window* out, int width, int height,
+                                                const char* title, uint32_t flags) {
     long compositor = instantos_syscall(INSTANTOS_WSYS_SERVICE_CONNECT, (long)"graphics.compositor", 0, 0, 0, 0);
     if (instantos_failed(compositor)) {
         return -1;
     }
-    long window = instantos_syscall(INSTANTOS_WSYS_COMPOSITOR_CREATE_WINDOW, compositor, width, height, 0, 0);
+    long window = instantos_syscall(INSTANTOS_WSYS_COMPOSITOR_CREATE_WINDOW, compositor, width, height, flags, 0);
     instantos_syscall(INSTANTOS_WSYS_CLOSE, compositor, 0, 0, 0, 0);
     if (instantos_failed(window)) {
         return -1;
@@ -205,6 +250,20 @@ static inline long instantos_surface_wait_idle(long surface, uint64_t timeout_ms
 
 static inline void instantos_handle_close(long handle) {
     instantos_syscall(INSTANTOS_WSYS_CLOSE, handle, 0, 0, 0, 0);
+}
+
+/* Drawing into another process's window (WindowShare): its owner names it by
+ * its id (instantos_window_id of its handle); the owner's process, or one it
+ * started, opens a handle that attaches surfaces to it
+ * (instantos_window_open_for_drawing; close it with instantos_handle_close).
+ * The window goes when its owner closes it, whatever such handles remain.
+ * Both return a negative errno on failure. */
+static inline long instantos_window_id(uint64_t window) {
+    return instantos_syscall(INSTANTOS_WSYS_WINDOW_SHARE, 0, (long)window, 0, 0, 0);
+}
+
+static inline long instantos_window_open_for_drawing(uint64_t id) {
+    return instantos_syscall(INSTANTOS_WSYS_WINDOW_SHARE, 1, (long)id, 0, 0, 0);
 }
 
 #ifdef __cplusplus

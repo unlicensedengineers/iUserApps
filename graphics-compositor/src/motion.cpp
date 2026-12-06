@@ -267,6 +267,7 @@ void motion_track_windows(const std::WindowInfo* windows, std::uint64_t count, S
 
     for (std::uint64_t i = 0; i < count; ++i) {
         const std::WindowInfo& w = windows[i];
+        if (is_popup(w)) continue;   // menus and tooltips come and go at once
         const bool visible = is_window_visible(w);
         const bool contents = has_contents(w, cache);
         Track* t = find_track(w.id);

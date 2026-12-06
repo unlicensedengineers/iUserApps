@@ -25,6 +25,7 @@
 #ifdef INSTANTOS_COMPOSITOR_GL
 
 #include "backend.hpp"
+#include "capture.hpp"
 
 #include <dlfcn.h>
 #include <stdlib.h>
@@ -57,7 +58,7 @@ constexpr EGLint kFourccXrgb8888 = 0x34325258;   // 'XR24'
     X(glGenRenderbuffers) X(glBindRenderbuffer) X(glRenderbufferStorage) X(glCheckFramebufferStatus)            \
     X(glViewport) X(glClearColor) X(glClear) X(glEnable) X(glDisable) X(glBlendFunc) X(glVertexAttribPointer)   \
     X(glEnableVertexAttribArray) X(glDrawArrays) X(glFinish) X(glReadPixels) X(glGetError) X(glGetString)       \
-    X(glActiveTexture) X(glGenBuffers) X(glBindBuffer) X(glBufferData)
+    X(glActiveTexture) X(glGenBuffers) X(glBindBuffer) X(glBufferData) X(glScissor)
 #define EGL_FUNCTIONS(X)                                                                                        \
     X(eglGetDisplay) X(eglInitialize) X(eglBindAPI) X(eglChooseConfig) X(eglCreateContext) X(eglMakeCurrent)    \
     X(eglGetProcAddress) X(eglQueryString) X(eglGetError)
@@ -775,6 +776,7 @@ private:
         drawTaskbar(t);
         drawStartMenu(t);
         drawClipboardPopup(t);
+        drawCapture(t);
         drawBootFade();
         if (!capture) {
             drawCursor();
@@ -821,6 +823,49 @@ public:
     // A frame of the scene without the pointer drawn into a target of our own
     // and read back as BGRA (as the emulation's frames are).
     bool capture(std::uint32_t* out) {
+        if (!captureTarget()) {
+            return false;
+        }
+        p_glViewport(0, 0, width_, height_);
+        p_glUniform1i(u_.outBgra, 1);
+        drawFrame(true);
+        p_glFinish();
+        p_glPixelStorei(GL_PACK_ROW_LENGTH, 0);
+        p_glReadPixels(0, 0, width_, height_, GL_RGBA, GL_UNSIGNED_BYTE, out);
+        p_glUniform1i(u_.outBgra, readBack_ ? 1 : 0);
+        pending_ = true;   // the next pass draws the screen again
+        return true;
+    }
+
+    // A capture session's area: the same frame, but only the area drawn (the
+    // scissor keeps the GPU's work to it) and only it read back. It runs right
+    // after a pass drew the screen from the same state, so the screen needs
+    // no pass of its own afterwards.
+    bool captureArea(std::uint32_t* out, int x, int y, int w, int h) {
+        if (x < 0) { w += x; x = 0; }
+        if (y < 0) { h += y; y = 0; }
+        if (x + w > width_) w = width_ - x;
+        if (y + h > height_) h = height_ - y;
+        if (w <= 0 || h <= 0) {
+            return true;
+        }
+        if (!captureTarget()) {
+            return false;
+        }
+        p_glViewport(0, 0, width_, height_);
+        p_glUniform1i(u_.outBgra, 1);
+        p_glEnable(GL_SCISSOR_TEST);
+        p_glScissor(x, y, w, h);
+        drawFrame(true);
+        p_glDisable(GL_SCISSOR_TEST);
+        p_glPixelStorei(GL_PACK_ROW_LENGTH, width_);
+        p_glReadPixels(x, y, w, h, GL_RGBA, GL_UNSIGNED_BYTE, out + static_cast<std::size_t>(y) * width_ + x);
+        p_glPixelStorei(GL_PACK_ROW_LENGTH, 0);
+        p_glUniform1i(u_.outBgra, readBack_ ? 1 : 0);
+        return true;
+    }
+
+    bool captureTarget() {
         if (!windows_) {
             return false;
         }
@@ -838,14 +883,6 @@ public:
             }
         }
         p_glBindFramebuffer(GL_FRAMEBUFFER, captureFramebuffer_);
-        p_glViewport(0, 0, width_, height_);
-        p_glUniform1i(u_.outBgra, 1);
-        drawFrame(true);
-        p_glFinish();
-        p_glPixelStorei(GL_PACK_ROW_LENGTH, 0);
-        p_glReadPixels(0, 0, width_, height_, GL_RGBA, GL_UNSIGNED_BYTE, out);
-        p_glUniform1i(u_.outBgra, readBack_ ? 1 : 0);
-        pending_ = true;   // the next pass draws the screen again
         return true;
     }
 
@@ -966,6 +1003,7 @@ private:
             Fingerprint key;
             key.add(bar.x).add(bar.y).add(bar.width).add(bar.height).add(gTaskbarHover).add(gNetworkOnline ? 1 : 0);
             key.add(sound_generation()).add(gSoundPopup ? 1 : 0).add(start_menu_open() ? 1 : 0);
+            key.add(static_cast<std::int64_t>(capture_generation()));
             key.add(reinterpret_cast<std::intptr_t>(background_ ? background_->barBlur : nullptr));
             key.add(now.year).add(now.month).add(now.day).add(now.hour).add(now.minute);
             for (std::uint64_t i = 0; i < count; ++i) {
@@ -1139,6 +1177,63 @@ private:
         if (moving) setMotion(nullptr, {});
     }
 
+    // The sharing popup and the capture question (capture.cpp), drawn by the
+    // CPU into the side buffer when they change.
+    void drawCapture(const ui::Theme& t) {
+        const Rect screen = {0, 0, width_, height_};
+        const float cr = static_cast<float>(t.cardRadius);
+        if (capture_popup_open()) {
+            const TaskbarLayout layout = taskbar_layout(static_cast<std::uint32_t>(width_), static_cast<std::uint32_t>(height_),
+                                                        windows_, *windowCount_);
+            const Rect card = capture_popup_rect(layout).intersect(screen);
+            if (!card.empty()) {
+                Fingerprint key;
+                key.add(card.x).add(card.y).add(card.width).add(card.height).add(static_cast<std::int64_t>(capture_generation()));
+                if (key.value != capturePopupKey_ || capturePopupTexture_.name == 0) {
+                    ui::Canvas side = sideCanvas().clipped(card);
+                    side.fill(card, ui::Color{t.window.b, t.window.g, t.window.r, 255});
+                    draw_capture_popup(side, layout);
+                    uploadSide(&capturePopupTexture_, card);
+                    capturePopupKey_ = key.value;
+                }
+                shape(card, cr, cr, cr, cr);
+                textured(capturePopupTexture_, card, 0, 0, 1, true);
+            }
+        }
+        const Rect bar = capture_recording_bar_rect().intersect(screen);
+        if (!bar.empty()) {
+            Fingerprint key;
+            key.add(bar.x).add(bar.y).add(bar.width).add(static_cast<std::int64_t>(capture_recording_bar_key()))
+                .add(static_cast<std::int64_t>(ui::theme_generation()));
+            if (key.value != captureBarKey_ || captureBarTexture_.name == 0) {
+                ui::Canvas side = sideCanvas().clipped(bar);
+                side.fill(bar, ui::Color{t.window.b, t.window.g, t.window.r, 255});
+                draw_capture_recording_bar(side);
+                uploadSide(&captureBarTexture_, bar);
+                captureBarKey_ = key.value;
+            }
+            shape(bar, cr, cr, cr, cr);
+            textured(captureBarTexture_, bar, 0, 0, 1, true);
+        }
+        if (capture_prompt_open()) {
+            const Rect card = capture_prompt_rect(static_cast<std::uint32_t>(width_), static_cast<std::uint32_t>(height_))
+                                  .intersect(screen);
+            if (!card.empty()) {
+                Fingerprint key;
+                key.add(card.x).add(card.y).add(card.width).add(card.height).add(static_cast<std::int64_t>(capture_generation()));
+                if (key.value != capturePromptKey_ || capturePromptTexture_.name == 0) {
+                    ui::Canvas side = sideCanvas().clipped(card);
+                    side.fill(card, ui::Color{t.window.b, t.window.g, t.window.r, 255});
+                    draw_capture_prompt(side, static_cast<std::uint32_t>(width_), static_cast<std::uint32_t>(height_));
+                    uploadSide(&capturePromptTexture_, card);
+                    capturePromptKey_ = key.value;
+                }
+                shape(card, cr, cr, cr, cr);
+                textured(capturePromptTexture_, card, 0, 0, 1, true);
+            }
+        }
+    }
+
     void drawCursor() {
         if (!cursorImage_ || !cursorImage_->ready()) {
             return;
@@ -1201,6 +1296,12 @@ private:
     std::uint64_t soundPopupKey_ = 0;
     Texture clipboardTexture_;
     std::uint64_t clipboardKey_ = 0;
+    Texture capturePopupTexture_;
+    std::uint64_t capturePopupKey_ = 0;
+    Texture capturePromptTexture_;
+    Texture captureBarTexture_;
+    std::uint64_t captureBarKey_ = 0;
+    std::uint64_t capturePromptKey_ = 0;
     Texture startTexture_;
     std::uint64_t startKey_ = 0;
     Texture greeterTexture_;
@@ -1233,6 +1334,10 @@ void gl_backend_set_scene(const std::WindowInfo* windows, const std::uint64_t* c
 
 bool gl_backend_capture(std::uint32_t* out) {
     return g_gl.capture(out);
+}
+
+bool gl_backend_capture_area(std::uint32_t* out, int x, int y, int w, int h) {
+    return g_gl.captureArea(out, x, y, w, h);
 }
 
 #endif  // INSTANTOS_COMPOSITOR_GL

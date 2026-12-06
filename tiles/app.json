@@ -1,0 +1,15 @@
+// Tiles, the sliding number puzzle, /Apps/Tiles (plans/layout.md).
+{
+	"name": "Tiles",
+	"description": {
+		"default": "Slide and join numbered tiles",
+		"fr-FR": "Faites glisser et réunissez des tuiles numérotées",
+	},
+	"launch": "tiles.app",
+	"icon": "tiles.svg",
+	"keywords": ["game", "puzzle", "numbers", "slide", "merge"],
+	"extra": {
+		"window": "Tiles",
+		"note": "Puzzle",
+	},
+}

@@ -281,8 +281,11 @@ const PageInfo kPages[] = {
          "The UI library draws at one scale for now."),
     SOON("contrast", "Contrast themes", "accessibility", "moon", "High-contrast colours",
          "A high-contrast theme file is planned."),
-    SOON("privacy", "Privacy & security", nullptr, "shield", nullptr,
-         "A firewall and app permissions are planned."),
+    PAGE("privacy", "Privacy & security", nullptr, "shield", nullptr, &A::build_category),
+    PAGE("screen-capture", "Screen capture", "privacy", "screen-share", "Apps that may see your screen",
+         &A::build_screen_capture),
+    SOON("firewall", "Firewall", "privacy", "shield", "Incoming connections",
+         "A firewall is planned."),
     SOON("update", "Update & recovery", nullptr, "reload", nullptr,
          "Updates come with instant-install --update from the live image for now."),
 };
@@ -304,6 +307,8 @@ const SearchEntry kSearch[] = {
     { "Storage", "storage", "disk, space, free", "hard-drive" },
     { "Disks & volumes", "storage", "partitions, drives, ntfs, xtdrives", "hard-drive" },
     { "Clipboard history", "clipboard", "copy, paste, super+v", "clipboard" },
+    { "Screen capture", "screen-capture", "screen sharing, recording, permission, privacy", "screen-share" },
+    { "Apps that can see your screen", "screen-capture", "share screen, capture, allow, deny", "screen-share" },
     { "Clear clipboard data", "clipboard", "copy, paste", "clipboard" },
     { "Device specifications", "about", "cpu, processor, ram, memory, system info", "info" },
     { "Copy device specifications", "about", "info", "copy" },
@@ -421,7 +426,9 @@ std::uint64_t SettingsApp::page_stamp() {
         mix(c.linkUp);
     }
     if (!std::strcmp(id, "clipboard")) mix(ic_sequence());
-    if (!std::strcmp(id, "start") || !std::strcmp(id, "background")) mix(static_cast<std::uint64_t>(is_sequence()));
+    if (!std::strcmp(id, "start") || !std::strcmp(id, "background") || !std::strcmp(id, "screen-capture")) {
+        mix(static_cast<std::uint64_t>(is_sequence()));
+    }
     if (!std::strcmp(id, "datetime")) mix(syncPid_);
     return stamp;
 }
@@ -905,6 +912,89 @@ void SettingsApp::build_clipboard() {
     Row* shots = row("image", "Screenshots", "PrintScreen puts the picture on the clipboard too");
     shots->set_value("Always");
     end_card();
+}
+
+// ---- Privacy & security › Screen capture ----------------------------------------------------
+
+// The compositor asks the first time an app wants to see the screen and keeps
+// the answer per account as capture.allow.<app id> = "1 Name" / "0 Name".
+void SettingsApp::build_screen_capture() {
+    const ui::Theme& t = ui::theme();
+    static char ids[16][48];
+    char prefix[96] = {};
+    user_key(prefix, sizeof(prefix), "capture.allow.");
+    static char lines[4096];
+    const int listed = is_list(prefix, lines, sizeof(lines));
+    note("The first time an app wants to see your screen (to share or record it), InstantOS asks you. "
+         "Your answers are kept here; an app you remove is asked again next time.", t.textDim);
+    begin_card();
+    int count = 0;
+    const std::size_t plen = std::strlen(prefix);
+    for (const char* line = lines; listed > 0 && *line && count < 16;) {
+        const char* end = line;
+        while (*end && *end != '\n') ++end;
+        const char* eq = line;
+        while (eq < end && *eq != '=') ++eq;
+        if (eq < end && static_cast<std::size_t>(eq - line) > plen) {
+            std::size_t n = static_cast<std::size_t>(eq - line) - plen;
+            if (n >= sizeof(ids[0])) n = sizeof(ids[0]) - 1;
+            std::memcpy(ids[count], line + plen, n);
+            ids[count][n] = '\0';
+            const bool allowed = eq[1] == '1';
+            char name[64] = {};
+            const char* from = eq + 1 < end && eq[2] == ' ' ? eq + 3 : nullptr;
+            if (from && from < end) {
+                std::size_t m = static_cast<std::size_t>(end - from);
+                if (m >= sizeof(name)) m = sizeof(name) - 1;
+                std::memcpy(name, from, m);
+            } else {
+                copy(name, sizeof(name), ids[count]);
+            }
+            Row* r = row("screen-share", name, allowed ? "Can see your screen" : "Can't see your screen");
+            const int index = count;
+            ui::Button* forget = button(r, "Remove", ui::Button::Style::Ghost);
+            forget->on_click = [this, index] {
+                char key[96] = {};
+                char raw[96] = "capture.allow.";
+                append(raw, sizeof(raw), ids[index]);
+                user_key(key, sizeof(key), raw);
+                is_delete(key);
+                rebuild();
+            };
+            ui::Select* s = select(r, 160);
+            s->add("Allowed").add("Not allowed");
+            s->set_selected(allowed ? 0 : 1);
+            s->on_change = [this, index](int i) {
+                char key[96] = {};
+                char raw[96] = "capture.allow.";
+                append(raw, sizeof(raw), ids[index]);
+                user_key(key, sizeof(key), raw);
+                char value[64] = {};
+                is_get(key, value, sizeof(value));
+                value[0] = i == 0 ? '1' : '0';
+                is_set(key, value);
+                rebuild();
+            };
+            ++count;
+        }
+        line = *end ? end + 1 : end;
+    }
+    if (count == 0) {
+        Row* none = row("screen-share", "No app has asked yet");
+        none->set_value("");
+    }
+    end_card();
+    if (count > 0) {
+        begin_card();
+        Row* all = row("circle-x", "Remove all", "Every app is asked again the next time");
+        button(all, "Remove all")->on_click = [this] {
+            char key[96] = {};
+            user_key(key, sizeof(key), "capture.allow.");
+            is_delete_prefix(key);
+            rebuild();
+        };
+        end_card();
+    }
 }
 
 // ---- System › About -------------------------------------------------------------------------

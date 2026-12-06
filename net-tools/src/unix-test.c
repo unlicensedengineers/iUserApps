@@ -98,6 +98,11 @@ static void test_stream_pair(void) {
           "and the other way (send/recv)");
     // Two writes are one stream.
     send(sv[0], "ab", 2, 0);
+    {
+        int queued = -1;
+        // FIONREAD (Chromium's SyncSocket asks it before each read).
+        checkf(ioctl(sv[1], FIONREAD, &queued) == 0 && queued == 2, "FIONREAD counts what is queued", queued);
+    }
     send(sv[0], "cd", 2, 0);
     check(recv(sv[1], buf, sizeof(buf), 0) == 4 && memcmp(buf, "abcd", 4) == 0, "a stream joins writes");
     // Peek leaves the bytes.
@@ -167,6 +172,10 @@ static void test_seqpacket(void) {
     check(socketpair(AF_UNIX, SOCK_SEQPACKET, 0, sv) == 0, "socketpair(SOCK_SEQPACKET)");
     send(sv[0], "abc", 3, 0);
     send(sv[0], "defgh", 5, 0);
+    {
+        int queued = -1;
+        checkf(ioctl(sv[1], FIONREAD, &queued) == 0 && queued == 3, "FIONREAD on records: the next one's size", queued);
+    }
     char buf[64];
     ssize_t a = recv(sv[1], buf, sizeof(buf), 0);
     ssize_t b = recv(sv[1], buf + 10, sizeof(buf) - 10, 0);

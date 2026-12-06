@@ -1,4 +1,5 @@
 #include "common.hpp"
+#include "capture.hpp"
 
 bool build_hello_reply(const std::IPCMessage& message, std::services::graphics_compositor::HelloReply* reply) {
     if (!reply) {
@@ -37,14 +38,18 @@ bool is_window_visible(const std::WindowInfo& window) {
     return (window.state & (std::WindowStateMinimized | std::WindowStateClosed)) == 0 && session_owns(window);
 }
 
+bool is_popup(const std::WindowInfo& window) {
+    return (window.flags & std::WindowFlagPopup) != 0;
+}
+
 bool is_fullscreen(const std::WindowInfo& window) {
-    return (window.state & std::WindowStateFullscreen) != 0;
+    return (window.state & std::WindowStateFullscreen) != 0 || is_popup(window);
 }
 
 bool fullscreen_on_top(const std::WindowInfo* windows, std::uint64_t count) {
     for (std::uint64_t i = count; i > 0; --i) {
-        if (is_window_visible(windows[i - 1])) {
-            return is_fullscreen(windows[i - 1]);
+        if (is_window_visible(windows[i - 1]) && !is_popup(windows[i - 1])) {
+            return (windows[i - 1].state & std::WindowStateFullscreen) != 0;
         }
     }
     return false;
@@ -139,6 +144,7 @@ bool pump_surface_updates(SurfaceCacheEntry* cache) {
         }
 
         remember_surface(cache, surface);
+        capture_note_surface(surface);
         changed = true;
     }
     return changed;
@@ -420,7 +426,26 @@ std::uint64_t fetch_windows(std::WindowInfo* windows, std::uint64_t capacity) {
     if (count == fail) {
         return 0;
     }
-    return count;
+    // Popups go over every ordinary window (the kernel's order among them
+    // kept), and their x, y become a frame origin like everyone's: the kernel
+    // keeps where their content goes.
+    std::uint64_t ordinary = 0;
+    std::WindowInfo popups[16];
+    std::uint64_t popupCount = 0;
+    for (std::uint64_t i = 0; i < count; ++i) {
+        if (is_popup(windows[i]) && popupCount < 16) {
+            popups[popupCount] = windows[i];
+            popups[popupCount].x -= kBorder;
+            popups[popupCount].y -= kTitleBarHeight;
+            ++popupCount;
+        } else if (!is_popup(windows[i])) {
+            windows[ordinary++] = windows[i];
+        }
+    }
+    for (std::uint64_t i = 0; i < popupCount; ++i) {
+        windows[ordinary++] = popups[i];
+    }
+    return ordinary;
 }
 
 Rect consume_surface_dirty_rect(const std::WindowInfo* windows, std::uint64_t windowCount,

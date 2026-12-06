@@ -49,6 +49,9 @@ CompositorBackend* compositor_backend_select(const FramebufferView& target, int 
 CompositorBackend* gl_backend_start(bool acceptEmulation);
 // The scene without the pointer, read back into `out` (width x height, BGRA).
 bool gl_backend_capture(std::uint32_t* out);
+// Screen capture: only `x, y, w, h` of that, drawn (scissored) and read back
+// into `out` at its place (rows `width` pixels apart); no extra screen pass.
+bool gl_backend_capture_area(std::uint32_t* out, int x, int y, int w, int h);
 void gl_backend_set_scene(const std::WindowInfo* windows, const std::uint64_t* count, SurfaceCacheEntry* cache,
                           const DesktopBackground* background, const TaskbarAssets* taskbar,
                           const WindowControlAssets* controls);

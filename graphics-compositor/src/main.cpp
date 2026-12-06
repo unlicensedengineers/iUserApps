@@ -1,5 +1,6 @@
 #include "common.hpp"
 #include "backend.hpp"
+#include "capture.hpp"
 
 class GraphicsCompositor {
 public:
@@ -73,6 +74,7 @@ public:
                 this);
         }
         motion_start_ticker(queue);
+        capture_start(queue, fbInfo.width, fbInfo.height);
         screenshot_init(fbInfo.width, fbInfo.height);
         renderInitialScene();
         start_network_watch(queue);
@@ -103,6 +105,7 @@ private:
     std::uint32_t shownSoundGeneration = 0;
     std::uint64_t shownStartGeneration = 0;
     std::uint64_t shownGreeterGeneration = 0;
+    std::uint64_t shownCaptureGeneration = 0;
     std::int32_t shownSettingsSequence = -1;
     char shownThemeKey[48] = {};   // the account's theme.mode/theme.accent as last seen
     PointerRoute pointerRoute = {};
@@ -202,6 +205,22 @@ private:
             runOnce();
             motion_end_pass();
             backend->commit();
+            if (capture_active()) {
+                CaptureSource source = {};
+                source.scene = backend->drawsScene() ? nullptr : sceneBuffer;
+                source.readScreen = backend->drawsScene() ? &GraphicsCompositor::captureArea : nullptr;
+                source.context = this;
+                source.cursor = cursor;
+                source.cursorImage = &cursorImage;
+                source.windows = windowSnapshot;
+                source.windowCount = windowSnapshotCount;
+                source.cache = gSurfaceCache;
+                capture_after_pass(source);
+            } else {
+                CaptureSource idle = {};
+                idle.cursor = cursor;
+                capture_after_pass(idle);
+            }
         }
     }
 
@@ -259,6 +278,16 @@ private:
                 load_session_background(&background, fbInfo.width, fbInfo.height);
                 fullSceneDirty = true;
             }
+        }
+        // The recording bar's clock.
+        windowDirty = windowDirty.unite(capture_take_dirty());
+        // The sharing button, its popup or the question changed.
+        if (capture_generation() != shownCaptureGeneration) {
+            shownCaptureGeneration = capture_generation();
+            fullSceneDirty = true;
+        }
+        if (greeter_active() && capture_prompt_open()) {
+            capture_cancel_questions(windowSnapshot, windowSnapshotCount);
         }
         if (greeter_generation() != shownGreeterGeneration) {
             shownGreeterGeneration = greeter_generation();
@@ -388,7 +417,7 @@ private:
         for (std::uint64_t i = 0; i < count; ++i) {
             const std::WindowInfo& window = windows[i];
             const bool wants = (window.state & std::WindowStateWantsFullscreen) != 0;
-            const bool is = is_fullscreen(window);
+            const bool is = (window.state & std::WindowStateFullscreen) != 0;
             if (wants == is || (window.state & std::WindowStateClosed) != 0) {
                 continue;
             }
@@ -470,7 +499,7 @@ private:
             for (std::uint64_t j = 0; j < windowSnapshotCount && !known; ++j) {
                 known = windowSnapshot[j].id == current[i].id;
             }
-            if (known || current[i].x < 0 || current[i].y < 0) {
+            if (known || is_popup(current[i]) || current[i].x < 0 || current[i].y < 0) {
                 continue;
             }
             keepAboveTaskbar(&current[i]);
@@ -533,6 +562,17 @@ private:
             Rect greeterDirty = { 0, 0, 0, 0 };
             if (greeter_key(event, &greeterDirty)) {
                 *fullSceneDirty = true;
+                return;
+            }
+        }
+        {
+            // "Allow X to see your screen?" takes every key while it is up;
+            // the sharing popup takes Escape.
+            Rect captureDirty = { 0, 0, 0, 0 };
+            const TaskbarLayout layout = taskbar_layout(fbInfo.width, fbInfo.height, windowSnapshot, windowSnapshotCount);
+            if (capture_prompt_key(event, windowSnapshot, windowSnapshotCount, &captureDirty, fbInfo.width, fbInfo.height) ||
+                capture_popup_key(event, &captureDirty, layout)) {
+                *windowDirty = windowDirty->unite(captureDirty);
                 return;
             }
         }
@@ -602,6 +642,33 @@ private:
             }
             return;
         }
+        // The capture question is modal; the sharing popup takes the pointer
+        // over it, and a press on the sharing button opens it.
+        {
+            const CursorState previousCursor = cursor;
+            const TaskbarLayout layout = taskbar_layout(fbInfo.width, fbInfo.height, windowSnapshot, windowSnapshotCount);
+            Rect captureDirty = { 0, 0, 0, 0 };
+            bool taken = false;
+            if (capture_prompt_open()) {
+                move_cursor(framebuffer, &cursor, event.pointer.x, event.pointer.y);
+                taken = capture_prompt_pointer(event, pointerButtons, windowSnapshot, windowSnapshotCount, &captureDirty,
+                                               fbInfo.width, fbInfo.height);
+            } else if (capture_popup_pointer(event, pointerButtons, layout, &captureDirty)) {
+                move_cursor(framebuffer, &cursor, event.pointer.x, event.pointer.y);
+                taken = true;
+            } else if (capture_bar_pointer(event, pointerButtons)) {
+                move_cursor(framebuffer, &cursor, event.pointer.x, event.pointer.y);
+                taken = true;   // the recording bar (its Stop)
+            }
+            *windowDirty = windowDirty->unite(captureDirty).unite(capture_take_dirty());
+            if (taken) {
+                pointerButtons = event.pointer.buttons;
+                if (!*fullSceneDirty && (previousCursor.x != cursor.x || previousCursor.y != cursor.y)) {
+                    backend->presentCursorMove(*sceneBuffer, previousCursor, cursor, cursorImage);
+                }
+                return;
+            }
+        }
         // The clipboard's history: the pointer is its alone while it is open.
         if (clipboard_popup_open()) {
             const CursorState previousCursor = cursor;
@@ -647,6 +714,20 @@ private:
             // would not clear it from the old one.
             backend->presentCursorMove(*sceneBuffer, previousCursor, cursor, cursorImage);
         }
+    }
+
+    // An area of the screen as shown, without the pointer, for a capture
+    // session (the GL backend: the scene buffer is read directly otherwise).
+    static bool captureArea(std::uint32_t* out, const Rect& area, void* context) {
+#ifdef INSTANTOS_COMPOSITOR_GL
+        auto* self = static_cast<GraphicsCompositor*>(context);
+        if (self->backend->kind() == CompositorBackendKind::Gl) {
+            return gl_backend_capture_area(out, area.x, area.y, area.width, area.height);
+        }
+#else
+        (void)out; (void)area; (void)context;
+#endif
+        return false;
     }
 
     // The screen as shown, without the pointer, for a screenshot.
@@ -717,6 +798,10 @@ private:
         }
 
         const std::uint16_t key = event.key.keycode;
+        if (key == std::KeyR && (event.key.modifiers & std::KeyModifierAlt)) {
+            capture_toggle_recording();   // Win+Alt+R: start or stop recording the screen
+            return;
+        }
         if (key == std::KeyT) {
             if (!launch_terminal()) {
                 write_str("[graphics.compositor] FAIL spawn terminal\n");
@@ -744,6 +829,11 @@ private:
         std::services::MessageHeader header = {};
         if (!std::services::decode_message(message, &header)) {
             write_str("[graphics.compositor] invalid request payload\n");
+            return;
+        }
+        // Screen capture (<instantos/capture.h>): answered there, now or once
+        // the user has.
+        if (capture_handle_request(message, windowSnapshot, windowSnapshotCount)) {
             return;
         }
 
@@ -786,6 +876,7 @@ private:
             draw_screenshot_overlay(*sceneBuffer, { 0, 0, static_cast<int>(fbInfo.width), static_cast<int>(fbInfo.height) });
         }
         clear_surface_dirty_flags(gSurfaceCache);
+        capture_note_damage({ 0, 0, static_cast<int>(fbInfo.width), static_cast<int>(fbInfo.height) });
         backend->presentFull(*sceneBuffer, cursor, cursorImage);
         ++gTiming.frames;
         report_timing_if_needed();
@@ -801,6 +892,7 @@ private:
             redraw_scene_rect(*sceneBuffer, windowSnapshot, windowSnapshotCount, gSurfaceCache, &background, windowDirty, &taskbar, &windowControls);
             draw_screenshot_overlay(*sceneBuffer, windowDirty);
         }
+        capture_note_damage(windowDirty);
         backend->presentRect(*sceneBuffer, windowDirty, cursor, cursorImage);
         ++gTiming.frames;
         report_timing_if_needed();

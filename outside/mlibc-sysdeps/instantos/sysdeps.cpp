@@ -767,6 +767,14 @@ int Sysdeps<SetPgid>::operator()(int, int) {
     return 0;
 }
 
+int Sysdeps<SetSid>::operator()(pid_t* sid) {
+    // No sessions or process groups in the kernel (the session id GetSid
+    // gives is the sign-in's): the caller leads its own, as getpgid says.
+    if (!sid) return EINVAL;
+    *sid = static_cast<pid_t>(__do_syscall0(INSTANTOS_SYS_GETPID));
+    return 0;
+}
+
 // Kernel poll descriptor (matches struct PollFD in the kernel).
 struct instantos_pollfd {
     long long fd;
@@ -1370,6 +1378,13 @@ int Sysdeps<GetPriority>::operator()(int, id_t, int* value) {
     return 0;
 }
 
+// getaddrinfo's AI_ADDRCONFIG (Node.js's dns.lookup passes it): IPv4 only.
+int Sysdeps<InetConfigured>::operator()(bool* ipv4, bool* ipv6) {
+    *ipv4 = true;
+    *ipv6 = false;
+    return 0;
+}
+
 int Sysdeps<SetPriority>::operator()(int, id_t, int) {
     return 0;
 }
@@ -1811,6 +1826,17 @@ int Sysdeps<Waitpid>::operator()(pid_t pid, int* status, int flags, struct rusag
 }
 
 int Sysdeps<Execve>::operator()(const char* path, char* const argv[], char* const envp[]) {
+    // There is no /proc: a program starting itself again (Chromium's helper
+    // processes) gets its own path, as readlink("/proc/self/exe") answers it.
+#ifndef MLIBC_BUILDING_RTLD
+    char self[512];
+    if (path && (!strcmp(path, "/proc/self/exe") || !strcmp(path, "/proc/curproc/file"))) {
+        ssize_t n = 0;
+        if (int e = Sysdeps<Readlink>{}(path, self, sizeof(self) - 1, &n); e) return e;
+        self[n] = 0;
+        path = self;
+    }
+#endif
     // Preserve the fd-number -> kernel-handle map across the image replacement so
     // inherited fds beyond stdio (e.g. a `make -j` jobserver pipe on fd 3/4)
     // survive exec. The kernel keeps the handle table (dropping CLOEXEC); this
@@ -2081,11 +2107,11 @@ int Sysdeps<GetEntropy>::operator()(void* buffer, size_t length) {
 // stays under its soft limit); the other resources read as unlimited.
 int Sysdeps<GetRlimit>::operator()(int resource, struct rlimit* limit) {
     if (!limit) return EINVAL;
-    struct { unsigned long cur, max; } r = {0, 0};
-    if (int e = sc_error(__do_syscall2(INSTANTOS_SYS_GETRLIMIT, resource, reinterpret_cast<long>(&r))); e) return e;
-    limit->rlim_cur = r.cur == ~0UL ? RLIM_INFINITY : r.cur;
-    limit->rlim_max = r.max == ~0UL ? RLIM_INFINITY : r.max;
-    return 0;
+    // The kernel writes {cur, max} into the caller's struct itself (~0 is
+    // RLIM_INFINITY in both), so a read-only buffer gives EFAULT as on Linux
+    // (Chromium checks its protected memory that way).
+    static_assert(sizeof(struct rlimit) == 16 && RLIM_INFINITY == ~0UL, "rlimit is the kernel's pair");
+    return sc_error(__do_syscall2(INSTANTOS_SYS_GETRLIMIT, resource, reinterpret_cast<long>(limit)));
 }
 
 int Sysdeps<SetRlimit>::operator()(int resource, const struct rlimit* limit) {
@@ -2178,6 +2204,20 @@ int Sysdeps<GetLoadavg>::operator()(double* samples) {
 int Sysdeps<Fadvise>::operator()(int /*fd*/, off_t /*offset*/, off_t /*length*/, int /*advice*/) {
     // posix_fadvise() is purely advisory; accepting it as a no-op is correct.
     return 0;
+}
+
+// posix_fallocate (and fallocate with mode 0): files have no holes to fill
+// in, so making sure the file is at least offset + size long is all of it.
+int Sysdeps<Fallocate>::operator()(int fd, off_t offset, size_t size) {
+    if (offset < 0) return EINVAL;
+    struct stat st;
+    int e = Sysdeps<Stat>{}(fsfd_target::fd, fd, "", 0, &st);
+    if (e) return e;
+    if (S_ISFIFO(st.st_mode)) return ESPIPE;
+    if (S_ISDIR(st.st_mode)) return ENODEV;
+    off_t end = offset + static_cast<off_t>(size);
+    if (end <= st.st_size) return 0;
+    return Sysdeps<Ftruncate>{}(fd, static_cast<size_t>(end));
 }
 
 int Sysdeps<Link>::operator()(const char* old_path, const char* new_path) {
@@ -2871,6 +2911,9 @@ int Sysdeps<MsgRecv>::operator()(int fd, struct msghdr* hdr, int flags, ssize_t*
         }
         total += ret;
         if (static_cast<size_t>(ret) < iov->iov_len) break;  // no more data ready
+        // A peek leaves the bytes queued: the next iovec would get the same
+        // ones again, so a peek fills the first iovec only (a short peek).
+        if (flags & MSG_PEEK) break;
     }
     hdr->msg_namelen = 0;
     hdr->msg_controllen = 0;
@@ -3026,6 +3069,7 @@ __mlibc_thread_trampoline(void* (*fn)(void*), Tcb* tcb, void* arg) {
 // configure scripts do not find epoll and the like).
 #ifndef MLIBC_BUILDING_RTLD
 #include <errno.h>
+#include <fcntl.h>
 #include <pthread.h>
 #include <spawn.h>
 #include <stdlib.h>
@@ -3088,6 +3132,7 @@ long linux_futex(long uaddr, long op, long val, long timeoutPtr, long val3) {
 // ENOSYS, from which std falls back (statx, clone3, pidfd_*, copy_file_range).
 extern "C" int madvise(void* addr, size_t length, int advice);
 #include <sys/mman.h>
+#include <signal.h>
 extern "C" [[gnu::visibility("default")]] long syscall(long number, ...) {
     va_list ap;
     va_start(ap, number);
@@ -3119,6 +3164,38 @@ extern "C" [[gnu::visibility("default")]] long syscall(long number, ...) {
             done += n;
         }
         return static_cast<long>(len);
+    }
+    case 13: {  // rt_sigaction(sig, act, oact, sigsetsize): Linux's struct, onto sigaction()
+        // Chromium's child processes reset every handler between fork and exec
+        // this way, asking signals 1.. until EINVAL.
+        struct kernel_sigaction { void* handler; unsigned long flags; void* restorer; unsigned long mask; };
+        const int sig = static_cast<int>(a[0]);
+        const auto* kact = reinterpret_cast<const kernel_sigaction*>(a[1]);
+        auto* koact = reinterpret_cast<kernel_sigaction*>(a[2]);
+        if (sig < 1 || sig > 64 || static_cast<unsigned long>(a[3]) != sizeof(unsigned long)) {
+            errno = EINVAL;
+            return -1;
+        }
+        struct sigaction act = {}, old = {};
+        if (kact) {
+            act.sa_handler = reinterpret_cast<void (*)(int)>(kact->handler);
+            act.sa_flags = static_cast<int>(kact->flags & ~0x04000000UL);   // SA_RESTORER is libc's
+            sigemptyset(&act.sa_mask);
+            for (int s = 1; s <= 64; s++) {
+                if (kact->mask & (1UL << (s - 1))) sigaddset(&act.sa_mask, s);
+            }
+        }
+        if (sigaction(sig, kact ? &act : nullptr, koact ? &old : nullptr) != 0) return -1;
+        if (koact) {
+            koact->handler = reinterpret_cast<void*>(old.sa_handler);
+            koact->flags = static_cast<unsigned long>(old.sa_flags);
+            koact->restorer = nullptr;
+            koact->mask = 0;
+            for (int s = 1; s <= 64; s++) {
+                if (sigismember(&old.sa_mask, s) == 1) koact->mask |= 1UL << (s - 1);
+            }
+        }
+        return 0;
     }
     case 186:   // gettid
         return __do_syscall0(INSTANTOS_SYS_GETPID);
@@ -3224,6 +3301,7 @@ extern "C" [[gnu::visibility("default")]] int pthread_getattr_np(pthread_t threa
 }
 
 #include <sys/mman.h>
+#include <signal.h>
 // prctl: what only names or marks a process does nothing (there is no /proc,
 // no dump, no new privileges); PR_SET_PDEATHSIG is accepted and not honoured.
 extern "C" [[gnu::visibility("default")]] int prctl(int option, ...) {
@@ -3276,6 +3354,32 @@ extern "C" [[gnu::visibility("default")]] void* memalign(size_t alignment, size_
 }
 extern "C" [[gnu::visibility("default")]] int malloc_trim(size_t) {
     return 0;   // nothing is given back
+}
+// What Linux has and InstantOS does not, declared by the ports' headers
+// (tools/ladybird-port/include, tools/chromium-port/cr-compat.h): each fails
+// with ENOSYS, from which callers fall back, or answers that nothing is known.
+struct instantos_mallinfo { int v[10]; };
+struct instantos_mallinfo2 { size_t v[10]; };
+extern "C" [[gnu::visibility("default")]] instantos_mallinfo mallinfo(void) { return {}; }
+extern "C" [[gnu::visibility("default")]] instantos_mallinfo2 mallinfo2(void) { return {}; }
+extern "C" [[gnu::visibility("default")]] int mallopt(int, int) { return 1; }
+extern "C" [[gnu::visibility("default")]] int timerfd_create(int, int) { errno = ENOSYS; return -1; }
+extern "C" [[gnu::visibility("default")]] int timerfd_settime(int, int, const void*, void*) { errno = ENOSYS; return -1; }
+extern "C" [[gnu::visibility("default")]] int timerfd_gettime(int, void*) { errno = ENOSYS; return -1; }
+extern "C" [[gnu::visibility("default")]] long ptrace(int, ...) { errno = ENOSYS; return -1; }
+extern "C" [[gnu::visibility("default")]] int clone(int (*)(void*), void*, int, void*, ...) { errno = ENOSYS; return -1; }
+extern "C" [[gnu::visibility("default")]] int unshare(int) { errno = ENOSYS; return -1; }
+extern "C" [[gnu::visibility("default")]] int setns(int, int) { errno = ENOSYS; return -1; }
+extern "C" [[gnu::visibility("default")]] int fallocate(int fd, int mode, off_t offset, off_t length) {
+    if (mode != 0) { errno = EOPNOTSUPP; return -1; }
+    int e = posix_fallocate(fd, offset, length);
+    if (e) { errno = e; return -1; }
+    return 0;
+}
+// Every page counts as in memory: nothing is swapped out.
+extern "C" [[gnu::visibility("default")]] int mincore(void*, size_t length, unsigned char* vector) {
+    for (size_t i = 0; i < (length + 4095) / 4096; i++) vector[i] = 1;
+    return 0;
 }
 // The CPU the calling thread runs on.
 extern "C" [[gnu::visibility("default")]] int sched_getcpu(void) {

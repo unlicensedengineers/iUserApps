@@ -4,7 +4,9 @@
 //   runas USER PROGRAM [ARGS...]
 //
 // Takes the account's uid and gid, sets HOME, USER, LOGNAME, SHELL and PATH
-// (keeping LANG and TERM), goes to the home folder and becomes the program.
+// (keeping TERM, and LANG, which is en_US.UTF-8 when nothing set it: text is
+// UTF-8 everywhere, and the C library's plain "C" locale tells programs such as
+// curses otherwise), goes to the home folder and becomes the program.
 #include <cstring.hpp>
 #include <instantos/accounts.h>
 #include <stdlib.h>
@@ -53,10 +55,9 @@ int main(int argc, char** argv) {
     make(path, sizeof(path), "PATH", "/usr/local/bin:/usr/local/sbin:/usr/bin:/usr/sbin:/bin:/sbin");
     const char* env[8] = { home, user, logname, shell, path, nullptr, nullptr, nullptr };
     int n = 5;
-    if (const char* l = getenv("LANG")) {
-        make(lang, sizeof(lang), "LANG", l);
-        env[n++] = lang;
-    }
+    const char* l = getenv("LANG");
+    make(lang, sizeof(lang), "LANG", l && l[0] ? l : "en_US.UTF-8");
+    env[n++] = lang;
     if (const char* t = getenv("TERM")) {
         make(term, sizeof(term), "TERM", t);
         env[n++] = term;
