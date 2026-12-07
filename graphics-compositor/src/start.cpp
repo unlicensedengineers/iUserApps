@@ -389,7 +389,8 @@ ui::Color app_colour(const App& app) {
     struct Pick { const char* name; const char* token; };
     static const Pick kPicks[] = {
         { "Terminal", "app/green" },   { "Files", "app/blue" },      { "Wallpapers", "app/orange" },
-        { "Cube", "app/violet" },      { "Tiles", "app/coral" },     { "Notepad", "app/yellow" },
+        { "Cube", "app/violet" },      { "Tiles", "app/coral" },     { "Notepad", "app/yellow" },   { "Notes", "app/yellow" },
+        { "System", "app/green" },     { "Music", "app/coral" },     { "Photos", "app/orange" },
         { "Task", "app/green" },       { "Settings", "text/strong" }, { "Store", "app/violet" },
         { "Install", "app/blue" },     { "NetSurf", "app/teal" },    { "Ladybird", "app/teal" },
         { "Chromium", "app/teal" },    { "Browser", "app/teal" },

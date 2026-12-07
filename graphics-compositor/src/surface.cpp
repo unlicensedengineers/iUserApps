@@ -175,6 +175,7 @@ int title_icon_index(const char* title) {
             return i;
         }
     }
+    if (std::strcmp(title, "Notes") == 0) return 5;   // Notes: the note icon
     // Photos: "name.jpg — Photos" or "Photos": the picture icon.
     const std::size_t n = std::strlen(title);
     if (n >= 6 && std::strcmp(title + n - 6, "Photos") == 0) return 2;
