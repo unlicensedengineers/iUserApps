@@ -14,6 +14,7 @@
 // signs in the first one's windows are minimized until they come back; Sign
 // out closes the account's windows and ends its processes.
 #include "common.hpp"
+#include <timezone.hpp>
 
 #include <instantos/accounts.h>
 #ifdef INSTANTOS_MLIBC
@@ -861,11 +862,9 @@ void date_text(char* out, std::size_t size);
 // closer), the date under it in Inter SemiBold 18, top left.
 void draw_top(ui::Canvas& canvas) {
     const ui::Theme& t = ui::theme();
-    const std::uint64_t ns = _syscall_impl(static_cast<std::uint64_t>(std::Syscall::GetUnixTimeNs), 0, 0, 0);
-    const std::uint64_t s = ns / 1000000000ull;
-    const char clock[6] = { static_cast<char>('0' + (s / 3600 % 24) / 10), static_cast<char>('0' + (s / 3600 % 24) % 10),
-                            ':', static_cast<char>('0' + (s / 60 % 60) / 10),
-                            static_cast<char>('0' + (s / 60 % 60) % 10), '\0' };
+    // Local time, as Settings › Date & time says.
+    char clock[16] = {};
+    std::tz::clock_text(clock, sizeof(clock), std::tz::local_now(), false);
     const ui::Font& big = gClockFont.valid() ? gClockFont : title();
     canvas.text({ 96, 96, 480, 120 }, clock, big, t.text, ui::AlignLeft | ui::AlignMiddle, -4.48f);
     char date[48];
@@ -876,8 +875,7 @@ void draw_top(ui::Canvas& canvas) {
 
 // Weekday, day month: "Friday 27 November".
 void date_text(char* out, std::size_t size) {
-    const std::uint64_t ns = _syscall_impl(static_cast<std::uint64_t>(std::Syscall::GetUnixTimeNs), 0, 0, 0);
-    std::int64_t days = static_cast<std::int64_t>(ns / 1000000000ull / 86400);
+    std::int64_t days = std::tz::local_now() / 86400;
     static const char* const kDays[] = { "Thursday", "Friday", "Saturday", "Sunday", "Monday", "Tuesday", "Wednesday" };
     static const char* const kMonths[] = { "January", "February", "March", "April", "May", "June", "July",
                                            "August", "September", "October", "November", "December" };

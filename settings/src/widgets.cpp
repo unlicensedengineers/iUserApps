@@ -523,6 +523,11 @@ const ui::Font& heading48() {
     static bool tried = false;
     return em_font(f, tried, "Inter-SemiBold.ttf", 48.0f, ui::theme().fontHeading());
 }
+const ui::Font& mono_clock() {
+    static ui::Font f;
+    static bool tried = false;
+    return em_font(f, tried, "JetBrainsMono-Medium.ttf", 40.0f, ui::theme().fontHeading());
+}
 const ui::Font& mono11() {
     static ui::Font f;
     static bool tried = false;

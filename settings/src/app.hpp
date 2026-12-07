@@ -298,7 +298,7 @@ public:
     char syncStatus_[96] = {};
     std::uint64_t syncStarted_ = 0;
     char wallpaper_[160] = {};
-    ui::Label* clock_ = nullptr;
+    ui::Control* clock_ = nullptr;
     ui::Label* clockDate_ = nullptr;
     ui::Label* volumeText_ = nullptr;
     ui::Slider* volume_ = nullptr;

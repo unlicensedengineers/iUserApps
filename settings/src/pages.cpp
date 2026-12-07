@@ -3,6 +3,7 @@
 // bottom with the shell's helpers (heading, status, begin_card/row/end_card,
 // button, select); changes apply at once and rebuild the page.
 #include <ui/wallpaper.hpp>
+#include <timezone.hpp>
 #include "app.hpp"
 
 #include <fcntl.h>
@@ -105,7 +106,7 @@ void time_text(char* out, std::size_t size, const Civil& c, bool seconds) {
 
 void date_text(char* out, std::size_t size, const Civil& c) {
     copy(out, size, kWeekdays[c.weekday]);
-    append(out, size, ", ");
+    append(out, size, " ");
     append_u64(out, size, static_cast<std::uint64_t>(c.day));
     append(out, size, " ");
     append(out, size, kMonths[c.month - 1]);
@@ -392,18 +393,7 @@ std::uint64_t SettingsApp::page_stamp() {
 }
 
 void SettingsApp::page_tick() {
-    if (clock_) {
-        const Civil c = civil(unix_ns());
-        char text[32];
-        time_text(text, sizeof(text), c, true);
-        clock_->set_text(text);
-        if (clockDate_) {
-            char date[64];
-            date_text(date, sizeof(date), c);
-            append(date, sizeof(date), " \xC2\xB7 UTC");
-            clockDate_->set_text(date);
-        }
-    }
+    if (clock_) clock_->invalidate();
     if (syncPid_) check_sync();
 }
 
@@ -2591,7 +2581,10 @@ void SettingsApp::start_sync() {
         copy(syncStatus_, sizeof(syncStatus_), "There's no time client (/bin/sntp) on this system");
         return;
     }
-    const char* const argv[] = { "/bin/sntp", "-s", nullptr };
+    static char server[64];
+    server[0] = '\0';
+    is_get("time.server", server, sizeof(server));
+    const char* const argv[] = { "/bin/sntp", "-s", server[0] ? server : nullptr, nullptr };
     const std::uint64_t pid = std::spawn("/bin/sntp", argv);
     if (pid == fail) {
         copy(syncStatus_, sizeof(syncStatus_), "Couldn't start /bin/sntp");
@@ -2609,11 +2602,8 @@ void SettingsApp::check_sync() {
         syncPid_ = 0;
         const bool ok = (status & 0x7F) == 0 && ((status >> 8) & 0xFF) == 0;
         if (ok) {
-            char text[96] = "Last synced: today ";
-            char clock[16];
-            time_text(clock, sizeof(clock), civil(unix_ns()), false);
-            append(text, sizeof(text), clock);
-            copy(syncStatus_, sizeof(syncStatus_), text);
+            is_set_int("time.last-sync", static_cast<long>(unix_ns() / 1000000000ull));
+            copy(syncStatus_, sizeof(syncStatus_), "Synced just now");
         } else {
             copy(syncStatus_, sizeof(syncStatus_), "Couldn't reach the time server");
         }
@@ -2627,46 +2617,172 @@ void SettingsApp::check_sync() {
     }
 }
 
-void SettingsApp::build_datetime() {
-    const ui::Theme& t = ui::theme();
-    read_network();
-    StatusCard* card = own(new StatusCard(content()));
-    card->set_bounds({ columnX_, y_, columnWidth_, 108 });
-    clock_ = own(new ui::Label(card));
-    clock_->set_font(clockFont_.valid() ? &clockFont_ : &t.fontHeading());
-    clock_->set_bounds({ 24, 14, columnWidth_ - 48, 56 });
-    clockDate_ = own(new ui::Label(card));
-    clockDate_->set_font(&t.fontSmall());
-    clockDate_->set_color(&ui::Theme::textDim);
-    clockDate_->set_bounds({ 24, 72, columnWidth_ - 48, 20 });
-    y_ += 108 + 16;
-    page_tick();
+namespace {
+// Date & time's clock (Figma Settings 08): the time in JetBrains Mono Medium
+// 40 (-2 tracking), the date and the zone under it, how the clock was set.
+class ClockCard : public Card {
+public:
+    explicit ClockCard(ui::Control* parent, const SettingsApp* app) : Card(parent), app_(app) {}
 
-    char server[48] = {};
-    if (net_.ntpServer) append_ip(server, sizeof(server), net_.ntpServer);
-    else copy(server, sizeof(server), "pool.ntp.org");
+protected:
+    void paint(ui::Canvas& c) override {
+        Card::paint(c);
+        const ui::Theme& t = ui::theme();
+        const std::int64_t utc = static_cast<std::int64_t>(unix_ns() / 1000000000ull);
+        const std::int64_t local = std::tz::local(utc);
+        char time[24] = {};
+        std::tz::clock_text(time, sizeof(time), local, true);
+        c.text({ 21, 21, bounds().width - 220, 48 }, time, mono_clock(), t.text, ui::AlignLeft | ui::AlignMiddle, -2.0f);
+        char line[128] = {};
+        date_text(line, sizeof(line), civil(static_cast<std::uint64_t>(local) * 1000000000ull));
+        const std::tz::Zone& z = *std::tz::prefs().zone;
+        append(line, sizeof(line), " \xC2\xB7 ");
+        append(line, sizeof(line), z.name);
+        if (std::strcmp(z.name, "UTC") != 0) {
+            char off[16] = {};
+            std::tz::offset_text(off, sizeof(off), z, utc);
+            append(line, sizeof(line), " (");
+            append(line, sizeof(line), off);
+            append(line, sizeof(line), ")");
+        }
+        c.text({ 21, 73, bounds().width - 220, 16 }, line, t.fontSmall(), t.color("text/strong", t.text));
+        // How the clock was set: synced (when), syncing, or not.
+        char chip[48] = {};
+        const char* chipIcon = "circle-check";
+        Color fill = t.successSoft, ink = t.success;
+        const long last = is_get_int("time.last-sync", 0);
+        if (app_->syncPid_) {
+            copy(chip, sizeof(chip), "Syncing\xE2\x80\xA6");
+            chipIcon = "refresh";
+            fill = t.infoSoft;
+            ink = t.info;
+        } else if (last > 0) {
+            const std::int64_t ago = (utc - last) / 60;
+            copy(chip, sizeof(chip), "Synced ");
+            if (ago < 1) {
+                append(chip, sizeof(chip), "just now");
+            } else if (ago < 60) {
+                append_u64(chip, sizeof(chip), static_cast<std::uint64_t>(ago));
+                append(chip, sizeof(chip), " min ago");
+            } else if (ago < 48 * 60) {
+                append_u64(chip, sizeof(chip), static_cast<std::uint64_t>(ago / 60));
+                append(chip, sizeof(chip), ago / 60 == 1 ? " hour ago" : " hours ago");
+            } else {
+                append_u64(chip, sizeof(chip), static_cast<std::uint64_t>(ago / 1440));
+                append(chip, sizeof(chip), " days ago");
+            }
+        } else {
+            copy(chip, sizeof(chip), "Not synced");
+            chipIcon = "minus-circle";
+            fill = t.subtle;
+            ink = t.textDim;
+        }
+        draw_chip(c, bounds().width - 21 - chip_width(chipIcon, chip), 44, chipIcon, chip, fill, ink);
+    }
+
+private:
+    const SettingsApp* app_;
+};
+
+const char* const kTimeServers[] = { "", "pool.ntp.org", "time.cloudflare.com", "time.google.com" };
+}  // namespace
+
+// Time & language › Date & time (Figma Settings 08).
+void SettingsApp::build_datetime() {
+    read_network();
+    ClockCard* card = own(new ClockCard(content(), this));
+    card->set_bounds({ columnX_, y_, columnWidth_, 110 });
+    clock_ = card;
+    y_ += 110 + 20;
+
     begin_card();
-    Row* automatic = row("reload", "Set time automatically", "Asks a time server when the network comes up");
-    automatic->set_value("On");
-    Row* sync = row("clock", "Sync now", syncStatus_[0] ? syncStatus_ : "Asks the time server now and sets the clock");
-    ui::Button* b = button(sync, syncPid_ ? "Syncing\xE2\x80\xA6" : "Sync now");
-    b->set_enabled(syncPid_ == 0);
-    b->on_click = [this] {
-        start_sync();
+    const bool automatic = is_get_int("time.auto-sync", 1) != 0;
+    char server[64] = {};
+    is_get("time.server", server, sizeof(server));
+    char desc[128] = "Uses ";
+    if (server[0]) {
+        append(desc, sizeof(desc), server);
+    } else if (net_.ntpServer) {
+        append_ip(desc, sizeof(desc), net_.ntpServer);
+        append(desc, sizeof(desc), " (from your network)");
+    } else {
+        append(desc, sizeof(desc), "pool.ntp.org");
+    }
+    append(desc, sizeof(desc), " when the network comes up");
+    Row* autoRow = row("refresh", "Set time automatically", syncStatus_[0] && !automatic ? syncStatus_ : desc);
+    toggle(autoRow, automatic)->on_change = [this](bool on) {
+        is_set_int("time.auto-sync", on ? 1 : 0);
+        if (on && !syncPid_) start_sync();
         rebuild();
     };
-    Row* timeServer = row("globe", "Time server", "Option 42 from your network, otherwise pool.ntp.org");
-    timeServer->set_value(server);
+    Row* serverRow = row("globe", "Time server");
+    ui::Select* servers = select(serverRow, 200);
+    servers->add("Automatic").add("pool.ntp.org").add("time.cloudflare.com").add("time.google.com");
+    int chosen = 0;
+    for (int i = 1; i < 4; ++i) {
+        if (std::strcmp(server, kTimeServers[i]) == 0) chosen = i;
+    }
+    servers->set_selected(chosen);
+    servers->on_change = [this](int i) {
+        is_set("time.server", kTimeServers[i]);
+        if (is_get_int("time.auto-sync", 1) != 0 && !syncPid_) start_sync();
+        rebuild();
+    };
+    // The zone: its cities and offset now under the title.
+    const std::tz::Zone* current = std::tz::prefs().zone;
+    const std::int64_t utc = static_cast<std::int64_t>(unix_ns() / 1000000000ull);
+    char zoneDesc[128] = {};
+    copy(zoneDesc, sizeof(zoneDesc), current->label);
+    append(zoneDesc, sizeof(zoneDesc), " \xC2\xB7 ");
+    char off[16] = {};
+    std::tz::offset_text(off, sizeof(off), *current, utc);
+    append(zoneDesc, sizeof(zoneDesc), off);
+    if (current->rule != std::tz::None) append(zoneDesc, sizeof(zoneDesc), std::tz::is_dst(*current, utc) ? " (summer time)" : " (winter time)");
+    Row* zoneRow = row("map-pin", "Time zone", zoneDesc);
+    ui::Select* zones = select(zoneRow, 200);
+    for (int i = 0; i < std::tz::kZoneCount; ++i) {
+        zones->add(std::tz::kZones[i].name);
+        if (&std::tz::kZones[i] == current) zones->set_selected(i);
+    }
+    zones->on_change = [this](int i) {
+        is_set("time.zone", std::tz::kZones[i].name);
+        rebuild();
+    };
+    Row* h24 = row("clock", "24-hour clock");
+    toggle(h24, std::tz::prefs().h24)->on_change = [this](bool on) {
+        is_set_int("time.24h", on ? 1 : 0);
+        rebuild();
+    };
     end_card();
 
-    heading("Time zone");
+    heading("Formats");
     begin_card();
-    Row* zone = row("globe", "Time zone");
-    unavailable(zone, "Coming in a future update: Zandex keeps time in UTC for now");
-    zone->set_value("(UTC) Coordinated Universal Time");
-    Row* rtc = row("hard-drive", "Hardware clock keeps");
-    unavailable(rtc, "Coming in a future update: the clock is read as UTC at boot");
-    rtc->set_value("UTC");
+    Row* date = row("calendar", "Date");
+    ui::Label* sample = own(new ui::Label(date));
+    sample->set_font(&mono12());
+    sample->set_color(ui::theme().color("text/strong", ui::theme().text));
+    sample->set_align(ui::AlignRight | ui::AlignMiddle);
+    {
+        const Civil c = civil(static_cast<std::uint64_t>(std::tz::local(utc)) * 1000000000ull);
+        static const char* const kShort[] = { "Jan", "Feb", "Mar", "Apr", "May", "Jun",
+                                              "Jul", "Aug", "Sep", "Oct", "Nov", "Dec" };
+        static char text[24];
+        text[0] = '\0';
+        append_u64(text, sizeof(text), static_cast<std::uint64_t>(c.day));
+        append(text, sizeof(text), " ");
+        append(text, sizeof(text), kShort[c.month - 1]);
+        append(text, sizeof(text), " ");
+        append_u64(text, sizeof(text), static_cast<std::uint64_t>(c.year));
+        sample->set_text(text);
+    }
+    place_right(date, sample, 120, 16);
+    Row* week = row("calendar", "First day of week");
+    ui::Select* first = select(week, 160);
+    first->add("Monday").add("Sunday").set_selected(std::tz::prefs().sundayFirst ? 1 : 0);
+    first->on_change = [this](int i) {
+        is_set("time.week-start", i == 1 ? "sunday" : "monday");
+        rebuild();
+    };
     end_card();
 }
 

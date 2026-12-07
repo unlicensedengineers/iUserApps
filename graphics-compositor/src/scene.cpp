@@ -1,4 +1,5 @@
 #include "common.hpp"
+#include <timezone.hpp>
 #include "capture.hpp"
 
 int gTaskbarHover = -1;
@@ -450,8 +451,11 @@ void draw_taskbar(ui::Canvas& canvas, const std::WindowInfo* windows, std::uint6
         if (const IconPair* sound = sound_tray_icon(assets, sound_state())) icon(sound->pick(gSoundPopup));
         if (battery_present()) icon(assets->battery.pick(gSoundPopup));
     }
-    const std::Time::DateTime now = std::Time::now();
-    const std::Time::TimeString timeText = std::Time::time_string(now);
+    // Local time (the zone and clock style in Settings › Date & time).
+    const std::int64_t local = std::tz::local_now();
+    const std::Time::DateTime now = std::Time::from_unix(static_cast<std::uint64_t>(local));
+    struct { char value[16]; } timeText = {};
+    std::tz::clock_text(timeText.value, sizeof(timeText.value), local, false);
     char dateText[24] = {};
     format_date(now, dateText, sizeof(dateText));
     // The clock in the figures' face: the time (JetBrains Mono Medium 13)

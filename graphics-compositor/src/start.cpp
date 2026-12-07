@@ -16,6 +16,7 @@
 // Settings app's index): Recent, pins that can be changed, settings results,
 // the context menus, and the motion.
 #include "common.hpp"
+#include <timezone.hpp>
 
 #include <instantos/clipboard.h>
 #include <instantos/paths.h>
@@ -1816,12 +1817,12 @@ void recent_when(const char* path, char* out, std::size_t size) {
     out[0] = '\0';
     std::Stat st = {};
     if (std::stat(path, &st) == fail || st.st_mtime == 0) return;
-    const std::uint64_t now = std::Time::unix_seconds();
-    const std::uint64_t day = st.st_mtime / 86400ull, today = now / 86400ull;
-    const std::Time::DateTime at = std::Time::from_unix(st.st_mtime);
+    const std::int64_t local = std::tz::local(static_cast<std::int64_t>(st.st_mtime));
+    const std::uint64_t day = static_cast<std::uint64_t>(local / 86400), today = static_cast<std::uint64_t>(std::tz::local_now() / 86400);
+    const std::Time::DateTime at = std::Time::from_unix(static_cast<std::uint64_t>(local));
     if (day == today) {
-        const char text[6] = { static_cast<char>('0' + at.hour / 10), static_cast<char>('0' + at.hour % 10), ':',
-                               static_cast<char>('0' + at.minute / 10), static_cast<char>('0' + at.minute % 10), '\0' };
+        char text[16] = {};
+        std::tz::clock_text(text, sizeof(text), local, false);
         copy(out, size, text);
     } else if (day + 1 == today) {
         copy(out, size, "Yesterday");

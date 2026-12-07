@@ -51,6 +51,7 @@ const ui::Font& heading18();   // Inter SemiBold 18
 const ui::Font& mono11();      // JetBrains Mono 11
 const ui::Font& mono12();      // JetBrains Mono 12
 const ui::Font& heading48();   // Inter SemiBold 48 (Identify's number)
+const ui::Font& mono_clock();  // JetBrains Mono Medium 40 (Date & time's clock)
 // The account's key for a setting the desktop reads: "user.NAME.KEY".
 void user_setting_key(char* out, std::size_t size, const char* key);
 

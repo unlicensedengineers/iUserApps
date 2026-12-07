@@ -5,6 +5,7 @@
 //
 // Not yet: the calendar's events (they come with the Calendar app).
 #include "common.hpp"
+#include <timezone.hpp>
 
 #include <ui/notify.hpp>
 
@@ -264,7 +265,7 @@ void set_open(bool open) {
 // The month `shift` months from today's: its year, month (1-12), the
 // weekday of its first day (0 Monday) and its length.
 void month_of(int shift, int* year, int* month, int* firstWeekday, int* days, int* today) {
-    const std::Time::DateTime now = std::Time::now();
+    const std::Time::DateTime now = std::Time::from_unix(static_cast<std::uint64_t>(std::tz::local_now()));
     int y = now.year, m = now.month + shift;
     while (m > 12) { m -= 12; ++y; }
     while (m < 1) { m += 12; --y; }
@@ -277,6 +278,7 @@ void month_of(int shift, int* year, int* month, int* firstWeekday, int* days, in
     const int k = yy % 100, j = yy / 100;
     const int h = (1 + (13 * (mm + 1)) / 5 + k + k / 4 + j / 4 + 5 * j) % 7;   // 0 Saturday
     *firstWeekday = (h + 5) % 7;
+    if (std::tz::prefs().sundayFirst) *firstWeekday = (*firstWeekday + 1) % 7;   // the week starts on Sunday
     *year = y;
     *month = m;
     *today = shift == 0 ? now.day : 0;
@@ -285,10 +287,11 @@ void month_of(int shift, int* year, int* month, int* firstWeekday, int* days, in
 void when_text(std::uint64_t time, char* out, std::size_t size) {
     out[0] = '\0';
     if (!time) return;
-    const std::Time::DateTime at = std::Time::from_unix(time);
-    if (time / 86400 == std::Time::unix_seconds() / 86400) {
-        const char text[6] = { static_cast<char>('0' + at.hour / 10), static_cast<char>('0' + at.hour % 10), ':',
-                               static_cast<char>('0' + at.minute / 10), static_cast<char>('0' + at.minute % 10), 0 };
+    const std::int64_t local = std::tz::local(static_cast<std::int64_t>(time));
+    const std::Time::DateTime at = std::Time::from_unix(static_cast<std::uint64_t>(local));
+    if (local / 86400 == std::tz::local_now() / 86400) {
+        char text[16] = {};
+        std::tz::clock_text(text, sizeof(text), local, false);
         append_text(out, size, text);
     } else {
         static const char* const kMonths[] = { "Jan", "Feb", "Mar", "Apr", "May", "Jun",
@@ -495,8 +498,9 @@ void draw_notify_center(ui::Canvas& canvas, const TaskbarLayout& layout) {
     if (gChevUp.valid()) canvas.image(gChevUp, ui::Point { prev.x + 6, prev.y + 6 });
     if (gChevDown.valid()) canvas.image(gChevDown, ui::Point { next.x + 6, next.y + 6 });
     static const char* const kWeekdays[] = { "Mo", "Tu", "We", "Th", "Fr", "Sa", "Su" };
+    const bool sundayFirst = std::tz::prefs().sundayFirst;
     for (int d = 0; d < 7; ++d) {
-        canvas.text({ cal.x + 15 + d * 48, cal.y + 57, 48, 16 }, kWeekdays[d], t.fontSmallMedium(), t.textDim,
+        canvas.text({ cal.x + 15 + d * 48, cal.y + 57, 48, 16 }, kWeekdays[sundayFirst ? (d + 6) % 7 : d], t.fontSmallMedium(), t.textDim,
                     ui::AlignCenter | ui::AlignMiddle);
     }
     // Six weeks from the Monday on or before the first; the days of the
