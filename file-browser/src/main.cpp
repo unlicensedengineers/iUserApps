@@ -4,7 +4,10 @@
 #include <stdlib.h>
 #include <syscall.hpp>
 #include <time.hpp>
+#include <fcntl.h>
 #include <instantos/clipboard.h>
+#include <ui/dialogs.hpp>
+#include <ui/shadow.hpp>
 #include <instantos/settings.h>
 #include <timezone.hpp>
 #include <ui/app.hpp>
@@ -983,6 +986,233 @@ private:
     int rows_ = 0;
 };
 
+// One side of the conflict's comparison: a picture or icon, the name, when
+// it changed, its size.
+struct ConflictSide {
+    char name[128];
+    std::uint64_t modified;
+    std::uint64_t size;
+    ui::Image picture;
+};
+
+void short_when(std::uint64_t seconds, char* out, std::size_t size) {
+    out[0] = '\0';
+    if (!seconds) return;
+    static const char* const kMonths[12] = { "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec" };
+    const std::int64_t local = std::tz::local(static_cast<std::int64_t>(seconds));
+    const std::Time::DateTime d = std::Time::from_unix(static_cast<std::uint64_t>(local));
+    append_uint(out, size, d.day);
+    append_text(out, size, " ");
+    append_text(out, size, d.month >= 1 && d.month <= 12 ? kMonths[d.month - 1] : "");
+    append_text(out, size, " ");
+    append_uint(out, size, d.year);
+    append_text(out, size, " ");
+    char clock[16] = {};
+    std::tz::clock_text(clock, sizeof(clock), local, false);
+    append_text(out, size, clock);
+}
+
+// Figma Apps 02 "Copy conflict": the copy icon on the warning's soft colour,
+// "N files already exist in X", the two files side by side (the newer one
+// marked), Replace / Keep both / Skip, "Do this for all", Cancel copy and
+// Continue in the actions' band.
+class ConflictSheet : public ui::Sheet {
+public:
+    explicit ConflictSheet(ui::Window* window)
+        : ui::Sheet(window), replace_(this, "Replace"), both_(this, "Keep both"), skip_(this, "Skip"), all_(this, ""),
+          cancel_(this, "Cancel copy"), continue_(this, "Continue") {
+        continue_.set_style(ui::Button::Style::Primary);
+        cancel_.on_click = [this] {
+            close_sheet();
+            if (on_answer) on_answer(-1, false);
+        };
+        continue_.on_click = [this] {
+            const int choice = replace_.checked() ? 1 : skip_.checked() ? 3 : 2;
+            const bool all = all_.visible() && all_.checked();
+            close_sheet();
+            if (on_answer) on_answer(choice, all);
+        };
+        set_visible(false);
+    }
+    ConflictSide existing = {};
+    ConflictSide incoming = {};
+    char folder[64] = {};
+    int conflicts = 1;
+    // 1 replace, 2 keep both, 3 skip; -1 cancel. `all`: for every conflict.
+    ui::Callback<void(int, bool)> on_answer;
+
+    void show() {
+        both_.set_checked(true);
+        all_.set_checked(true);
+        char label[64] = "Do this for all ";
+        append_uint(label, sizeof(label), static_cast<std::uint64_t>(conflicts));
+        append_text(label, sizeof(label), " files");
+        copy_string(allLabel_, sizeof(allLabel_), label);
+        all_.set_text(allLabel_);
+        all_.set_visible(conflicts > 1);
+        bring_to_front();
+        set_footer(61);
+        open_sheet({ 500, conflicts > 1 ? 561 : 525 });
+        window()->set_default_button(&continue_);
+        window()->set_cancel_button(&cancel_);
+    }
+
+protected:
+    void place() override {
+        const ui::Rect c = card();
+        const int x = c.x + 25;
+        replace_.set_bounds({ x, c.y + 315, 300, 20 });
+        both_.set_bounds({ x, c.y + 361, 300, 20 });
+        skip_.set_bounds({ x, c.y + 407, 300, 20 });
+        all_.set_bounds({ x, c.y + 459, 400, 20 });
+        const ui::Theme& t = ui::theme();
+        const int cw = t.fontMedium().width("Continue") + 24;
+        const int xw = t.fontMedium().width("Cancel copy") + 26;
+        continue_.set_bounds({ c.right() - 25 - cw, c.bottom() - 46, cw, 32 });
+        cancel_.set_bounds({ c.right() - 25 - cw - 8 - xw, c.bottom() - 46, xw, 32 });
+    }
+    void paint(ui::Canvas& canvas) override {
+        Sheet::paint(canvas);
+        const ui::Theme& t = ui::theme();
+        const ui::Rect c = card();
+        const int x = c.x + 25;
+        canvas.fill_rounded({ x, c.y + 25, 40, 40 }, 10, t.warningSoft);
+        static ui::Image copyIcon;
+        if (!copyIcon.valid()) load_icon(copyIcon, "copy", 20, t.warning);
+        canvas.image(copyIcon, ui::Point { x + 10, c.y + 35 });
+        char title[160] = {};
+        if (conflicts > 1) {
+            append_uint(title, sizeof(title), static_cast<std::uint64_t>(conflicts));
+            append_text(title, sizeof(title), " files already exist in ");
+        } else {
+            copy_string(title, sizeof(title), incoming.name);
+            append_text(title, sizeof(title), " already exists in ");
+        }
+        append_text(title, sizeof(title), folder);
+        canvas.text({ x, c.y + 81, c.width - 50, 24 }, title, heading18(), t.text, ui::AlignLeft | ui::AlignMiddle, -0.27f);
+        canvas.text({ x, c.y + 111, c.width - 50, 20 }, conflicts > 1 ? "They have the same names as files you are copying."
+                                                                     : "It has the same name as the file you are copying.",
+                    t.font(), t.color("text/strong", t.text));
+        canvas.text({ x, c.y + 131, c.width - 50, 20 }, "Pick what to do with them.", t.font(), t.color("text/strong", t.text));
+        // The comparison.
+        const ui::Rect cmp = { x, c.y + 167, c.width - 50, 131 };
+        canvas.fill_rounded(cmp, 12, t.window);
+        canvas.frame(cmp, t.border, 1, 12);
+        canvas.fill({ cmp.x + cmp.width / 2, cmp.y + 1, 1, cmp.height - 2 }, t.divider);
+        char inLabel[96] = "In ";
+        append_text(inLabel, sizeof(inLabel), folder);
+        side(canvas, { cmp.x, cmp.y, cmp.width / 2, cmp.height }, inLabel, existing,
+             existing.modified > incoming.modified);
+        side(canvas, { cmp.x + cmp.width / 2, cmp.y, cmp.width - cmp.width / 2, cmp.height }, "Copying", incoming,
+             incoming.modified > existing.modified);
+        // The choices' second lines.
+        char line[96] = "Overwrite the files in ";
+        append_text(line, sizeof(line), folder);
+        canvas.text({ x + 28, c.y + 335, 400, 16 }, line, t.fontSmall(), t.textDim);
+        canvas.text({ x + 28, c.y + 381, 400, 16 }, "Copies get \xE2\x80\x9C(2)\xE2\x80\x9D added to their name", t.fontSmall(), t.textDim);
+        copy_string(line, sizeof(line), "Leave the files in ");
+        append_text(line, sizeof(line), folder);
+        append_text(line, sizeof(line), " as they are");
+        canvas.text({ x + 28, c.y + 427, 400, 16 }, line, t.fontSmall(), t.textDim);
+    }
+
+private:
+    static const ui::Font& heading18() {
+        static ui::Font f;
+        static bool tried = false;
+        if (!tried) {
+            tried = true;
+            f.load_em(INSTANTOS_FONTS_DIR "Inter-SemiBold.ttf", 18.0f);
+        }
+        return f.valid() ? f : ui::theme().fontHeading();
+    }
+    void side(ui::Canvas& canvas, const ui::Rect& r, const char* label, const ConflictSide& f, bool newer) {
+        const ui::Theme& t = ui::theme();
+        canvas.text({ r.x + 15, r.y + 14, r.width - 30, 16 }, label, t.fontSmall(), t.textDim);
+        const ui::Rect pic = { r.x + 15, r.y + 42, 40, 40 };
+        if (f.picture.valid()) {
+            ui::Canvas clip = canvas.clipped(pic);
+            clip.image(f.picture, ui::Point { pic.x + (40 - f.picture.width()) / 2, pic.y + (40 - f.picture.height()) / 2 });
+        } else {
+            canvas.fill_rounded(pic, 6, t.subtle);
+            static ui::Image fileIcon;
+            if (!fileIcon.valid()) load_icon(fileIcon, "file", 20, t.kindFile);
+            canvas.image(fileIcon, ui::Point { pic.x + 10, pic.y + 10 });
+        }
+        canvas.text({ r.x + 65, r.y + 38, r.width - 80, 20 }, f.name, t.font(), t.text);
+        char when[48] = {};
+        short_when(f.modified, when, sizeof(when));
+        canvas.text({ r.x + 65, r.y + 58, r.width - 80, 16 }, when, SideNav::mono11(), t.textDim);
+        BrowserEntry e = {};
+        e.size = f.size;
+        char size[24] = {};
+        format_size(e, size, sizeof(size));
+        canvas.text({ r.x + 65, r.y + 74, r.width - 80, 16 }, size, SideNav::mono11(), t.textDim);
+        if (newer) {
+            static ui::Image arrow;
+            if (!arrow.valid()) load_icon(arrow, "arrow-right-circle", 14, t.color("accent/soft-text", t.accent));
+            const int w = 6 + 14 + 4 + t.fontSmallMedium().width("Newer") + 8;
+            const ui::Rect chip = { r.x + 15, r.y + 95, w, 22 };
+            canvas.fill_rounded(chip, 4, t.accentSoft);
+            canvas.image(arrow, ui::Point { chip.x + 6, chip.y + 4 });
+            canvas.text({ chip.x + 24, chip.y + 3, w - 26, 16 }, "Newer", t.fontSmallMedium(), t.color("accent/soft-text", t.accent));
+        }
+    }
+
+    ui::RadioButton replace_;
+    ui::RadioButton both_;
+    ui::RadioButton skip_;
+    ui::CheckBox all_;
+    ui::Button cancel_;
+    ui::Button continue_;
+    char allLabel_[64] = {};
+};
+
+// The copy's progress (Figma Apps 02, bottom right): "Copying to X", a
+// chip while it waits for you, the bar, "424 / 1,248 files".
+class CopyCard : public ui::Control {
+public:
+    using Control::Control;
+    char folder[64] = {};
+    int done = 0;
+    int total = 0;
+    bool waiting = false;
+
+protected:
+    void paint(ui::Canvas& c) override {
+        const ui::Theme& t = ui::theme();
+        const ui::Rect all = { 0, 0, bounds().width, bounds().height };
+        c.fill_rounded(all, 12, t.color("overlay/bg", t.window));
+        c.frame(all, t.color("overlay/border", t.border), 1, 12);
+        static ui::Image copyIcon;
+        if (!copyIcon.valid()) load_icon(copyIcon, "copy", 16, t.color("text/strong", t.text));
+        c.image(copyIcon, ui::Point { 15, 18 });
+        char title[96] = "Copying to ";
+        append_text(title, sizeof(title), folder);
+        c.text({ 39, 16, all.width - 180, 20 }, title, SideNav::semi13(), t.text);
+        if (waiting) {
+            static ui::Image alert;
+            if (!alert.valid()) load_icon(alert, "alert", 14, t.warning);
+            const int w = 6 + 14 + 4 + t.fontSmallMedium().width("Waiting for you") + 8;
+            const ui::Rect chip = { all.width - 15 - w, 15, w, 22 };
+            c.fill_rounded(chip, 4, t.warningSoft);
+            c.image(alert, ui::Point { chip.x + 6, chip.y + 4 });
+            c.text({ chip.x + 24, chip.y + 3, w - 26, 16 }, "Waiting for you", t.fontSmallMedium(), t.warning);
+        }
+        const ui::Rect bar = { 15, 46, all.width - 30, 4 };
+        c.fill_rounded(bar, 2, t.subtle);
+        const int filled = total > 0 ? bar.width * done / total : 0;
+        if (filled > 0) c.fill_rounded({ bar.x, bar.y, filled, 4 }, 2, waiting ? t.warning : t.accent);
+        char line[64] = {};
+        append_uint(line, sizeof(line), static_cast<std::uint64_t>(done));
+        append_text(line, sizeof(line), " / ");
+        append_uint(line, sizeof(line), static_cast<std::uint64_t>(total));
+        c.text({ 15, 60, 200, 16 }, line, SideNav::mono11(), t.color("text/strong", t.text));
+        const int lw = SideNav::mono11().width(line);
+        c.text({ 15 + lw + 6, 60, 200, 16 }, waiting ? "files \xC2\xB7 paused" : "files", t.fontSmall(), t.textDim);
+    }
+};
+
 class FileBrowser : public ui::Window {
     // Docked in this order: the toolbar and its line, the sidebar and its
     // line, the preview pane, then the content (Figma Apps 01).
@@ -1004,6 +1234,32 @@ class FileBrowser : public ui::Window {
     ui::Label toast_{&content_};
     ui::Menu* menu_ = nullptr;
     int toastTimer_ = 0;
+    CopyCard copyCard_{&content_};
+    ConflictSheet conflict_{this};
+    // Copy and paste (Ctrl+C / Ctrl+X / Ctrl+V): the paths copied, then a
+    // job of steps (folders to make, files to copy) run on a timer.
+    static constexpr int kClip = 64;
+    static constexpr int kJobs = 1024;
+    char clip_[kClip][256] = {};
+    int clipCount_ = 0;
+    bool clipCut_ = false;
+    struct Step {
+        char from[256];
+        char to[256];
+        bool dir;
+        bool top;     // one of the copied items itself (a cut removes it after)
+    };
+    Step* steps_ = nullptr;
+    int stepCount_ = 0;
+    int stepAt_ = 0;
+    int files_ = 0;
+    int filesDone_ = 0;
+    int conflicts_ = 0;
+    int policy_ = 0;          // 0 ask, 1 replace, 2 keep both, 3 skip (for all)
+    int jobTimer_ = 0;
+    bool jobWaiting_ = false;
+    bool jobCut_ = false;
+    char jobFolder_[256] = {};
     bool gridMode_ = false;
     // What the folder is: a real folder, or Recent / Starred (a list of paths).
     enum Listing { RealFolder, RecentFiles, StarredFiles };
@@ -1091,6 +1347,7 @@ class FileBrowser : public ui::Window {
         grid_.programIcon = &programBig_;
         toast_.set_font(&t.fontSmall()).set_color(&ui::Theme::textDim);
         toast_.set_visible(false);
+        copyCard_.set_visible(false);
         {
             char key[64] = {};
             user_key(key, sizeof(key), "files.view");
@@ -1178,6 +1435,10 @@ class FileBrowser : public ui::Window {
     int selected_row() const { return gridMode_ ? grid_.selected : list_.selected(); }
 
     void on_timer(int id) override {
+        if (id == jobTimer_) {
+            run_job();
+            return;
+        }
         if (id == toastTimer_) {
             toastTimer_ = 0;
             toast_.set_visible(false);
@@ -1196,6 +1457,14 @@ class FileBrowser : public ui::Window {
         }
         if (key.ctrl() && key.key == std::KeyH) {
             toggle_system_folders();
+            return true;
+        }
+        if (key.ctrl() && (key.key == std::KeyC || key.key == std::KeyX) && focused_control() != &search_) {
+            copy_selection(key.key == std::KeyX);
+            return true;
+        }
+        if (key.ctrl() && key.key == std::KeyV && focused_control() != &search_) {
+            paste_here();
             return true;
         }
         if (key.ctrl()) {
@@ -1801,12 +2070,17 @@ class FileBrowser : public ui::Window {
         char path[256];
         entry_path(currentPath_, entry, path, sizeof(path));
         const bool starred = is_starred(path);
+        static ui::Image paste;
+        load_icon(paste, "clipboard", 16, t.text);
         menu_->clear();
         menu_->add(starred ? "Remove star" : "Star", &star);
         menu_->add("Copy path", &copy);
         menu_->add("Show in folder", &folder, false, listing_ != RealFolder);
         menu_->add_separator();
         menu_->add("Move to Trash", &trash, true);
+        menu_->add_separator();
+        menu_->add("Copy", &copy);
+        menu_->add("Paste here", &paste, false, clipCount_ > 0 && listing_ == RealFolder);
         static char chosen[256];
         copy_string(chosen, sizeof(chosen), path);
         menu_->on_choose = [this, starred](int i) {
@@ -1828,6 +2102,10 @@ class FileBrowser : public ui::Window {
                 navigate(parent, keep);
             } else if (i == 4) {
                 move_to_trash(chosen);
+            } else if (i == 6) {
+                copy_selection(false);
+            } else if (i == 7) {
+                paste_here();
             }
         };
         const ui::Rect b = preview_.more_.bounds();
@@ -1909,6 +2187,263 @@ class FileBrowser : public ui::Window {
         }
         set_message("Moved to the Trash", false);
         load_directory();
+    }
+
+    // ---- copy and paste --------------------------------------------------------
+
+    void copy_selection(bool cut) {
+        const int row = selected_row();
+        if (row < 0 || static_cast<std::uint32_t>(row) >= visibleCount_) return;
+        entry_path(currentPath_, gEntries[visible_[row]], clip_[0], sizeof(clip_[0]));
+        clipCount_ = 1;
+        clipCut_ = cut;
+        ic_set_text(clip_[0], std::strlen(clip_[0]));
+        set_message(cut ? "Cut: paste it where it goes (Ctrl+V)" : "Copied: paste it where it goes (Ctrl+V)", false);
+    }
+
+    static const char* base_of(const char* path) {
+        const char* base = path;
+        for (const char* c = path; *c; ++c) {
+            if (*c == '/' && c[1]) base = c + 1;
+        }
+        return base;
+    }
+
+    // Steps for `from` copied to `to`: the folder, then what is in it.
+    void add_steps(const char* from, const char* to, bool top, int depth) {
+        if (stepCount_ >= kJobs || depth > 12) return;
+        std::Stat st = {};
+        if (std::stat(from, &st) == fail) return;
+        const bool dir = (st.st_mode & 0170000) == 0040000;
+        Step& step = steps_[stepCount_++];
+        copy_string(step.from, sizeof(step.from), from);
+        copy_string(step.to, sizeof(step.to), to);
+        step.dir = dir;
+        step.top = top;
+        if (!dir) {
+            ++files_;
+            std::Stat there = {};
+            if (std::stat(to, &there) != fail) ++conflicts_;
+            return;
+        }
+        std::DirEntry found[64];
+        const std::uint64_t n = std::readdir(from, found, 64);
+        for (std::uint64_t i = 0; n != fail && i < n && i < 64; ++i) {
+            if (std::strcmp(found[i].name, ".") == 0 || std::strcmp(found[i].name, "..") == 0) continue;
+            char a[256], b[256];
+            build_child_path(from, found[i].name, a, sizeof(a));
+            build_child_path(to, found[i].name, b, sizeof(b));
+            add_steps(a, b, false, depth + 1);
+        }
+    }
+
+    void paste_here() {
+        if (clipCount_ == 0 || listing_ != RealFolder || jobTimer_) return;
+        if (!steps_) steps_ = new Step[kJobs];
+        stepCount_ = stepAt_ = files_ = filesDone_ = conflicts_ = 0;
+        policy_ = 0;
+        jobCut_ = clipCut_;
+        copy_string(jobFolder_, sizeof(jobFolder_), currentPath_);
+        for (int i = 0; i < clipCount_; ++i) {
+            char to[256];
+            build_child_path(currentPath_, base_of(clip_[i]), to, sizeof(to));
+            if (std::strcmp(to, clip_[i]) == 0 && !clipCut_) {
+                // Pasting where it is: a copy beside it.
+                free_name(to, sizeof(to));
+            }
+            const std::size_t n = std::strlen(clip_[i]);
+            if (std::strncmp(currentPath_, clip_[i], n) == 0 && (currentPath_[n] == '/' || currentPath_[n] == '\0')) {
+                set_message("A folder can't go into itself", true);
+                return;
+            }
+            add_steps(clip_[i], to, true, 0);
+        }
+        if (stepCount_ == 0) return;
+        copy_string(copyCard_.folder, sizeof(copyCard_.folder), path_is_root(jobFolder_) ? "System" : base_of(jobFolder_));
+        copyCard_.done = 0;
+        copyCard_.total = files_;
+        copyCard_.waiting = false;
+        const ui::Rect c = content_.bounds();
+        copyCard_.set_bounds({ c.width - 16 - 360, c.height - 16 - 91, 360, 91 });
+        copyCard_.set_visible(true);
+        copyCard_.bring_to_front();
+        jobTimer_ = set_timer(15, true);
+    }
+
+    // "name (2).ext", "name (3).ext" ... the first one free.
+    static void free_name(char* path, std::size_t size) {
+        char stem[256], ext[64] = {};
+        copy_string(stem, sizeof(stem), path);
+        char* slash = nullptr;
+        for (char* c = stem; *c; ++c) {
+            if (*c == '/') slash = c;
+        }
+        char* dot = nullptr;
+        for (char* c = slash ? slash + 1 : stem; *c; ++c) {
+            if (*c == '.') dot = c;
+        }
+        if (dot && dot != (slash ? slash + 1 : stem)) {
+            copy_string(ext, sizeof(ext), dot);
+            *dot = '\0';
+        }
+        for (int n = 2; n < 1000; ++n) {
+            char candidate[256] = {};
+            copy_string(candidate, sizeof(candidate), stem);
+            append_text(candidate, sizeof(candidate), " (");
+            append_uint(candidate, sizeof(candidate), static_cast<std::uint64_t>(n));
+            append_text(candidate, sizeof(candidate), ")");
+            append_text(candidate, sizeof(candidate), ext);
+            std::Stat st = {};
+            if (std::stat(candidate, &st) == fail) {
+                copy_string(path, size, candidate);
+                return;
+            }
+        }
+    }
+
+    static bool copy_one(const char* from, const char* to) {
+        const std::FileHandle in = std::open(from, O_RDONLY);
+        if (in == fail) return false;
+        const std::FileHandle out = std::open(to, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+        if (out == fail) {
+            std::close(in);
+            return false;
+        }
+        static char buffer[65536];
+        bool ok = true;
+        for (;;) {
+            const std::uint64_t n = std::read(in, buffer, sizeof(buffer));
+            if (n == 0 || n == fail) break;
+            if (std::write(out, buffer, n) != n) {
+                ok = false;
+                break;
+            }
+        }
+        std::close(in);
+        std::close(out);
+        return ok;
+    }
+
+    void finish_job(const char* message, bool error) {
+        if (jobTimer_) kill_timer(jobTimer_);
+        jobTimer_ = 0;
+        copyCard_.set_visible(false);
+        if (jobCut_) clipCount_ = 0;
+        set_message(message, error);
+        if (std::strcmp(currentPath_, jobFolder_) == 0) load_directory(selected_name());
+    }
+
+    // A few steps a tick (about 8 ms of work), so the window keeps up.
+    void run_job() {
+        if (jobWaiting_) return;
+        const std::uint64_t start = std::gettime();
+        while (stepAt_ < stepCount_ && std::gettime() - start < 8) {
+            Step& step = steps_[stepAt_];
+            if (step.dir) {
+                if (jobCut_ && step.top && std::strcmp(step.from, step.to) != 0 &&
+                    _syscall_impl(static_cast<std::uint64_t>(std::Syscall::Rename), reinterpret_cast<std::uint64_t>(step.from),
+                                  reinterpret_cast<std::uint64_t>(step.to), 0) < 0x8000000000000000ull) {
+                    // Moved whole: skip what is inside it.
+                    const std::size_t n = std::strlen(step.from);
+                    int next = stepAt_ + 1;
+                    while (next < stepCount_ && std::strncmp(steps_[next].from, step.from, n) == 0 && steps_[next].from[n] == '/') {
+                        if (!steps_[next].dir) ++filesDone_;
+                        ++next;
+                    }
+                    stepAt_ = next;
+                    continue;
+                }
+                std::mkdir(step.to, 0755);
+                ++stepAt_;
+                continue;
+            }
+            std::Stat there = {};
+            if (std::stat(step.to, &there) != fail) {
+                if (policy_ == 0) {
+                    ask_conflict(step);
+                    return;
+                }
+                if (policy_ == 3) {   // skip
+                    ++stepAt_;
+                    ++filesDone_;
+                    continue;
+                }
+                if (policy_ == 2) free_name(step.to, sizeof(step.to));
+            }
+            if (jobCut_ && _syscall_impl(static_cast<std::uint64_t>(std::Syscall::Rename), reinterpret_cast<std::uint64_t>(step.from),
+                                         reinterpret_cast<std::uint64_t>(step.to), 0) < 0x8000000000000000ull) {
+                // Moved.
+            } else if (!copy_one(step.from, step.to)) {
+                char line[200] = "Couldn't copy ";
+                append_text(line, sizeof(line), base_of(step.from));
+                finish_job(line, true);
+                return;
+            } else if (jobCut_) {
+                std::unlink(step.from);
+            }
+            ++stepAt_;
+            ++filesDone_;
+        }
+        copyCard_.done = filesDone_;
+        copyCard_.invalidate();
+        if (stepAt_ >= stepCount_) {
+            char line[96] = {};
+            append_uint(line, sizeof(line), static_cast<std::uint64_t>(filesDone_));
+            append_text(line, sizeof(line), filesDone_ == 1 ? " file " : " files ");
+            append_text(line, sizeof(line), jobCut_ ? "moved" : "copied");
+            finish_job(line, false);
+        }
+    }
+
+    // The file is there already: ask (with both side by side).
+    void ask_conflict(Step& step) {
+        jobWaiting_ = true;
+        copyCard_.waiting = true;
+        copyCard_.invalidate();
+        auto fill = [](ConflictSide& side, const char* path) {
+            copy_string(side.name, sizeof(side.name), base_of(path));
+            std::Stat st = {};
+            std::stat(path, &st);
+            side.modified = st.st_mtime;
+            side.size = st.st_size;
+            side.picture.reset();
+            if (is_image_name(path) && side.picture.load(path) && side.picture.width() > 0) {
+                const int w = side.picture.width(), h = side.picture.height();
+                if (w >= h) side.picture.resize(40 * w / h, 40);
+                else side.picture.resize(40, 40 * h / w);
+            }
+        };
+        fill(conflict_.existing, step.to);
+        fill(conflict_.incoming, step.from);
+        copy_string(conflict_.folder, sizeof(conflict_.folder), path_is_root(jobFolder_) ? "System" : base_of(jobFolder_));
+        conflict_.conflicts = conflicts_ > 0 ? conflicts_ : 1;
+        conflict_.on_answer = [this](int choice, bool all) {
+            jobWaiting_ = false;
+            copyCard_.waiting = false;
+            if (choice < 0) {
+                finish_job("Copy cancelled", false);
+                return;
+            }
+            Step& now = steps_[stepAt_];
+            if (all) policy_ = choice;
+            if (choice == 3) {
+                ++stepAt_;
+                ++filesDone_;
+            } else {
+                if (choice == 2) free_name(now.to, sizeof(now.to));
+                if (choice == 1 || choice == 2) {
+                    if (!copy_one(now.from, now.to)) {
+                        finish_job("Couldn't copy it", true);
+                        return;
+                    }
+                    if (jobCut_) std::unlink(now.from);
+                }
+                ++stepAt_;
+                ++filesDone_;
+            }
+            --conflicts_;
+        };
+        conflict_.show();
     }
 
     void open_entry(int row) {
