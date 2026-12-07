@@ -459,7 +459,7 @@ void act(Action a, int screenW, int barY) {
     case ActOpen: open_item(item); break;
     case ActWithNotes: if (it) launch_app_bundle_with("Notepad", it->path, nullptr); break;
     case ActWithBrowser:
-        if (it && !launch_app_bundle_with("Ladybird", it->path, nullptr)) launch_app_bundle_with("NetSurf", it->path, nullptr);
+        if (it && !launch_app_bundle_with("Ladybird", it->path, nullptr)) launch_app_bundle_with("Browser", it->path, nullptr);
         break;
     case ActWithOther: start_menu_toggle(); break;
     case ActCut:

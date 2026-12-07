@@ -32,13 +32,14 @@ static int clamp(int v, int lo, int hi) {
 }
 
 int main(int argc, char** argv) {
-    // Leave room for the window frame and the taskbar.
+    // Leave room for the window frame and the taskbar: at 1440x900 the
+    // window of Figma "Apps · 10 Browser" (1238x766 inside its title bar).
     int width = 1024, height = 700;
     struct fb_info fb;
     memset(&fb, 0, sizeof(fb));
     if (sys_fb_info(&fb) == 0 && fb.width && fb.height) {
-        width = clamp((int)fb.width - 120, 640, 1280);
-        height = clamp((int)fb.height - 170, 400, 900);
+        width = clamp((int)fb.width - 202, 640, 1720);
+        height = clamp((int)fb.height - 134, 400, 1000);
     }
     char w[16], h[16];
     snprintf(w, sizeof(w), "%d", width);

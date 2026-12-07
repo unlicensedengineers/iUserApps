@@ -81,10 +81,10 @@ struct PinnedSlot {
 constexpr PinnedSlot kPinnedSlots[kPinnedCount] = {
     { { { "Files", "/bin/file-browser", "Files", "folder" } }, 1, 1 },
     { { { "Terminal", "/bin/terminal", "Terminal", "terminal" } }, 1, 0 },
-    // The browser: Ladybird when it is installed, else NetSurf (part of the
-    // system image).
+    // The browser: Ladybird when it is installed, else Browser (NetSurf,
+    // part of the system image).
     { { { "Ladybird", "/opt/ladybird/bin/ladybird", "Ladybird", "globe" },
-        { "NetSurf", "/bin/netsurf", "NetSurf", "globe" } }, 2, 4 },
+        { "Browser", "/bin/netsurf", "Browser", "globe" } }, 2, 4 },
     { { { "Store", "", "Store", "package" } }, 1, 9 },
     { { { "Music", "", "Music", "music" } }, 1, 10 },
     { { { "Settings", "", "Settings", "settings" } }, 1, 7 },

@@ -1,7 +1,7 @@
-// The NetSurf browser, /Apps/NetSurf (plans/layout.md): the taskbar's Web
-// tile when Ladybird is not installed.
+// Browser: NetSurf in the Zandex design, /Apps/NetSurf (plans/layout.md):
+// the taskbar's Web tile when Ladybird is not installed.
 {
-	"name": "NetSurf",
+	"name": "Browser",
 	"description": {
 		"default": "A small web browser",
 		"fr-FR": "Un petit navigateur web",
@@ -10,6 +10,6 @@
 	"icon": "netsurf.svg",
 	"keywords": ["browser", "web", "internet", "www"],
 	"extra": {
-		"window": "NetSurf",
+		"window": "Browser",
 	},
 }

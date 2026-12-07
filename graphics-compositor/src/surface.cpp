@@ -161,7 +161,7 @@ Rect window_control_rect(const std::WindowInfo& window, int control) {
 
 int title_icon_index(const char* title) {
     static const char* const kTitles[kTitleIconCount - 1] = { "Terminal", "Files", "Background Switcher",
-                                                               "Cube", "NetSurf", "Notepad", "System monitor",
+                                                               "Cube", "Browser", "Notepad", "System monitor",
                                                                "Settings", "Install Zandex", "Store", "Music",
                                                                "Calendar", "Calculator", "Clock", "Mail", "Weather" };
     // A pinned app's windows by its slot (any of the slot's choices), then

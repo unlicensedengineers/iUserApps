@@ -45,7 +45,7 @@ constexpr int kMaxResults = 24;
 // The pinned apps by default, in the design's order (Figma 03 Launcher):
 // the first installed bundle of each choice; apps not installed are left out.
 const char* const kDefaultPins[][2] = {
-    { "Files", nullptr },  { "Terminal", nullptr }, { "Ladybird", "NetSurf" }, { "Store", nullptr },
+    { "Files", nullptr },  { "Terminal", nullptr }, { "Ladybird", "Browser" }, { "Store", nullptr },
     { "Music", nullptr },  { "Settings", nullptr }, { "Photos", nullptr },     { "Mail", nullptr },
     { "Calendar", nullptr }, { "Notes", "Notepad" }, { "Calculator", nullptr }, { "System monitor", "Task Manager" },
 };
@@ -630,7 +630,7 @@ void search() {
     for (int k = 0; ai < appCount && k < 3; ++k) add_result(apps[ai++]);
     for (int k = 0; si < settingCount && k < 3; ++k) add_result(settings[si++]);
     for (int k = 0; fi < fileCount && k < 3; ++k) add_result(files[fi++]);
-    if (gResultCount > 0 && (app_named("Ladybird") >= 0 || app_named("NetSurf") >= 0)) {
+    if (gResultCount > 0 && (app_named("Ladybird") >= 0 || app_named("Browser") >= 0)) {
         Result r = {};
         r.kind = ResultKind::Web;
         add_result(r);
@@ -822,7 +822,7 @@ void act(const Result& r, Action action) {
         }
         url[n] = '\0';
         int a = app_named("Ladybird");
-        if (a < 0) a = app_named("NetSurf");
+        if (a < 0) a = app_named("Browser");
         close_menu();
         if (a >= 0) spawn_with(gApps[a].launch, url);
         return;
