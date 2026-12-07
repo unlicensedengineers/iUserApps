@@ -1,0 +1,13 @@
+// Photos, the picture viewer, /Apps/Photos (Figma Apps 06).
+{
+	"name": "Photos",
+	"description": {
+		"default": "See the pictures in your Pictures folder",
+	},
+	"launch": "photos.app",
+	"icon": "photos.svg",
+	"keywords": ["photos", "pictures", "images", "viewer", "png", "jpg"],
+	"extra": {
+		"window": "Photos",
+	},
+}

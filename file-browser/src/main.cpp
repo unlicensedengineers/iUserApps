@@ -2462,6 +2462,19 @@ class FileBrowser : public ui::Window {
             navigate(target);
             return;
         }
+        if (!entry.executable && is_image_name(entry.dir.name)) {
+            // Pictures open in Photos.
+            static ui::AppManifest photos;
+            if (ui::find_app("Photos", photos)) {
+                const char* const argv[] = { photos.launch, target, nullptr };
+                if (std::spawn(photos.launch, argv) != fail) {
+                    char recentKey[96] = {};
+                    user_key(recentKey, sizeof(recentKey), "recent.files");
+                    is_push(recentKey, target, 20);
+                    return;
+                }
+            }
+        }
         if (!entry.executable) {
             // Recent files remember it (the launcher lists them too).
             char recentKey[96] = {};
