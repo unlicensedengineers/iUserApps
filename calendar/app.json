@@ -1,0 +1,13 @@
+// Calendar, /Apps/Calendar (Figma Apps 11): your events by day, week or month.
+{
+	"name": "Calendar",
+	"description": {
+		"default": "Plan your days and weeks",
+	},
+	"launch": "calendar.app",
+	"icon": "calendar.svg",
+	"keywords": ["calendar", "events", "agenda", "week", "month", "schedule"],
+	"extra": {
+		"window": "Calendar",
+	},
+}

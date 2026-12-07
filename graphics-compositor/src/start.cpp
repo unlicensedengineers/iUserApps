@@ -391,6 +391,8 @@ ui::Color app_colour(const App& app) {
         { "Terminal", "app/green" },   { "Files", "app/blue" },      { "Wallpapers", "app/orange" },
         { "Cube", "app/violet" },      { "Tiles", "app/coral" },     { "Notepad", "app/yellow" },   { "Notes", "app/yellow" },
         { "System", "app/green" },     { "Music", "app/coral" },     { "Photos", "app/orange" },
+        { "Calendar", "app/coral" },   { "Calculator", "app/orange" }, { "Clock", "app/teal" },
+        { "Mail", "app/blue" },        { "Weather", "app/yellow" },
         { "Task", "app/green" },       { "Settings", "text/strong" }, { "Store", "app/violet" },
         { "Install", "app/blue" },     { "NetSurf", "app/teal" },    { "Ladybird", "app/teal" },
         { "Chromium", "app/teal" },    { "Browser", "app/teal" },
