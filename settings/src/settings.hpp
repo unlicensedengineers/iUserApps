@@ -50,6 +50,7 @@ const ui::Font& semi13();      // Inter SemiBold 13
 const ui::Font& heading18();   // Inter SemiBold 18
 const ui::Font& mono11();      // JetBrains Mono 11
 const ui::Font& mono12();      // JetBrains Mono 12
+const ui::Font& heading48();   // Inter SemiBold 48 (Identify's number)
 // The account's key for a setting the desktop reads: "user.NAME.KEY".
 void user_setting_key(char* out, std::size_t size, const char* key);
 
@@ -91,6 +92,11 @@ public:
     Row& set_value_right(int x) { valueRight_ = x; return *this; }
     // A deep link or search landed here: tinted for a moment.
     Row& set_highlight(bool on) { highlight_ = on; invalidate(); return *this; }
+    // A choice among the card's rows: a radio at the left (0 off, 1 on);
+    // the row is clickable.
+    Row& set_radio(int state) { radio_ = state; invalidate(); return *this; }
+    // An app's icon tile (28, its own colour) instead of the line icon.
+    Row& set_tile(const char* iconName, Color glyph) { tile_ = iconName; tileColor_ = glyph; invalidate(); return *this; }
     const char* title() const { return title_; }
 
     ui::Callback<void()> on_click;
@@ -102,7 +108,7 @@ protected:
     void mouse_enter() override { invalidate(); }
     void mouse_leave() override { invalidate(); }
     void focus_changed(bool) override { invalidate(); }
-    bool focusable() const override { return link_; }
+    bool focusable() const override { return link_ || radio_ >= 0; }
     Rect focus_ring(int* radius) const override;
 
 private:
@@ -116,6 +122,9 @@ private:
     bool indent_ = false;
     bool highlight_ = false;
     int valueRight_ = 0;
+    int radio_ = -1;
+    const char* tile_ = nullptr;
+    Color tileColor_ = {};
 };
 
 // The top of a page: an icon tile, a headline, a detail line; buttons and

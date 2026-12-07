@@ -23,7 +23,7 @@ constexpr int kMaxResults = 6;
 constexpr int kPendingNone = 0;
 
 // The nav pane's categories, in order (§2.5).
-const char* const kCategories[] = { "home", "system", "devices", "network", "personalization", "apps",
+const char* const kCategories[] = { "home", "system", "network", "devices", "personalization", "apps",
                                     "accounts", "time", "accessibility", "privacy", "update" };
 constexpr int kCategoryCount = sizeof(kCategories) / sizeof(kCategories[0]);
 
@@ -354,21 +354,22 @@ void SettingsApp::update_header() {
     const int left = kNavWidth + columnX_;
     const bool hasBack = historyCount_ > 0;
     const bool hasParent = page_ && page_->parent;
-    backButton_.set_visible(hasBack);
-    backButton_.set_bounds({ left - 4, 18, 32, 28 });
-    int x = hasBack ? left + 36 : left - 8;
+    // The design: no back button (Alt+Left and the breadcrumb go back); a
+    // sub-page's parent as a breadcrumb at 24, the title at 42 (24 on a top
+    // page).
+    (void)hasBack;
+    backButton_.set_visible(false);
     if (hasParent) {
         const PageInfo* parent = find_page(page_->parent);
         crumb_.set_text(parent ? parent->title : "");
-        const int w = ui::theme().font().width(crumb_.text()) + 24;
-        crumb_.set_bounds({ x, 18, w, 28 });
+        crumb_.set_style(ui::Button::Style::Crumb);
+        const int w = ui::theme().fontSmallMedium().width(crumb_.text());
+        crumb_.set_bounds({ left, 24, w, 16 });
         crumb_.set_visible(true);
-        x += w;
-        title_.set_bounds({ left, 46, columnWidth_, 40 });
+        title_.set_bounds({ left, 42, columnWidth_, 32 });
     } else {
         crumb_.set_visible(false);
-        // Under the back button when there is one, as on a sub-page.
-        title_.set_bounds({ left, hasBack ? 46 : 24, columnWidth_, 40 });
+        title_.set_bounds({ left, 24, columnWidth_, 32 });
     }
     title_.set_text(page_ ? page_->title : "");
     invalidate({ kNavWidth, 0, client_size().width - kNavWidth, kHeaderHeight });
@@ -393,9 +394,9 @@ void SettingsApp::on_paint(ui::Canvas& canvas, const Rect& dirty) {
     canvas.fill({ kNavWidth - 1, 0, 1, size.height }, t.divider);
     // The breadcrumb's chevron.
     if (crumb_.visible()) {
-        if (const ui::Image* chevron = icon("chevron", t.textDim, 16)) {
+        if (const ui::Image* chevron = icon("chevron-right", t.textDisabled, 12)) {
             const Rect b = crumb_.bounds();
-            canvas.image(*chevron, ui::Point { b.right() - 6, b.y + (b.height - 16) / 2 });
+            canvas.image(*chevron, ui::Point { b.right() + 4, b.y + 2 });
         }
     }
 }
@@ -451,6 +452,12 @@ void SettingsApp::clear_page() {
 ui::Control* SettingsApp::content() { return view_.content(); }
 
 void SettingsApp::on_timer(int id) {
+    if (id == identifyTimer_) {
+        identifyTimer_ = 0;
+        identifyStage_ = nullptr;   // a rebuild drew it afresh
+        if (page_ && std::strcmp(page_->id, "display") == 0) rebuild();
+        return;
+    }
     if (id == gPendingTimer) {
         gPendingTimer = 0;
         const bool rebuildOnly = gPendingRebuild && !gPendingPage;
@@ -574,12 +581,13 @@ void SettingsApp::flash(const char* title) {
 
 // ---- the page builder -------------------------------------------------------------
 
+// A group's heading (Figma: SemiBold 14, 8 above its card).
 void SettingsApp::heading(const char* text) {
-    y_ += 16;
+    if (y_ > 8) y_ += 14;   // none above the page's first group
     ui::Label* label = own(new ui::Label(content(), text));
     label->set_font(&ui::theme().fontTitle());
-    label->set_bounds({ columnX_, y_, columnWidth_, 24 });
-    y_ += 32;
+    label->set_bounds({ columnX_, y_, columnWidth_, 20 });
+    y_ += 28;
 }
 
 void SettingsApp::note(const char* text, Color color) {
@@ -622,13 +630,13 @@ Card* SettingsApp::begin_card() {
     return card_;
 }
 
-Row* SettingsApp::row(const char* iconName, const char* title, const char* description) {
+Row* SettingsApp::row(const char* iconName, const char* title, const char* description, int height) {
     if (!card_) begin_card();
     Row* r = own(new Row(card_));
     r->set_icon(iconName).set_title(title);
     if (description) r->set_description(description);
     r->set_divider(cardRows_ > 0);
-    const int h = description ? 64 : 52;
+    const int h = height > 0 ? height : description ? 59 : 52;   // the design's rows
     r->set_bounds({ 0, cardY_, columnWidth_, h });
     cardY_ += h;
     ++cardRows_;
@@ -643,7 +651,7 @@ void SettingsApp::end_card() {
     Rect b = card_->bounds();
     b.height = cardY_;
     card_->set_bounds(b);
-    y_ += cardY_ + 8;
+    y_ += cardY_ + 6;   // 20 to the next group's heading
     card_ = nullptr;
 }
 
@@ -667,8 +675,16 @@ ui::Button* SettingsApp::button(Row* r, const char* text, ui::Button::Style styl
 
 ui::Select* SettingsApp::select(Row* r, int width) {
     ui::Select* s = own(new ui::Select(r));
-    place_right(r, s, width, 36);
+    place_right(r, s, width, 32);
     return s;
+}
+
+// The design's toggle with its word ("On", "Off") to the left.
+ui::Switch* SettingsApp::toggle(Row* r, bool on) {
+    ui::Switch* sw = own(new ui::Switch(r, on ? "On" : "Off"));
+    sw->set_on(on);
+    place_right(r, sw, 36 + 10 + 22, 20);
+    return sw;
 }
 
 void SettingsApp::link(Row* r, const char* page) {

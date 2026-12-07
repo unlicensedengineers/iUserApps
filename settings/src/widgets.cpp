@@ -222,14 +222,32 @@ void Row::paint(ui::Canvas& canvas) {
     if (divider_) {
         canvas.fill({ indent_ ? 52 : 0, 0, indent_ ? w - 52 : w, 1 }, t.divider);
     }
+    // The design's row: a 16 px icon at 16, the text at 44.
     int x = 16;
-    if (icon_) {
-        if (const ui::Image* image = icon(icon_, unavailable_ ? t.textDisabled : t.text, 20)) {
-            canvas.image(*image, ui::Point { 16, (h - 20) / 2 });
+    const Color strong = t.color("text/strong", t.text);
+    if (radio_ >= 0) {
+        const ui::Point c = { 16 + 9, h / 2 };
+        if (radio_ > 0) {
+            canvas.fill_circle(c, 9, unavailable_ ? t.textDisabled : t.accent);
+            canvas.fill_circle(c, 3, t.accentText);
+        } else {
+            canvas.fill_circle(c, 9, hovered() && !unavailable_ ? t.textDim : t.borderControl);
+            canvas.fill_circle(c, 8, t.window);
         }
-        x = 52;
+        x = 46;
+    } else if (tile_) {
+        canvas.fill_rounded({ 16, (h - 28) / 2, 28, 28 }, 6, t.subtle);
+        if (const ui::Image* image = icon(tile_, tileColor_, 14)) {
+            canvas.image(*image, ui::Point { 23, (h - 14) / 2 });
+        }
+        x = 56;
+    } else if (icon_) {
+        if (const ui::Image* image = icon(icon_, unavailable_ ? t.textDisabled : strong, 16)) {
+            canvas.image(*image, ui::Point { 16, (h - 16) / 2 });
+        }
+        x = 44;
     } else if (indent_) {
-        x = 52;
+        x = 44;
     }
     const int right = valueRight_ > 0 ? valueRight_ : (link_ ? w - 44 : w - 16);
     int valueWidth = 0;
@@ -242,14 +260,14 @@ void Row::paint(ui::Canvas& canvas) {
     const int textWidth = right - valueWidth - x - 8;
     const Color titleColor = unavailable_ ? t.textDisabled : t.text;
     if (description_[0]) {
-        canvas.text({ x, h / 2 - 20, textWidth, 20 }, title_, t.font(), titleColor);
-        canvas.text({ x, h / 2 + 1, textWidth, 18 }, description_, t.fontSmall(),
+        canvas.text({ x, (h - 38) / 2, textWidth, 20 }, title_, t.font(), titleColor);
+        canvas.text({ x, (h - 38) / 2 + 22, textWidth, 16 }, description_, t.fontSmall(),
                     unavailable_ ? t.textDisabled : t.textDim);
     } else {
         canvas.text({ x, 0, textWidth, h }, title_, t.font(), titleColor);
     }
     if (link_) {
-        if (const ui::Image* chevron = icon("chevron", hovered() ? t.text : t.textDim, 16)) {
+        if (const ui::Image* chevron = icon("chevron-right", hovered() ? t.text : t.textDim, 16)) {
             canvas.image(*chevron, ui::Point { w - 32, (h - 16) / 2 });
         }
     }
@@ -261,7 +279,7 @@ Rect Row::focus_ring(int* radius) const {
 }
 
 bool Row::key_down(const ui::KeyEvent& key) {
-    if (link_ && (key.key == std::KeyEnter || key.key == std::KeypadEnter || key.key == std::KeySpace)) {
+    if ((link_ || radio_ >= 0) && (key.key == std::KeyEnter || key.key == std::KeypadEnter || key.key == std::KeySpace)) {
         if (on_click) on_click();
         return true;
     }
@@ -269,7 +287,7 @@ bool Row::key_down(const ui::KeyEvent& key) {
 }
 
 void Row::mouse_up(const ui::MouseEvent& mouse) {
-    if (link_ && mouse.button == ui::MouseLeft && Rect { 0, 0, bounds().width, bounds().height }.contains(mouse.x, mouse.y)) {
+    if ((link_ || radio_ >= 0) && mouse.button == ui::MouseLeft && Rect { 0, 0, bounds().width, bounds().height }.contains(mouse.x, mouse.y)) {
         if (on_click) on_click();
     }
 }
@@ -467,6 +485,11 @@ const ui::Font& heading18() {
     static ui::Font f;
     static bool tried = false;
     return em_font(f, tried, "Inter-SemiBold.ttf", 18.0f, ui::theme().fontHeading());
+}
+const ui::Font& heading48() {
+    static ui::Font f;
+    static bool tried = false;
+    return em_font(f, tried, "Inter-SemiBold.ttf", 48.0f, ui::theme().fontHeading());
 }
 const ui::Font& mono11() {
     static ui::Font f;

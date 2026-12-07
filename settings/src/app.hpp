@@ -125,9 +125,10 @@ private:
     StatusCard* status(const char* iconName, Color tile, Color glyph, const char* headline, const char* detail,
                        int height = 96);
     Card* begin_card();
-    Row* row(const char* iconName, const char* title, const char* description = nullptr);
+    Row* row(const char* iconName, const char* title, const char* description = nullptr, int height = 0);
     void end_card();
     // Puts `control` at the right of `row` (width x height), centred.
+    ui::Switch* toggle(Row* r, bool on);
     template <class T> T* at_right(Row* row, T* control, int width, int height) {
         place_right(row, control, width, height);
         return control;
@@ -162,9 +163,9 @@ private:
 
     static constexpr int kMaxOwned = 320;
     static constexpr int kNavWidth = 256;
-    static constexpr int kHeaderHeight = 92;   // with a back button or breadcrumb
+    static constexpr int kHeaderHeight = 86;   // with a breadcrumb (Figma 02: the page 94 down)
     static constexpr int kHeaderPlain = 68;    // a top page (Figma 01: the title 24 down, the page 76)
-    int header_height() const { return (page_ && page_->parent) || historyCount_ > 0 ? kHeaderHeight : kHeaderPlain; }
+    int header_height() const { return page_ && page_->parent ? kHeaderHeight : kHeaderPlain; }
 
     // ---- shell ----
     ui::Font titleFont_;        // the page title (SemiBold 24)
@@ -199,6 +200,8 @@ private:
     Row* lastRow_ = nullptr;
     int liveTimer_ = 0;
     int flashTimer_ = 0;
+    int identifyTimer_ = 0;               // Display's Identify, while the number shows
+    ui::Control* identifyStage_ = nullptr;
     Row* flashed_ = nullptr;
     char pendingFlash_[96] = {};
     std::uint64_t stamp_ = 0;

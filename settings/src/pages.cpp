@@ -241,12 +241,6 @@ const PageInfo kPages[] = {
     PAGE("storage", "Storage", "system", "hard-drive", "Disks and how full they are", &A::build_storage),
     PAGE("clipboard", "Clipboard", "system", "clipboard", "Clipboard history (Super+V)", &A::build_clipboard),
     PAGE("about", "About", "system", "info", "Device specifications", &A::build_about),
-    PAGE("devices", "Devices", nullptr, "keyboard", nullptr, &A::build_category),
-    SOON("mouse", "Mouse", "devices", "mouse", "Pointer speed, buttons, scrolling",
-         "The pointer's speed and buttons need settings in the input service."),
-    SOON("keyboard", "Keyboard", "devices", "keyboard", "Repeat delay and rate",
-         "The kernel's key repeat (500 ms, then every 33 ms) can't be changed yet."),
-    SOON("usb", "USB", "devices", "plug", "Connected USB devices", "Listing USB devices needs a device list from the kernel."),
     PAGE("network", "Network & internet", nullptr, "network", nullptr, &A::build_network),
     PAGE("ethernet", "Ethernet", "network", "network", "Address, DNS, adapter", &A::build_ethernet),
     SOON("wifi", "Wi-Fi", "network", "wifi", "Wireless networks", "Zandex has no Wi-Fi driver yet."),
@@ -254,7 +248,13 @@ const PageInfo kPages[] = {
     SOON("proxy", "Proxy", "network", "globe", "Proxy server for apps", "Proxy settings aren't passed to apps yet."),
     PAGE("network-advanced", "Advanced network settings", "network", "sliders", "Properties, data usage, reset",
          &A::build_network_advanced),
-    PAGE("personalization", "Personalization", nullptr, "brush", nullptr, &A::build_category),
+    PAGE("devices", "Bluetooth & devices", nullptr, "bluetooth", nullptr, &A::build_category),
+    SOON("mouse", "Mouse", "devices", "mouse", "Pointer speed, buttons, scrolling",
+         "The pointer's speed and buttons need settings in the input service."),
+    SOON("keyboard", "Keyboard", "devices", "keyboard", "Repeat delay and rate",
+         "The kernel's key repeat (500 ms, then every 33 ms) can't be changed yet."),
+    SOON("usb", "USB", "devices", "plug", "Connected USB devices", "Listing USB devices needs a device list from the kernel."),
+    PAGE("personalization", "Appearance", nullptr, "contrast", nullptr, &A::build_category),
     PAGE("background", "Background", "personalization", "image", "The desktop's picture", &A::build_background),
     PAGE("colors", "Colors", "personalization", "palette", "Light or dark mode, accent colour", &A::build_colors),
     SOON("fonts", "Fonts", "personalization", "type", "Installed fonts", "Installing fonts needs a font list service."),
@@ -269,7 +269,7 @@ const PageInfo kPages[] = {
     PAGE("your-info", "Your info", "accounts", "user", "Name, account type", &A::build_your_info),
     PAGE("signin", "Sign-in options", "accounts", "key", "Password, signing in automatically", &A::build_signin),
     PAGE("users", "Other users", "accounts", "users", "Add and remove people", &A::build_users),
-    PAGE("time", "Time & language", nullptr, "globe", nullptr, &A::build_category),
+    PAGE("time", "Time & language", nullptr, "clock", nullptr, &A::build_category),
     PAGE("datetime", "Date & time", "time", "clock", "Time sync, time zone", &A::build_datetime),
     SOON("language", "Language & region", "time", "globe", "Display language, formats",
          "Zandex is in English (United States) only for now."),
@@ -286,7 +286,7 @@ const PageInfo kPages[] = {
          &A::build_screen_capture),
     SOON("firewall", "Firewall", "privacy", "shield", "Incoming connections",
          "A firewall is planned."),
-    SOON("update", "Update & recovery", nullptr, "reload", nullptr,
+    SOON("update", "Updates", nullptr, "refresh", nullptr,
          "Updates come with instant-install --update from the live image for now."),
 };
 #undef PAGE
@@ -371,6 +371,10 @@ std::uint64_t SettingsApp::page_stamp() {
         mix(r.has_device);
         mix(r.streams);
         mix(r.latency_frames);
+        // The apps the volume mixer lists.
+        char playing[256] = {};
+        is_get("audio.playing", playing, sizeof(playing));
+        for (const char* c = playing; *c; ++c) mix(static_cast<unsigned char>(*c));
     }
     if (net) {
         std::NetConfig c = {};
@@ -733,30 +737,132 @@ void SettingsApp::build_unavailable() {
 
 // ---- System › Display --------------------------------------------------------------------
 
+namespace {
+// Figma Settings 02: the displays as tiles on a stage, the one chosen in the
+// accent; Identify puts each display's number large on it for a moment.
+class DisplayStage : public ui::Control {
+public:
+    DisplayStage(ui::Control* parent, int w, int h) : ui::Control(parent), modeW_(w), modeH_(h) {}
+    void set_flash(bool on) {
+        flash_ = on;
+        invalidate();
+    }
+
+protected:
+    void paint(ui::Canvas& c) override {
+        const ui::Theme& t = ui::theme();
+        const Rect all = { 0, 0, bounds().width, bounds().height };
+        c.fill_rounded(all, 8, t.canvas);
+        int w = 200;
+        int h = modeW_ > 0 ? w * modeH_ / modeW_ : 124;
+        if (h > 124) {
+            h = 124;
+            w = modeH_ > 0 ? h * modeW_ / modeH_ : 200;
+        }
+        const Rect m = { (all.width - w) / 2, (all.height - h) / 2, w, h };
+        c.fill_rounded(m, 6, t.accentSoft);
+        c.frame(m, t.accent, 2, 6);
+        const Color ink = t.color("accent/soft-text", t.accent);
+        if (flash_) {
+            c.text(m, "1", heading48(), ink, ui::AlignCenter | ui::AlignMiddle);
+            return;
+        }
+        c.text({ m.x, m.y + m.height / 2 - 21, m.width, 20 }, "1", t.fontTitle(), ink, ui::AlignCenter | ui::AlignMiddle);
+        c.text({ m.x, m.y + m.height / 2 + 1, m.width, 16 }, "Built-in", t.fontSmall(), t.textDim,
+               ui::AlignCenter | ui::AlignMiddle);
+    }
+
+private:
+    int modeW_;
+    int modeH_;
+    bool flash_ = false;
+};
+
+void user_display_key(char* out, std::size_t size, const char* key) { user_setting_key(out, size, key); }
+}  // namespace
+
 void SettingsApp::build_display() {
     const ui::Theme& t = ui::theme();
     std::FBInfo fb = {};
     std::fb_info(&fb);
-    char headline[64] = "Display \xC2\xB7 ";
-    append_u64(headline, sizeof(headline), fb.width);
-    append(headline, sizeof(headline), " \xC3\x97 ");
-    append_u64(headline, sizeof(headline), fb.height);
-    status("monitor", t.accentSoft, t.accent, headline, "The firmware's display mode (UEFI GOP)", 96);
-
-    heading("Scale & layout");
-    begin_card();
-    Row* scale = row("monitor", "Scale");
-    unavailable(scale, "Coming in a future update: apps draw at 100 % for now");
-    scale->set_value("100%");
-    Row* resolution = row("monitor", "Display resolution");
-    unavailable(resolution, "Not available on this system: the firmware's display mode is in use");
     char mode[32] = {};
     append_u64(mode, sizeof(mode), fb.width);
     append(mode, sizeof(mode), " \xC3\x97 ");
     append_u64(mode, sizeof(mode), fb.height);
-    resolution->set_value(mode);
-    Row* night = row("moon", "Night light");
-    unavailable(night, "Coming in a future update: it needs a gamma ramp in the compositor");
+
+    // The arrangement: the stage, Identify, how the displays are used.
+    Card* arrangement = own(new Card(content()));
+    arrangement->set_bounds({ columnX_, y_, columnWidth_, 240 });
+    DisplayStage* stage = own(new DisplayStage(arrangement, static_cast<int>(fb.width), static_cast<int>(fb.height)));
+    stage->set_bounds({ 21, 21, columnWidth_ - 42, 150 });
+    ui::Button* identify = own(new ui::Button(arrangement, "Identify"));
+    identify->set_bounds({ 21, 187, 74, 32 });
+    identify->on_click = [this, stage] {
+        stage->set_flash(true);
+        identifyStage_ = stage;
+        if (identifyTimer_) kill_timer(identifyTimer_);
+        identifyTimer_ = set_timer(2000, false);
+    };
+    ui::Select* use = own(new ui::Select(arrangement));
+    use->add("Show only on 1").set_selected(0);
+    use->set_enabled(false);   // one display: nothing to extend or duplicate
+    use->set_bounds({ 103, 187, 240, 32 });
+    y_ += 240 + 6;
+
+    heading("Display 1 \xC2\xB7 Built-in");
+    begin_card();
+    // Brightness: the desktop dims what it draws (no backlight control yet).
+    Row* brightness = row("sun", "Brightness");
+    char key[96] = {};
+    user_display_key(key, sizeof(key), "display.brightness");
+    long b = is_get_int(key, 100);
+    b = b < 30 ? 30 : b > 100 ? 100 : b;
+    ui::Label* pct = own(new ui::Label(brightness));
+    pct->set_font(&t.fontSmall());
+    pct->set_color(t.color("text/strong", t.text));
+    pct->set_align(ui::AlignRight | ui::AlignMiddle);
+    place_right(brightness, pct, 34, 16);
+    char text[8] = {};
+    append_u64(text, sizeof(text), static_cast<std::uint64_t>(b));
+    append(text, sizeof(text), "%");
+    pct->set_text(text);
+    ui::Slider* level = own(new ui::Slider(brightness));
+    level->set_range(30, 100).set_value(static_cast<int>(b));
+    place_right(brightness, level, 236, 20);
+    level->on_change = [pct](int v) {
+        char k[96] = {};
+        user_display_key(k, sizeof(k), "display.brightness");
+        is_set_int(k, v);
+        char s[8] = {};
+        append_u64(s, sizeof(s), static_cast<std::uint64_t>(v));
+        append(s, sizeof(s), "%");
+        pct->set_text(s);
+    };
+    Row* resolution = row("monitor", "Resolution", "The mode the system started in");
+    ui::Select* res = select(resolution, 200);
+    res->add(mode).set_selected(0);
+    Row* scale = row("zoom-in", "Scale", "Text, apps and other items");
+    ui::Select* sc = select(scale, 200);
+    sc->add("100%").set_selected(0);
+    Row* refresh = row("activity", "Refresh rate");
+    ui::Select* hz = select(refresh, 200);
+    hz->add("60 Hz").set_selected(0);
+    // Night light: warmer colours, as Quick settings turns it on.
+    key[0] = '\0';
+    user_display_key(key, sizeof(key), "display.night-light");
+    const bool night = is_get_int(key, 0) != 0;
+    Row* nl = row("moon", "Night light", night ? "On until you turn it off" : "Warmer colours on the screen");
+    ui::Switch* sw = toggle(nl, night);
+    sw->on_change = [this](bool on) {
+        char k[96] = {};
+        user_display_key(k, sizeof(k), "display.night-light");
+        is_set_int(k, on ? 1 : 0);
+        rebuild();
+    };
+    Row* hdr = row("contrast", "HDR", "This display does not support HDR");
+    hdr->set_unavailable(true);
+    ui::Switch* off = toggle(hdr, false);
+    off->set_enabled(false);
     end_card();
 
     heading("Graphics");
@@ -786,87 +892,180 @@ void SettingsApp::build_display() {
 
 // ---- System › Sound -------------------------------------------------------------------------
 
+namespace {
+// The volume mixer's name and tile for a program that plays.
+struct MixerApp {
+    const char* program;
+    const char* name;
+    const char* icon;
+    std::uint32_t color;
+};
+const MixerApp kMixerApps[] = {
+    { "music", "Music", "music", 0xc0473d },
+    { "netsurf", "Browser", "globe", 0x13848a },
+    { "browser", "Browser", "globe", 0x13848a },
+    { "play", "Player", "speaker", 0x3c4454 },
+    { "terminal", "Terminal", "terminal", 0x3c4454 },
+};
+
+struct ProgramName {
+    char s[32];
+};
+
+void mixer_key(char* out, std::size_t size, const char* app) {
+    copy(out, size, "audio.app.");
+    append(out, size, app);
+}
+}  // namespace
+
 void SettingsApp::build_sound() {
     const ui::Theme& t = ui::theme();
+    const Color strong = t.color("text/strong", t.text);
     read_sound();
-    if (!sound_.ok) {
-        status("volume-x", t.subtle, t.textDim, "No sound output found",
-               "Plug in speakers or headphones, or check that audio-manager runs", 96);
-    } else {
+
+    // Output: each device, the one in use with its volume.
+    heading("Output");
+    begin_card();
+    if (sound_.count == 0) {
+        Row* none = row("volume-x", "No sound output found", "Plug in speakers or headphones, or check that audio-manager runs");
+        none->set_unavailable(true);
+    }
+    for (int i = 0; i < sound_.count; ++i) {
+        const bool current = sound_.ok && sound_.reply.device == sound_.slots[i];
         char detail[96] = {};
-        if (sound_.reply.streams) {
-            copy(detail, sizeof(detail), "Playing \xC2\xB7 48 kHz stereo \xC2\xB7 ");
-            append_u64(detail, sizeof(detail), sound_.reply.streams);
-            append(detail, sizeof(detail), sound_.reply.streams == 1 ? " stream" : " streams");
+        if (current) {
+            copy(detail, sizeof(detail), sound_.reply.device_auto ? "Automatic \xC2\xB7 " : "Chosen \xC2\xB7 ");
+            append(detail, sizeof(detail), sound_.reply.streams ? "playing" : sound_.reply.master_mute ? "muted" : "idle");
         } else {
-            copy(detail, sizeof(detail), sound_.reply.master_mute ? "Muted \xC2\xB7 48 kHz stereo" : "Idle \xC2\xB7 48 kHz stereo");
+            copy(detail, sizeof(detail), "Not in use");
         }
-        StatusCard* card = status(sound_.reply.master_mute ? "volume-x" : "volume-2", t.accentSoft, t.accent,
-                                  sound_.label, detail, 96);
-        const int w = columnWidth_;
+        Row* r = row(nullptr, sound_.names[i], detail);
+        r->set_radio(current ? 1 : 0);
+        const std::uint32_t slot = sound_.slots[i];
+        r->on_click = [this, slot] {
+            ia_reply reply = {};
+            ia_set_device(slot, &reply);
+            rebuild();
+        };
+        if (!current) continue;
+        ui::Label* pct = own(new ui::Label(r));
+        pct->set_font(&t.fontSmall());
+        pct->set_color(strong);
+        pct->set_align(ui::AlignRight | ui::AlignMiddle);
+        place_right(r, pct, 34, 16);
+        char text[8] = {};
+        append_u64(text, sizeof(text), sound_.reply.master_volume);
+        append(text, sizeof(text), "%");
+        pct->set_text(text);
+        volumeText_ = pct;
+        volume_ = own(new ui::Slider(r));
+        volume_->set_range(0, 100).set_value(static_cast<int>(sound_.reply.master_volume));
+        place_right(r, volume_, 216, 20);
+        volume_->on_change = [this](int v) {
+            set_volume(v, v > 0 && sound_.reply.master_mute ? 0 : -1);
+            char s2[8] = {};
+            append_u64(s2, sizeof(s2), static_cast<std::uint64_t>(v));
+            append(s2, sizeof(s2), "%");
+            if (volumeText_) volumeText_->set_text(s2);
+        };
+        volume_->on_release = [this](int) { rebuild(); };
         const bool muted = sound_.reply.master_mute != 0;
-        ui::Button* mute = own(new ui::Button(card, muted ? "Unmute" : "Mute"));
-        mute->set_icon(icon(muted ? "volume-x" : "volume-2", t.text, 16));
-        mute->set_bounds({ w - 20 - 104, 32, 104, 32 });
+        ui::Button* mute = own(new ui::Button(r, ""));
+        mute->set_style(ui::Button::Style::Ghost);
+        mute->set_icon(icon(muted ? "volume-x" : "volume", strong, 16));
+        place_right(r, mute, 32, 32);
         mute->on_click = [this, muted] {
             set_volume(-1, muted ? 0 : 1);
             rebuild();
         };
-        volumeText_ = own(new ui::Label(card));
-        volumeText_->set_font(&t.fontMedium());
-        volumeText_->set_align(ui::AlignRight | ui::AlignMiddle);
-        volumeText_->set_bounds({ w - 20 - 104 - 56, 32, 44, 32 });
-        char pct[8] = {};
-        append_u64(pct, sizeof(pct), sound_.reply.master_volume);
-        append(pct, sizeof(pct), "%");
-        volumeText_->set_text(pct);
-        const int sliderWidth = w > 700 ? 220 : 140;
-        volume_ = own(new ui::Slider(card));
-        volume_->set_range(0, 100).set_value(static_cast<int>(sound_.reply.master_volume));
-        volume_->set_bounds({ w - 20 - 104 - 64 - sliderWidth, 32, sliderWidth, 32 });
-        volume_->on_change = [this](int v) {
-            set_volume(v, v > 0 && sound_.reply.master_mute ? 0 : -1);
-            char text[8] = {};
-            append_u64(text, sizeof(text), static_cast<std::uint64_t>(v));
-            append(text, sizeof(text), "%");
-            if (volumeText_) volumeText_->set_text(text);
-        };
-        volume_->on_release = [this](int) { rebuild(); };
-        card->set_text_right(w - 20 - 104 - 64 - sliderWidth - 12);
     }
-
-    heading("Output");
-    begin_card();
-    Row* output = row("speaker", "Choose where to play sound", "Auto picks the device you plugged in last");
-    ui::Select* devices = select(output, 280);
-    char autoText[96] = "Auto";
-    if (sound_.ok && sound_.reply.device_auto && sound_.label[0]) {
-        append(autoText, sizeof(autoText), " \xC2\xB7 ");
-        append(autoText, sizeof(autoText), sound_.label);
-    }
-    devices->add(autoText);
-    int chosen = 0;
-    for (int i = 0; i < sound_.count; ++i) {
-        devices->add(sound_.names[i]);
-        if (sound_.ok && !sound_.reply.device_auto && sound_.reply.device == sound_.slots[i]) chosen = i + 1;
-    }
-    devices->set_selected(chosen);
-    devices->set_enabled(sound_.count > 0);
-    devices->on_change = [this](int i) {
-        ia_reply reply = {};
-        ia_set_device(i == 0 ? IA_KEEP : sound_.slots[i - 1], &reply);
-        rebuild();
-    };
-    if (sound_.count == 0) unavailable(output, "No sound output found");
     end_card();
 
+    // Input: no capture path yet.
     heading("Input");
     begin_card();
-    Row* input = row("mic", "Choose a device for speaking or recording");
-    unavailable(input, "Coming in a future update: recording needs the capture path");
-    ui::Select* none = select(input, 280);
+    Row* mic = row("mic", "Microphone", "Recording isn't supported yet");
+    mic->set_unavailable(true);
+    ui::Select* none = select(mic, 180);
     none->add("None").set_selected(0);
     none->set_enabled(false);
+    Row* noise = row("headphones", "Noise suppression", "Filters fans and keyboard clicks");
+    noise->set_unavailable(true);
+    toggle(noise, false)->set_enabled(false);
+    end_card();
+
+    // The volume mixer: every app that plays, at its own level.
+    y_ += 14;
+    ui::Label* mixerTitle = own(new ui::Label(content(), "Volume mixer"));
+    mixerTitle->set_font(&t.fontTitle());
+    mixerTitle->set_bounds({ columnX_, y_ + 4, 300, 20 });   // the head is 28: Reset's height
+    ui::Button* reset = own(new ui::Button(content(), "Reset"));
+    reset->set_style(ui::Button::Style::Link);
+    const int resetW = t.fontMedium().width("Reset");
+    reset->set_bounds({ columnX_ + columnWidth_ - resetW, y_, resetW, 28 });
+    reset->on_click = [this] {
+        is_delete_prefix("audio.app.");
+        rebuild();
+    };
+    y_ += 36;
+    begin_card();
+    char playing[256] = {};
+    is_get("audio.playing", playing, sizeof(playing));
+    int apps = 0;
+    for (char* p = playing; *p;) {
+        char* comma = p;
+        while (*comma && *comma != ',') ++comma;
+        const bool last = !*comma;
+        *comma = '\0';
+        if (*p) {
+            const MixerApp* known = nullptr;
+            for (const MixerApp& m : kMixerApps) {
+                if (std::strcmp(m.program, p) == 0) known = &m;
+            }
+            char name[40] = {};
+            if (known) {
+                copy(name, sizeof(name), known->name);
+            } else {
+                copy(name, sizeof(name), p);
+                if (name[0] >= 'a' && name[0] <= 'z') name[0] = static_cast<char>(name[0] - 'a' + 'A');
+            }
+            Row* r = row(nullptr, name, nullptr, 48);
+            r->set_tile(known ? known->icon : "volume", known ? ui::rgb(known->color) : strong);
+            char key[64] = {};
+            mixer_key(key, sizeof(key), p);
+            const long level = is_get_int(key, 100);
+            ui::Label* pct = own(new ui::Label(r));
+            pct->set_font(&t.fontSmall());
+            pct->set_color(strong);
+            pct->set_align(ui::AlignRight | ui::AlignMiddle);
+            place_right(r, pct, 34, 16);
+            char text[8] = {};
+            append_u64(text, sizeof(text), static_cast<std::uint64_t>(level));
+            append(text, sizeof(text), "%");
+            pct->set_text(text);
+            ui::Slider* slider = own(new ui::Slider(r));
+            slider->set_range(0, 100).set_value(static_cast<int>(level));
+            place_right(r, slider, 276, 20);
+            ProgramName program = {};
+            copy(program.s, sizeof(program.s), p);
+            slider->on_change = [pct, program](int v) {
+                char k[64] = {};
+                mixer_key(k, sizeof(k), program.s);
+                is_set_int(k, v);
+                char s2[8] = {};
+                append_u64(s2, sizeof(s2), static_cast<std::uint64_t>(v));
+                append(s2, sizeof(s2), "%");
+                pct->set_text(s2);
+            };
+            ++apps;
+        }
+        if (last) break;
+        p = comma + 1;
+    }
+    if (!apps) {
+        Row* quiet = row("volume", "Nothing is playing", "Apps appear here while they play sound");
+        quiet->set_unavailable(true);
+    }
     end_card();
 
     heading("Advanced");
