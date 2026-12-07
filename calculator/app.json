@@ -1,0 +1,13 @@
+// Calculator, /Apps/Calculator (Figma Apps 12).
+{
+	"name": "Calculator",
+	"description": {
+		"default": "Add, subtract, multiply and divide",
+	},
+	"launch": "calculator.app",
+	"icon": "calculator.svg",
+	"keywords": ["calculator", "sum", "math", "add", "divide"],
+	"extra": {
+		"window": "Calculator",
+	},
+}

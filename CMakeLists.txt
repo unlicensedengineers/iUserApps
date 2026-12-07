@@ -133,6 +133,7 @@ add_subdirectory(music)
 add_subdirectory(photos)
 add_subdirectory(notes)
 add_subdirectory(calendar)
+add_subdirectory(calculator)
 add_subdirectory(runas)
 # posix-smoke / net-smoke are conformance test apps (not runtime substrate and
 # not shipped in the os-testsuite ISO). posix-smoke uses a few declarations
