@@ -1,0 +1,13 @@
+// Weather, /Apps/Weather (Figma Apps 14): the forecast for a place (Open-Meteo).
+{
+	"name": "Weather",
+	"description": {
+		"default": "The forecast for your place",
+	},
+	"launch": "weather.app",
+	"icon": "cloud-sun.svg",
+	"keywords": ["weather", "forecast", "rain", "temperature"],
+	"extra": {
+		"window": "Weather",
+	},
+}

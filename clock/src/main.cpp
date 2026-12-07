@@ -417,13 +417,14 @@ public:
         heading_.set_text("Add a city");
         list_.set_count(std::tz::kZoneCount);
         list_.draw_row = [](ui::Canvas& c, int row, const Rect& r, bool selected) {
+            (void)selected;   // the selection is the soft accent: ink stays
             const ui::Theme& t = ui::theme();
             const std::tz::Zone& z = std::tz::kZones[row];
-            c.text({ r.x + 12, r.y, r.width - 100, r.height }, z.label, t.font(), selected ? t.accentText : t.text,
+            c.text({ r.x + 12, r.y, r.width - 100, r.height }, z.label, t.font(), t.text,
                    ui::AlignLeft | ui::AlignMiddle);
             char off[16];
             std::tz::offset_text(off, sizeof(off), z, static_cast<std::int64_t>(std::getunixtime()));
-            c.text({ r.right() - 90, r.y, 78, r.height }, off, t.fontSmall(), selected ? t.accentText : t.textDim,
+            c.text({ r.right() - 90, r.y, 78, r.height }, off, t.fontSmall(), t.textDim,
                    ui::AlignRight | ui::AlignMiddle);
         };
         cancel_.set_text("Cancel");
