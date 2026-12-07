@@ -21,15 +21,19 @@ using settings::fail;
 using settings::find_ci;
 using settings::icon;
 using settings::Row;
+using settings::semi13;
+using settings::mono11;
+using settings::heading18;
 using ui::Color;
 using ui::Rect;
 
 namespace {
 
 constexpr const char* kStore = "/bin/store";
-constexpr int kNavWidth = 256;
-constexpr int kHeaderHeight = 92;
-constexpr int kNavTop = 62;
+constexpr int kNavWidth = 221;      // Figma Apps 03: a 220 px sidebar and its line
+constexpr int kHeaderHeight = 92;   // a page with a back button or breadcrumb
+constexpr int kHeaderPlain = 68;    // a page's title alone (24 down)
+constexpr int kNavTop = 60;
 constexpr int kNavRow = 36;    // a 34 px row and a 2 px gap (Zandex design)
 constexpr int kMaxItems = 128;
 constexpr int kMaxReviews = 12;
@@ -67,14 +71,19 @@ struct NavEntry {
     const char* icon;
     const char* kinds;   // the catalog kinds it lists
 };
+// The sidebar's (Figma Apps 03); then the pages the categories reach.
 constexpr NavEntry kNav[] = {
-    { "home", "Home", "home", "" },
-    { "apps", "Apps", "layout-grid", "app" },
+    { "home", "Discover", "star", "" },
+    { "apps", "Apps", "grid", "app" },
+    { "games", "Games", "gamepad", "game" },
     { "dev", "Developer tools", "code", "package" },
+    { "updates", "Updates", "refresh", "" },
+    { "library", "Installed", "package", "" },
     { "themes", "Themes & wallpapers", "palette", "theme,wallpaper" },
     { "drivers", "Drivers", "cpu", "driver" },
 };
-constexpr int kNavCount = sizeof(kNav) / sizeof(kNav[0]);
+constexpr int kNavCount = 6;   // shown in the sidebar
+constexpr int kPageCount = sizeof(kNav) / sizeof(kNav[0]);
 
 struct Item {
     char id[64];
@@ -117,14 +126,18 @@ struct Queued {
 };
 
 // A tone's two colours: the tile and the glyph on it.
+// Figma Apps 03: every tile the subtle colour, the glyph in its app's colour.
 void tone_colors(const char* tone, Color* tile, Color* glyph) {
     const ui::Theme& t = ui::theme();
-    if (equal(tone, "green")) { *tile = t.successSoft; *glyph = t.success; }
-    else if (equal(tone, "blue")) { *tile = t.infoSoft; *glyph = t.info; }
-    else if (equal(tone, "amber")) { *tile = t.warningSoft; *glyph = t.warning; }
-    else if (equal(tone, "red")) { *tile = t.dangerSoft; *glyph = t.danger; }
-    else if (equal(tone, "grey")) { *tile = t.subtle; *glyph = t.textDim; }
-    else { *tile = t.accentSoft; *glyph = t.accent; }
+    *tile = t.subtle;
+    if (equal(tone, "green")) *glyph = ui::rgb(0x2f8a52);
+    else if (equal(tone, "blue")) *glyph = ui::rgb(0x2f6fc0);
+    else if (equal(tone, "amber")) *glyph = ui::rgb(0xb0621c);
+    else if (equal(tone, "red")) *glyph = ui::rgb(0xc0473d);
+    else if (equal(tone, "violet") || equal(tone, "purple")) *glyph = ui::rgb(0x6a55c9);
+    else if (equal(tone, "teal")) *glyph = ui::rgb(0x13848a);
+    else if (equal(tone, "grey")) *glyph = t.color("text/strong", t.text);
+    else *glyph = t.color("accent/soft-text", t.accent);
 }
 
 const char* kind_label(const char* kind) {
@@ -278,41 +291,269 @@ private:
     const Item* item_ = nullptr;
 };
 
-// The top of an item's page: a large tile, the name, who made it, its rating.
-class Hero : public Card {
+// "4.8" for a rating, "" without one.
+void short_rating(const Item& item, char* out, std::size_t size) {
+    out[0] = '\0';
+    if (item.ratingCount == 0) return;
+    append_u64(out, size, static_cast<std::uint64_t>(item.ratingTenths / 10));
+    append(out, size, ".");
+    append_u64(out, size, static_cast<std::uint64_t>(item.ratingTenths % 10));
+}
+
+// The top of an item's page (Figma Apps 04 "Header"): the 96 px tile (r22),
+// the name in SemiBold 40, what it is and who made it, the facts (rating,
+// download, version, license).
+class Hero : public ui::Control {
 public:
-    explicit Hero(ui::Control* parent) : Card(parent) {}
-    void set_item(const Item* item, const ui::Font* nameFont) { item_ = item; nameFont_ = nameFont; invalidate(); }
-    void set_status(const char* text) { copy(status_, sizeof(status_), text); invalidate(); }
+    explicit Hero(ui::Control* parent) : ui::Control(parent) {}
+    void set_item(const Item* item, const ui::Font*) { item_ = item; invalidate(); }
+    void set_status(const char*) {}
 
 protected:
-    void paint(ui::Canvas& canvas) override {
-        Card::paint(canvas);
+    void paint(ui::Canvas& c) override {
         if (!item_) return;
         const ui::Theme& t = ui::theme();
-        const int w = bounds().width;
         Color tile, glyph;
         tone_colors(item_->tone, &tile, &glyph);
-        canvas.fill_rounded({ 24, 24, 96, 96 }, t.cardRadius, tile);
-        if (const ui::Image* image = icon(item_->icon[0] ? item_->icon : "app", glyph, 48)) {
-            canvas.image(*image, ui::Point { 48, 48 });
+        c.fill_rounded({ 0, 8, 96, 96 }, 22, tile);
+        if (const ui::Image* i = icon(item_->icon[0] ? item_->icon : "app", glyph, 48)) c.image(*i, ui::Point { 24, 32 });
+        static ui::Font big;
+        static bool tried = false;
+        if (!tried) {
+            tried = true;
+            big.load_em(INSTANTOS_FONTS_DIR "Inter-SemiBold.ttf", 40.0f);
         }
-        canvas.text({ 144, 22, w - 400, 36 }, item_->name, nameFont_ ? *nameFont_ : t.fontHeading(), t.text);
+        c.text({ 116, 0, bounds().width - 116 - 240, 48 }, item_->name, big.valid() ? big : t.fontHeading(), t.text,
+               ui::AlignLeft | ui::AlignMiddle, -1.2f);
         char line[160] = {};
-        append(line, sizeof(line), item_->publisher);
-        append(line, sizeof(line), " \xC2\xB7 ");
-        append(line, sizeof(line), item_->category[0] ? item_->category : kind_label(item_->kind));
-        canvas.text({ 144, 60, w - 400, 20 }, line, t.font(), t.textDim);
-        char rating[64];
-        rating_text(*item_, rating, sizeof(rating));
-        canvas.text({ 144, 82, w - 400, 20 }, rating, t.font(), t.textDim);
-        if (status_[0]) canvas.text({ 144, 106, w - 168, 18 }, status_, t.fontSmall(), t.textDim);
+        copy(line, sizeof(line), item_->category[0] ? item_->category : kind_label(item_->kind));
+        if (item_->publisher[0]) {
+            append(line, sizeof(line), " \xC2\xB7 by ");
+            append(line, sizeof(line), item_->publisher);
+        }
+        c.text({ 116, 54, bounds().width - 116 - 240, 20 }, line, t.font(), t.color("text/strong", t.text));
+        // The facts: a value (JetBrains Mono Medium 13) over what it is.
+        static ui::Font mono;
+        static bool monoTried = false;
+        if (!monoTried) {
+            monoTried = true;
+            mono.load_em(INSTANTOS_FONTS_DIR "JetBrainsMono-Medium.ttf", 13.0f);
+        }
+        const ui::Font& value = mono.valid() ? mono : t.fontMono();
+        int x = 116;
+        auto fact = [&](const char* v, const char* label) {
+            c.text({ x, 80, 160, 16 }, v, value, t.text);
+            c.text({ x, 96, 160, 16 }, label, t.fontSmall(), t.textDim);
+            const int w1 = value.width(v), w2 = t.fontSmall().width(label);
+            x += (w1 > w2 ? w1 : w2) + 20;
+        };
+        char rating[24] = {}, ratings[32] = {};
+        if (item_->ratingCount > 0) {
+            short_rating(*item_, rating, sizeof(rating));
+            append(rating, sizeof(rating), " \xE2\x98\x85");
+            append_u64(ratings, sizeof(ratings), static_cast<std::uint64_t>(item_->ratingCount));
+            append(ratings, sizeof(ratings), item_->ratingCount == 1 ? " rating" : " ratings");
+        } else {
+            copy(rating, sizeof(rating), "\xE2\x80\x94");
+            copy(ratings, sizeof(ratings), "No ratings yet");
+        }
+        fact(rating, ratings);
+        char size[24] = {};
+        append_bytes(size, sizeof(size), item_->size);
+        fact(size, "Download");
+        fact(item_->version, "Version");
+        if (item_->license[0]) fact(item_->license, "License");
     }
 
 private:
     const Item* item_ = nullptr;
-    const ui::Font* nameFont_ = nullptr;
-    char status_[160] = {};
+};
+
+// Installing (Figma Apps 04 "Install state"): the raised box with a spinner,
+// what it is doing and the percentage, the meter, how much of how much.
+class InstallState : public ui::Control {
+public:
+    using ui::Control::Control;
+    void set(const char* verb, int percent, std::uint64_t bytes) {
+        copy(verb_, sizeof(verb_), verb);
+        percent_ = percent;
+        bytes_ = bytes;
+        invalidate();
+    }
+
+protected:
+    void paint(ui::Canvas& c) override {
+        const ui::Theme& t = ui::theme();
+        const Rect box = { 0, 0, bounds().width, 36 };
+        c.fill_rounded(box, 8, t.subtle);
+        c.frame(box, t.border, 1, 8);
+        // The spinner: an arc in the deep accent.
+        const ui::Point centre = { 23, 18 };
+        c.fill_circle(centre, 7, t.color("accent/soft-text", t.accent));
+        c.fill_circle(centre, 5, t.subtle);
+        c.fill({ centre.x - 8, centre.y - 8, 8, 16 }, t.subtle);
+        c.text({ 39, 0, box.width - 100, 36 }, verb_, t.fontMedium(), t.text, ui::AlignLeft | ui::AlignMiddle);
+        if (percent_ >= 0) {
+            char pct[8] = {};
+            append_u64(pct, sizeof(pct), static_cast<std::uint64_t>(percent_));
+            append(pct, sizeof(pct), "%");
+            c.text({ box.width - 15 - 60, 0, 60, 36 }, pct, settings::mono12(), t.color("text/strong", t.text),
+                   ui::AlignRight | ui::AlignMiddle);
+        }
+        const Rect meter = { 0, 44, bounds().width, 4 };
+        c.fill_rounded(meter, 2, t.subtle);
+        const int filled = percent_ >= 0 ? meter.width * percent_ / 100 : meter.width / 3;
+        if (filled > 0) c.fill_rounded({ 0, 44, filled, 4 }, 2, t.accent);
+        if (bytes_ > 0 && percent_ >= 0) {
+            char line[64] = {};
+            append_bytes(line, sizeof(line), bytes_ * static_cast<std::uint64_t>(percent_) / 100);
+            append(line, sizeof(line), " of ");
+            append_bytes(line, sizeof(line), bytes_);
+            c.text({ 0, 56, bounds().width, 16 }, line, t.fontSmall(), t.textDim);
+        }
+    }
+
+private:
+    char verb_[48] = {};
+    int percent_ = -1;
+    std::uint64_t bytes_ = 0;
+};
+
+
+// Figma Apps 03 "Featured": the editor's pick on the deep accent (r16), the
+// mark's arcs at the right behind a white 120 px tile with the app's icon.
+class Featured : public ui::Control {
+public:
+    Featured(ui::Control* parent, const Item* item) : ui::Control(parent), item_(item) {}
+
+protected:
+    void paint(ui::Canvas& c) override {
+        const ui::Theme& t = ui::theme();
+        const Rect all = { 0, 0, bounds().width, bounds().height };
+        const Color deep = t.color("accent/soft-text", t.accent);
+        c.fill_rounded(all, 16, deep);
+        // Two arcs of the mark in the accent, clipped to the card.
+        {
+            ui::Canvas clip = c.clipped({ 1, 1, all.width - 2, all.height - 2 });
+            const ui::Point centre = { all.width - 154, 46 };
+            clip.fill_circle(centre, 150, t.accent);
+            clip.fill_circle(centre, 104, deep);
+            clip.fill({ centre.x - 160, centre.y - 160, 150, 120 }, deep);
+        }
+        // Rounded corners again over the arcs.
+        for (int dy = 0; dy < 16; ++dy) {
+            for (int dx = 0; dx < 16; ++dx) {
+                const int xs[2] = { dx, all.width - 1 - dx };
+                const int ys[2] = { dy, all.height - 1 - dy };
+                for (int x : xs) {
+                    for (int y : ys) {
+                        if (!ui::in_rounded_rect(all, 16, x, y)) c.fill({ x, y, 1, 1 }, t.window);
+                    }
+                }
+            }
+        }
+        const Rect tile = { all.width - 28 - 120, (all.height - 120) / 2, 120, 120 };
+        c.fill_rounded(tile, 28, ui::rgb(0xffffff));
+        if (item_) {
+            Color tileColor, glyph;
+            tone_colors(item_->tone, &tileColor, &glyph);
+            if (const ui::Image* i = icon(item_->icon[0] ? item_->icon : "app", glyph, 60)) {
+                c.image(*i, ui::Point { tile.x + 30, tile.y + 30 });
+            }
+        }
+        const Color ink = ui::rgb(0xf7f9ff);
+        c.text({ 28, 28, 400, 16 }, "Editor\xE2\x80\x99s pick", t.fontSmallMedium(), ink);
+        if (!item_) return;
+        static ui::Font title;
+        static bool tried = false;
+        if (!tried) {
+            tried = true;
+            title.load_em(INSTANTOS_FONTS_DIR "Inter-SemiBold.ttf", 24.0f);
+        }
+        char headline[200] = {};
+        copy(headline, sizeof(headline), item_->name);
+        if (item_->summary[0]) {
+            append(headline, sizeof(headline), ": ");
+            append(headline, sizeof(headline), item_->summary);
+        }
+        c.text({ 28, 54, all.width - 220, 32 }, headline, title.valid() ? title : t.fontHeading(), ink,
+               ui::AlignLeft | ui::AlignMiddle, -0.5f);
+        // The description over two lines at most.
+        int starts[4], lengths[4];
+        const int n = wrap(item_->description, t.font(), 440, starts, lengths, 2);
+        for (int i = 0; i < n; ++i) {
+            char line[200] = {};
+            const int len = lengths[i] < 199 ? lengths[i] : 199;
+            std::memcpy(line, item_->description + starts[i], static_cast<std::size_t>(len));
+            c.text({ 28, 96 + i * 20, 460, 20 }, line, t.font(), ink);
+        }
+    }
+
+private:
+    const Item* item_;
+};
+
+// Figma Apps 03 "App · …": a 48 px tile, the name, its category, the rating;
+// the page adds the button at the bottom right. A click opens its page.
+class AppCard : public Card {
+public:
+    AppCard(ui::Control* parent, const Item* item) : Card(parent), item_(item) {}
+    ui::Callback<void()> on_open;
+
+protected:
+    void paint(ui::Canvas& c) override {
+        Card::paint(c);
+        const ui::Theme& t = ui::theme();
+        if (hovered()) c.frame({ 0, 0, bounds().width, bounds().height }, t.borderControl, 1, t.cardRadius);
+        Color tile, glyph;
+        tone_colors(item_->tone, &tile, &glyph);
+        c.fill_rounded({ 17, 17, 48, 48 }, 12, tile);
+        if (const ui::Image* i = icon(item_->icon[0] ? item_->icon : "app", glyph, 24)) c.image(*i, ui::Point { 29, 29 });
+        c.text({ 17, 77, bounds().width - 34, 20 }, item_->name, semi13(), t.text);
+        c.text({ 17, 99, bounds().width - 34, 16 }, item_->category[0] ? item_->category : kind_label(item_->kind),
+               t.fontSmall(), t.textDim);
+        char rating[8];
+        short_rating(*item_, rating, sizeof(rating));
+        if (rating[0]) {
+            if (const ui::Image* star = icon("star", t.warning, 12)) c.image(*star, ui::Point { 17, 135 });
+            c.text({ 33, 133, 60, 16 }, rating, mono11(), t.color("text/strong", t.text));
+        }
+    }
+    void mouse_enter() override { invalidate(); }
+    void mouse_leave() override { invalidate(); }
+    void mouse_up(const ui::MouseEvent& m) override {
+        if (m.button == ui::MouseLeft && on_open) on_open();
+    }
+
+private:
+    const Item* item_;
+};
+
+// A category's pill (Figma Apps 03 "Category · …"): r18, an icon, Medium 13.
+class Chip : public ui::Control {
+public:
+    Chip(ui::Control* parent, const char* iconName, const char* text) : ui::Control(parent), icon_(iconName) {
+        copy(text_, sizeof(text_), text);
+    }
+    static int width_for(const char* text) { return 14 + 16 + 8 + ui::theme().fontMedium().width(text) + 14; }
+    ui::Callback<void()> on_click;
+
+protected:
+    void paint(ui::Canvas& c) override {
+        const ui::Theme& t = ui::theme();
+        c.fill_rounded({ 0, 0, bounds().width, bounds().height }, 18, hovered() ? t.controlHover : t.subtle);
+        if (const ui::Image* i = icon(icon_, t.color("text/strong", t.text), 16)) c.image(*i, ui::Point { 14, 10 });
+        c.text({ 38, 0, bounds().width - 50, bounds().height }, text_, t.fontMedium(), t.text, ui::AlignLeft | ui::AlignMiddle);
+    }
+    void mouse_enter() override { invalidate(); }
+    void mouse_leave() override { invalidate(); }
+    void mouse_up(const ui::MouseEvent& m) override {
+        if (m.button == ui::MouseLeft && on_click) on_click();
+    }
+
+private:
+    const char* icon_;
+    char text_[48] = {};
 };
 
 char gStartPage[80] = {};
@@ -363,7 +604,9 @@ private:
         return control;
     }
     ui::Control* content() { return view_.content(); }
-    void heading(const char* text);
+    void heading(const char* text, const char* more = nullptr);
+    void build_updates();
+    void build_category(const char* name);
     void note(const char* text);
     void banner(const char* text, const char* iconName, Color fill, Color edge, Color ink);
     Card* begin_card();
@@ -406,6 +649,7 @@ private:
     bool pendingRemember_ = true;
     bool pendingRebuild_ = false;
     int pendingTimer_ = 0;
+    int headerHeight_ = kHeaderPlain;
     ui::Control* owned_[kMaxOwned] = {};
     int ownedCount_ = 0;
     Card* card_ = nullptr;
@@ -453,6 +697,9 @@ private:
     // The current page's live parts.
     ProgressBar* bar_ = nullptr;
     Hero* hero_ = nullptr;
+    InstallState* state_ = nullptr;
+    ui::Button* stateButton_ = nullptr;
+    const Item* stateItem_ = nullptr;
     ui::TextBox* reviewBox_ = nullptr;
 };
 
@@ -463,53 +710,51 @@ public:
     NavList(ui::Window* window, StoreApp* app) : ui::Control(window), app_(app) {}
 
 protected:
-    int library_y() const { return bounds().height - 92; }
-
     void paint(ui::Canvas& canvas) override {
         const ui::Theme& t = ui::theme();
-        for (int i = 0; i <= kNavCount; ++i) {
-            const bool library = i == kNavCount;
-            // Zandex: the selected row in the soft selection colour, its text
-            // in ink and its icon in the deep accent.
-            const Rect r = { 12, library ? library_y() : kNavTop + i * kNavRow, bounds().width - 24, kNavRow - 2 };
-            const char* id = library ? "library" : kNav[i].id;
-            const bool on = equal(app_->page(), id);
+        canvas.fill({ 0, 0, bounds().width, bounds().height }, t.panel);
+        canvas.fill({ bounds().width - 1, 0, 1, bounds().height }, t.divider);
+        for (int i = 0; i < kNavCount; ++i) {
+            // Zandex: the chosen row on the accent's soft colour, its icon in
+            // the deep accent and its name in SemiBold.
+            const Rect r = { 12, kNavTop + i * kNavRow, 195, kNavRow - 2 };
+            const bool on = equal(app_->page(), kNav[i].id);
             const ui::Color rest = t.color("text/strong", t.text);
             if (on) {
-                canvas.fill_rounded(r, t.rowRadius, t.selection);
+                canvas.fill_rounded(r, 8, t.accentSoft);
             } else if (i == hot_) {
-                canvas.fill_rounded(r, t.rowRadius, t.subtle);
+                canvas.fill_rounded(r, 8, t.controlHover);
             }
-            if (const ui::Image* image = icon(library ? "layers" : kNav[i].icon,
-                                              on ? t.color("accent/soft-text", t.accent) : rest, 16)) {
-                canvas.image(*image, ui::Point { r.x + 10, r.y + (r.height - 16) / 2 });
+            if (const ui::Image* image = icon(kNav[i].icon, on ? t.color("accent/soft-text", t.accent) : rest, 16)) {
+                canvas.image(*image, ui::Point { r.x + 8, r.y + 9 });
             }
-            canvas.text({ r.x + 34, r.y, r.width - 80, r.height }, library ? "Library" : kNav[i].title,
-                        on ? t.fontMedium() : t.font(), on ? t.text : rest);
-            if (library && app_->update_count() > 0) {
+            canvas.text({ r.x + 34, r.y, r.width - 70, r.height }, kNav[i].title, on ? semi13() : t.font(), on ? t.text : rest);
+            if (equal(kNav[i].id, "updates") && app_->update_count() > 0) {
                 char count[8] = {};
                 append_u64(count, sizeof(count), static_cast<std::uint64_t>(app_->update_count()));
-                const Rect badge = { r.right() - 38, r.y + (r.height - 20) / 2, 26, 20 };
-                canvas.fill_rounded(badge, 10, t.accent);
-                canvas.text(badge, count, t.fontSmallMedium(), t.accentText, ui::AlignCenter | ui::AlignMiddle);
+                const int bw = mono11().width(count) + 12 < 19 ? 19 : mono11().width(count) + 12;
+                const Rect badge = { r.right() - 8 - bw, r.y + 8, bw, 18 };
+                canvas.fill_rounded(badge, 9, t.accent);
+                canvas.text(badge, count, mono11(), t.accentText, ui::AlignCenter | ui::AlignMiddle);
             }
-            if (focused() && i == cursor_ && showCursor_) canvas.frame(r.inset(-2), t.focus, 2, t.radius + 2);
+            if (focused() && i == cursor_ && showCursor_) canvas.frame(r.inset(-2), t.focus, 2, 10);
         }
-        canvas.fill({ 12, library_y() - 10, bounds().width - 24, 1 }, t.divider);
-        canvas.text({ 26, library_y() + kNavRow, bounds().width - 40, 36 }, app_->nav_status(), t.fontSmall(), t.textDim);
+        if (app_->nav_status()[0]) {
+            canvas.text({ 25, bounds().height - 44, bounds().width - 40, 32 }, app_->nav_status(), t.fontSmall(), t.textDim);
+        }
     }
 
     bool key_down(const ui::KeyEvent& key) override {
         if (key.ctrl() || key.alt()) return false;
         int at = cursor_;
         if (key.key == std::KeyUp && at > 0) --at;
-        else if (key.key == std::KeyDown && at < kNavCount) ++at;
+        else if (key.key == std::KeyDown && at < kNavCount - 1) ++at;
         else if (key.key == std::KeyHome) at = 0;
-        else if (key.key == std::KeyEnd) at = kNavCount;
+        else if (key.key == std::KeyEnd) at = kNavCount - 1;
         else return false;
         cursor_ = at;
         showCursor_ = true;
-        app_->navigate(at == kNavCount ? "library" : kNav[at].id);
+        app_->navigate(kNav[at].id);
         invalidate();
         return true;
     }
@@ -523,18 +768,16 @@ protected:
         if (mouse.button != ui::MouseLeft || at < 0) return;
         cursor_ = at;
         showCursor_ = false;
-        app_->navigate(at == kNavCount ? "library" : kNav[at].id);
+        app_->navigate(kNav[at].id);
     }
     bool focusable() const override { return true; }
     void focus_changed(bool) override { invalidate(); }
 
 private:
     int hit(int x, int y) const {
-        if (x < 12 || x >= bounds().width - 12) return -1;
-        if (y >= library_y() && y < library_y() + kNavRow) return kNavCount;
-        if (y < kNavTop) return -1;
+        if (x < 12 || x >= 207 || y < kNavTop) return -1;
         const int i = (y - kNavTop) / kNavRow;
-        return i < kNavCount ? i : -1;
+        return i < kNavCount && (y - kNavTop) % kNavRow < kNavRow - 2 ? i : -1;
     }
 
     StoreApp* app_;
@@ -588,17 +831,26 @@ void StoreApp::on_size(ui::Size) {
 void StoreApp::layout_shell() {
     const ui::Size size = client_size();
     if (nav_) nav_->set_bounds({ 0, 0, kNavWidth, size.height });
-    search_.set_bounds({ 12, 16, kNavWidth - 24, 32 });
+    search_.set_bounds({ 12, 16, 195, 32 });
     const int viewWidth = size.width - kNavWidth;
     columnWidth_ = viewWidth - 64 < 880 ? viewWidth - 64 : 880;
     if (columnWidth_ < 200) columnWidth_ = viewWidth - 16;
     columnX_ = (viewWidth - columnWidth_) / 2;
-    view_.set_bounds({ kNavWidth, kHeaderHeight, viewWidth, size.height - kHeaderHeight });
+    view_.set_bounds({ kNavWidth, headerHeight_, viewWidth, size.height - headerHeight_ });
 }
 
 void StoreApp::update_header(const char* title, const char* crumb) {
     const int left = kNavWidth + columnX_;
-    const bool hasBack = historyCount_ > 0;
+    // Discover has no title (the editor's pick is first, 24 down); a page
+    // its title; an item's page its way back.
+    const bool bare = equal(page_, "home") || starts_with(page_, "item:");
+    const int wanted = bare ? 16 : (crumb && crumb[0]) ? kHeaderHeight : kHeaderPlain;
+    title_.set_visible(!bare);
+    if (wanted != headerHeight_) {
+        headerHeight_ = wanted;
+        layout_shell();
+    }
+    const bool hasBack = false;   // the item page has its own way back
     backButton_.set_visible(hasBack);
     backButton_.set_bounds({ left - 4, 18, 32, 28 });
     if (crumb && crumb[0]) {
@@ -609,7 +861,7 @@ void StoreApp::update_header(const char* title, const char* crumb) {
         title_.set_bounds({ left, 46, columnWidth_, 40 });
     } else {
         crumb_.set_visible(false);
-        title_.set_bounds({ left, hasBack ? 46 : 24, columnWidth_, 40 });
+        title_.set_bounds({ left, hasBack ? 46 : 24, columnWidth_, 32 });
     }
     title_.set_text(title);
     invalidate({ kNavWidth, 0, client_size().width - kNavWidth, kHeaderHeight });
@@ -669,6 +921,9 @@ void StoreApp::clear_page() {
     card_ = nullptr;
     bar_ = nullptr;
     hero_ = nullptr;
+    state_ = nullptr;
+    stateButton_ = nullptr;
+    stateItem_ = nullptr;
     reviewBox_ = nullptr;
 }
 
@@ -700,8 +955,14 @@ void StoreApp::on_timer(int id) {
         update_header("Store", nullptr);
         build_empty("network-off", "The Store can't be reached", error_[0] ? error_ : "Check the network, then press F5.");
     } else if (equal(page_, "library")) {
-        update_header("Library", nullptr);
+        update_header("Installed", nullptr);
         build_library();
+    } else if (equal(page_, "updates")) {
+        update_header("Updates", nullptr);
+        build_updates();
+    } else if (starts_with(page_, "cat:")) {
+        update_header(page_ + 4, nullptr);
+        build_category(page_ + 4);
     } else if (equal(page_, "search")) {
         update_header("Search", nullptr);
         build_search();
@@ -712,6 +973,7 @@ void StoreApp::on_timer(int id) {
         for (const NavEntry& e : kNav) {
             if (equal(e.id, page_)) entry = &e;
         }
+        (void)kPageCount;
         if (entry == &kNav[0] && !equal(page_, "home")) {
             // An item's id given to `store.app`.
             if (find(page_)) {
@@ -1134,6 +1396,16 @@ void StoreApp::update_live() {
         bar_->set_percent(equal(jobStep_, "download") ? jobPercent_ : -1);
     }
     if (hero_) hero_->set_status(working ? status : "");
+    if (state_ && stateItem_) {
+        const bool mine = working && (equal(jobId_, stateItem_->id) || equal(jobItem_, stateItem_->id));
+        state_->set_visible(mine);
+        if (stateButton_) stateButton_->set_visible(!mine);
+        if (mine) {
+            const char* verb = job_ == Job::Remove ? "Removing" : equal(jobStep_, "download") ? "Downloading"
+                             : equal(jobStep_, "verify") ? "Checking" : "Installing";
+            state_->set(verb, equal(jobStep_, "download") ? jobPercent_ : -1, stateItem_->size);
+        }
+    }
 }
 
 void StoreApp::open_item(const Item& item) {
@@ -1151,12 +1423,26 @@ void StoreApp::open_item(const Item& item) {
 
 // ---- the page builder --------------------------------------------------------------
 
-void StoreApp::heading(const char* text) {
-    y_ += 12;
+// A section's heading (Figma Apps 03: SemiBold 18), with "See all ›" to
+// `more` when given.
+void StoreApp::heading(const char* text, const char* more) {
+    y_ += 24;
     ui::Label* label = own(new ui::Label(content(), text));
-    label->set_font(&ui::theme().fontTitle());
-    label->set_bounds({ columnX_, y_, columnWidth_ - 160, 24 });
-    y_ += 32;
+    label->set_font(&heading18());
+    label->set_bounds({ columnX_, y_ + 2, columnWidth_ - 160, 24 });
+    if (more) {
+        const ui::Theme& t = ui::theme();
+        ui::Button* all = own(new ui::Button(content(), "See all"));
+        all->set_style(ui::Button::Style::Link);
+        const int w = t.fontMedium().width("See all") + 20;
+        all->set_bounds({ columnX_ + columnWidth_ - w, y_, w, 28 });
+        all->on_click = [this, more] { navigate(more); };
+        ui::ImageView* chevron = own(new ui::ImageView(content()));
+        chevron->set_image(icon("chevron-right", t.color("accent/soft-text", t.accent), 14));
+        chevron->set_bounds({ columnX_ + columnWidth_ - 14, y_ + 7, 14, 14 });
+        all->set_bounds({ columnX_ + columnWidth_ - w, y_, w - 18, 28 });
+    }
+    y_ += 28 + 24;
 }
 
 void StoreApp::note(const char* text) {
@@ -1249,18 +1535,18 @@ ui::Button* StoreApp::action_button(ui::Control* parent, const Item& item, const
         b->set_text(!current ? "Waiting\xE2\x80\xA6" : job_ == Job::Remove ? "Removing\xE2\x80\xA6" : "Installing\xE2\x80\xA6");
         b->set_enabled(false);
     } else if (equal(item.state, "none")) {
-        b->set_text("Get");
-        b->set_style(ui::Button::Style::Primary);
+        b->set_text("Install");
+        b->set_style(ui::Button::Style::Standard);
         b->set_enabled(!live_);
         b->on_click = [this, id] { enqueue(Job::Install, id); };
     } else if (equal(item.state, "update")) {
         b->set_text("Update");
-        b->set_style(ui::Button::Style::Primary);
+        b->set_style(ui::Button::Style::Standard);
         b->set_enabled(!live_ && !item.system);
         b->on_click = [this, id] { enqueue(Job::Update, id); };
     } else if (equal(item.kind, "app")) {
         b->set_text("Open");
-        b->set_style(ui::Button::Style::Secondary);
+        b->set_style(ui::Button::Style::Standard);
         b->on_click = [this, id] {
             if (const Item* found = find(id)) open_item(*found);
         };
@@ -1368,59 +1654,187 @@ void StoreApp::build_empty(const char* iconName, const char* headline, const cha
     y_ += 40;
 }
 
+// Discover (Figma Apps 03): the editor's pick, popular apps, categories,
+// what's new.
 void StoreApp::build_home() {
     const ui::Theme& t = ui::theme();
     common_banners();
     const Item* all[kMaxItems];
-    // Featured: the first app.
-    const Item* featured = nullptr;
-    const int apps = collect("app", all);
-    if (apps > 0) featured = all[0];
-    if (featured) {
-        Card* card = own(new Card(content()));
-        card->set_fill(t.accentSoft).set_edge(t.accentSoft);
-        card->set_bounds({ columnX_, y_, columnWidth_, 168 });
-        ui::Label* label = own(new ui::Label(card, "Featured"));
-        label->set_font(&t.fontLabel());
-        label->set_color(&ui::Theme::accent);
-        label->set_bounds({ 28, 24, 300, 16 });
-        ui::Label* name = own(new ui::Label(card, featured->name));
-        name->set_font(titleFont_.valid() ? &titleFont_ : &t.fontHeading());
-        name->set_bounds({ 28, 44, columnWidth_ - 56, 40 });
-        ui::Label* summary = own(new ui::Label(card, featured->summary));
-        summary->set_bounds({ 28, 84, columnWidth_ - 56, 22 });
-        action_button(card, *featured, { 28, 116, 104, 32 });
-        ui::Button* more = own(new ui::Button(card, "Details"));
-        more->set_style(ui::Button::Style::Ghost);
-        more->set_bounds({ 140, 116, 84, 32 });
-        const char* id = featured->id;
-        more->on_click = [this, id] {
-            char to[80] = "item:";
-            append(to, sizeof(to), id);
-            navigate(to);
-        };
-        y_ += 168 + 12;
-    }
     const int count = collect("", all);
     if (count == 0) {
         build_empty("layers", "The catalog is empty", "Nothing has been published yet.");
         return;
     }
-    heading("Top picks");
-    grid(all, count < 6 ? count : 6);
-    heading("Browse");
+    // The pick: the best-rated app.
+    const Item* apps[kMaxItems];
+    const int appCount = collect("app", apps);
+    const Item* pick = appCount ? apps[0] : all[0];
+    for (int i = 0; i < appCount; ++i) {
+        if (apps[i]->ratingTenths > pick->ratingTenths) pick = apps[i];
+    }
+    Featured* hero = own(new Featured(content(), pick));
+    hero->set_bounds({ columnX_, y_, columnWidth_, 212 });
+    {
+        ui::Button* install = action_button(hero, *pick, { 28, 152, 0, 32 });
+        install->set_style(ui::Button::Style::OnAccent);
+        const int w = t.fontMedium().width(install->text()) + 24;
+        install->set_bounds({ 28, 152, w, 32 });
+        ui::Button* details = own(new ui::Button(hero, "Details"));
+        details->set_style(ui::Button::Style::GhostOnAccent);
+        details->set_bounds({ 28 + w + 8, 152, t.fontMedium().width("Details") + 26, 32 });
+        const char* id = pick->id;
+        details->on_click = [this, id] {
+            char to[80] = "item:";
+            append(to, sizeof(to), id);
+            navigate(to);
+        };
+    }
+    y_ += 212;
+
+    // Popular this week: the best-rated four.
+    heading("Popular this week", "apps");
+    const Item* top[4] = {};
+    int topCount = 0;
+    for (int k = 0; k < 4; ++k) {
+        const Item* best = nullptr;
+        for (int i = 0; i < count; ++i) {
+            bool taken = false;
+            for (int j = 0; j < topCount; ++j) taken = taken || top[j] == all[i];
+            if (!taken && (!best || all[i]->ratingTenths * 1000 + all[i]->ratingCount > best->ratingTenths * 1000 + best->ratingCount)) best = all[i];
+        }
+        if (best) top[topCount++] = best;
+    }
+    const int gap = 12;
+    const int cw = (columnWidth_ - 3 * gap) / 4;
+    for (int i = 0; i < topCount; ++i) {
+        AppCard* card = own(new AppCard(content(), top[i]));
+        card->set_bounds({ columnX_ + i * (cw + gap), y_, i == 3 ? columnWidth_ - 3 * (cw + gap) : cw, 172 });
+        const char* id = top[i]->id;
+        card->on_open = [this, id] {
+            char to[80] = "item:";
+            append(to, sizeof(to), id);
+            navigate(to);
+        };
+        ui::Button* b = action_button(card, *top[i], {});
+        const int bw = t.fontMedium().width(b->text()) + 26;
+        b->set_bounds({ card->bounds().width - 17 - bw, 127, bw, 28 });
+    }
+    y_ += 172;
+
+    // Categories: the catalog's, as pills.
+    heading("Categories");
+    {
+        static const struct { const char* name; const char* icon; } kCategories[] = {
+            { "Photo & video", "image" }, { "Music", "music" }, { "Developer tools", "code" }, { "Games", "gamepad" },
+            { "Writing", "file-text" }, { "System tools", "activity" }, { "Internet", "globe" }, { "Office", "calculator" },
+            { "Themes", "palette" }, { "Drivers", "cpu" },
+        };
+        int x = 0, rowY = y_;
+        for (const auto& cat : kCategories) {
+            const int w = Chip::width_for(cat.name);
+            if (x + w > columnWidth_) {
+                x = 0;
+                rowY += 36 + 8;
+            }
+            Chip* chip = own(new Chip(content(), cat.icon, cat.name));
+            chip->set_bounds({ columnX_ + x, rowY, w, 36 });
+            const char* name = cat.name;
+            chip->on_click = [this, name] {
+                if (equal(name, "Developer tools")) navigate("dev");
+                else if (equal(name, "Games")) navigate("games");
+                else if (equal(name, "Themes")) navigate("themes");
+                else if (equal(name, "Drivers")) navigate("drivers");
+                else {
+                    static char to[80];
+                    copy(to, sizeof(to), "cat:");
+                    append(to, sizeof(to), name);
+                    navigate(to);
+                }
+            };
+            x += w + 8;
+        }
+        y_ = rowY + 36;
+    }
+
+    // New and updated: what has an update first, then the rest.
+    heading("New and updated", "apps");
+    const Item* recent[kMaxItems];
+    int recentCount = 0;
+    for (int i = 0; i < count; ++i) {
+        if (equal(all[i]->state, "update")) recent[recentCount++] = all[i];
+    }
+    for (int i = 0; i < count && recentCount < 6; ++i) {
+        if (!equal(all[i]->state, "update")) recent[recentCount++] = all[i];
+    }
     begin_card();
-    for (int i = 1; i < kNavCount; ++i) {
-        const int n = collect(kNav[i].kinds, all);
-        char detail[48] = {};
-        append_u64(detail, sizeof(detail), static_cast<std::uint64_t>(n));
-        append(detail, sizeof(detail), n == 1 ? " item" : " items");
-        Row* r = row(kNav[i].icon, kNav[i].title, detail);
+    for (int i = 0; i < recentCount && i < 6; ++i) {
+        const Item& item = *recent[i];
+        char detail[160] = {};
+        copy(detail, sizeof(detail), item.category[0] ? item.category : kind_label(item.kind));
+        append(detail, sizeof(detail), " \xC2\xB7 version ");
+        append(detail, sizeof(detail), item.version);
+        Row* r = row(nullptr, item.name, detail);
+        Color tileColor, glyph;
+        tone_colors(item.tone, &tileColor, &glyph);
+        r->set_tile(item.icon[0] ? item.icon : "app", glyph);
+        const char* id = item.id;
         r->set_link(true);
-        const char* id = kNav[i].id;
-        r->on_click = [this, id] { navigate(id); };
+        r->on_click = [this, id] {
+            char to[80] = "item:";
+            append(to, sizeof(to), id);
+            navigate(to);
+        };
+        r->set_link(false);
+        ui::Button* b = action_button(r, item, {});
+        place_right(r, b, t.fontMedium().width(b->text()) + 26, 28);
+        char rating[8];
+        short_rating(item, rating, sizeof(rating));
+        if (rating[0]) {
+            ui::Label* value = own(new ui::Label(r, rating));
+            value->set_font(&mono11());
+            value->set_color(t.color("text/strong", t.text));
+            place_right(r, value, mono11().width(rating), 16);
+            ui::ImageView* star = own(new ui::ImageView(r));
+            star->set_image(icon("star", t.color("text/strong", t.text), 12));
+            place_right(r, star, 12, 12);
+        }
     }
     end_card();
+}
+
+// Updates: what has a newer version.
+void StoreApp::build_updates() {
+    common_banners();
+    const Item* list[kMaxItems];
+    int n = 0;
+    for (int i = 0; i < itemCount_; ++i) {
+        if (equal(items_[i].state, "update")) list[n++] = &items_[i];
+    }
+    if (n == 0) {
+        build_empty("refresh", "Everything is up to date", "Apps you installed from the Store have no updates.");
+        return;
+    }
+    begin_card();
+    item_rows(list, n, true);
+    end_card();
+}
+
+// A category's apps (the catalog's "category" field).
+void StoreApp::build_category(const char* name) {
+    common_banners();
+    const Item* list[kMaxItems];
+    int n = 0;
+    // "Photo & video" matches "Photo", "Video" ...: its first word.
+    char word[32] = {};
+    for (int i = 0; name[i] && name[i] != ' ' && i < 31; ++i) word[i] = name[i];
+    for (int i = 0; i < itemCount_; ++i) {
+        if (find_ci(items_[i].category, word) >= 0 || find_ci(items_[i].category, name) >= 0) list[n++] = &items_[i];
+    }
+    if (n == 0) {
+        build_empty("layers", "Nothing in this category yet", "The catalog has no apps of this kind.");
+        return;
+    }
+    grid(list, n);
 }
 
 void StoreApp::build_kind(const NavEntry& entry) {
@@ -1519,7 +1933,7 @@ void StoreApp::build_item(const char* id) {
         if (e.kinds[0] && find_ci(e.kinds, item->kind) >= 0) parent = &e;
     }
     copy(crumbTarget_, sizeof(crumbTarget_), parent->id);
-    update_header(item->name, parent->title);
+    update_header("", nullptr);
     common_banners();
     if (equal(errorFor_, id) && error_[0]) {
         char text[240] = "Couldn't finish: ";
@@ -1531,14 +1945,30 @@ void StoreApp::build_item(const char* id) {
         notice_[0] = '\0';
     }
 
+    // Back to where it is listed (Figma Apps 04: "‹ Apps").
+    {
+        ui::Button* backLink = own(new ui::Button(content(), parent->title));
+        backLink->set_style(ui::Button::Style::Ghost);
+        backLink->set_icon(icon("chevron-left", t.color("text/strong", t.text), 16));
+        backLink->set_bounds({ columnX_ - 6, y_, t.fontMedium().width(parent->title) + 40, 24 });
+        backLink->on_click = [this] { back(); };
+        y_ += 24 + 24;
+    }
     hero_ = own(new Hero(content()));
-    hero_->set_item(item, titleFont_.valid() ? &titleFont_ : nullptr);
-    hero_->set_bounds({ columnX_, y_, columnWidth_, 144 });
+    hero_->set_item(item, nullptr);
+    hero_->set_bounds({ columnX_, y_, columnWidth_, 112 });
     const bool installed = !equal(item->state, "none");
-    int x = columnWidth_ - 24;
+    // The action (220 wide at the right), or what it is doing.
+    stateItem_ = item;
+    state_ = own(new InstallState(hero_));
+    state_->set_bounds({ columnWidth_ - 220, 20, 220, 72 });
+    state_->set_visible(false);
+    stateButton_ = action_button(hero_, *item, { columnWidth_ - 220, 20, 220, 36 });
+    if (equal(item->state, "none") || equal(item->state, "update")) stateButton_->set_style(ui::Button::Style::Primary);
     if (installed && !item->system && !busy(id)) {
         ui::Button* remove = own(new ui::Button(hero_, "Uninstall"));
-        remove->set_bounds({ x - 104, 28, 104, 40 });
+        remove->set_style(ui::Button::Style::Ghost);
+        remove->set_bounds({ columnWidth_ - 220, 62, 220, 28 });
         remove->set_enabled(!live_);
         const char* itemId = item->id;
         const char* name = item->name;
@@ -1549,49 +1979,55 @@ void StoreApp::build_item(const char* id) {
             append(title, sizeof(title), "?");
             sheet_.show(title, "Its files are removed from this PC. What you made with it stays.", "Uninstall", "Cancel");
         };
-        x -= 112;
     }
-    action_button(hero_, *item, { x - 120, 28, 120, 40 });
-    bar_ = own(new ProgressBar(hero_));
-    bar_->set_bounds({ columnWidth_ - 24 - 232, 80, 232, 16 });
-    bar_->set_visible(false);
-    y_ += 144 + 12;
+    y_ += 112 + 24;
 
     if (equal(item->kind, "driver") && !installed) note("A driver is installed for the whole PC: sign in as root to get it.");
     if (item->system) note("Installed for everyone on this PC by root; only root updates or removes it.");
 
-    heading("About");
+    // About at the left, the details card at the right (Figma "Columns").
     {
+        const int aboutWidth = columnWidth_ - 360 - 24;
         const char* text = item->description[0] ? item->description : item->summary;
-        const int height = TextBlock::height_for(text, columnWidth_ - 48);
-        Card* card = own(new Card(content()));
-        card->set_bounds({ columnX_, y_, columnWidth_, height + 40 });
-        TextBlock* block = own(new TextBlock(card));
+        ui::Label* about = own(new ui::Label(content(), "About"));
+        about->set_font(&heading18());
+        about->set_bounds({ columnX_, y_, 200, 24 });
+        const int height = TextBlock::height_for(text, aboutWidth > 520 ? 520 : aboutWidth);
+        TextBlock* block = own(new TextBlock(content()));
         block->set_text(text);
-        block->set_bounds({ 24, 20, columnWidth_ - 48, height });
-        y_ += height + 40 + 8;
+        block->set_bounds({ columnX_, y_ + 34, aboutWidth > 520 ? 520 : aboutWidth, height });
+        // The details, as the design's "This app can" card.
+        Card* facts = own(new Card(content()));
+        const int rows = 4 + (item->license[0] ? 1 : 0);
+        facts->set_bounds({ columnX_ + columnWidth_ - 360, y_, 360, 44 + rows * 44 });
+        ui::Label* head = own(new ui::Label(facts, "Details"));
+        head->set_font(&t.fontTitle());
+        head->set_bounds({ 17, 12, 300, 20 });
+        int ry = 44;
+        auto fact = [&](const char* iconName, const char* name, const char* value) {
+            Row* r = own(new Row(facts));
+            r->set_icon(iconName).set_title(name).set_value(value).set_divider(true);
+            r->set_bounds({ 1, ry, 358, 44 });
+            ry += 44;
+        };
+        char v[200] = {};
+        copy(v, sizeof(v), item->version);
+        if (equal(item->state, "update")) {
+            append(v, sizeof(v), " (you have ");
+            append(v, sizeof(v), item->installedVersion);
+            append(v, sizeof(v), ")");
+        }
+        fact("info", "Version", v);
+        v[0] = '\0';
+        append_bytes(v, sizeof(v), item->installed);
+        append(v, sizeof(v), " installed");
+        fact("hard-drive", "Size", v);
+        fact("user", "Publisher", item->publisher);
+        fact("layers", "Kind", kind_label(item->kind));
+        if (item->license[0]) fact("shield", "License", item->license);
+        const int used = 34 + height > 44 + rows * 44 ? 34 + height : 44 + rows * 44;
+        y_ += used + 8;
     }
-
-    heading("Details");
-    begin_card();
-    char value[200] = {};
-    append(value, sizeof(value), item->version);
-    if (equal(item->state, "update")) {
-        append(value, sizeof(value), " (installed: ");
-        append(value, sizeof(value), item->installedVersion);
-        append(value, sizeof(value), ")");
-    }
-    row("info", "Version")->set_value(value);
-    value[0] = '\0';
-    append_bytes(value, sizeof(value), item->size);
-    append(value, sizeof(value), " download \xC2\xB7 ");
-    append_bytes(value, sizeof(value), item->installed);
-    append(value, sizeof(value), " installed");
-    row("hard-drive", "Size")->set_value(value);
-    row("user", "Publisher")->set_value(item->publisher);
-    if (item->license[0]) row("shield", "License")->set_value(item->license);
-    row("layers", "Kind")->set_value(kind_label(item->kind));
-    end_card();
 
     if (item->depends[0]) {
         heading("Needs");
@@ -1677,5 +2113,5 @@ void StoreApp::build_item(const char* id) {
 
 int main(int argc, char** argv) {
     if (argc > 1 && argv[1]) store::copy(store::gStartPage, sizeof(store::gStartPage), argv[1]);
-    return ui::run<store::StoreApp>({ .width = 1100, .height = 760, .title = "Store" });
+    return ui::run<store::StoreApp>({ .width = 1238, .height = 766, .title = "Store" });
 }
