@@ -95,6 +95,11 @@ constexpr char kDefaultBackground[] = INSTANTOS_BACKGROUNDS_DIR "/zandex-orbit-l
 constexpr char kDefaultCursorPath[] = INSTANTOS_CURSORS_DIR "default.png";
 constexpr char kIconDirectory[] = INSTANTOS_ICONS_DIR;
 constexpr int kMaxCursorSize = 24;
+// Settings › Accessibility › Pointer size (pointer.size: 0 small, 1 medium,
+// 2 large) as pixels; the compositor loads the pointer again when it changes.
+extern int gPointerPixels;
+// Accessibility › Flash the screen for alerts: until when (ms) the flash shows.
+extern std::uint64_t gFlashUntil;
 
 struct CursorState {
     int x;
@@ -161,7 +166,7 @@ struct CursorImage {
     int hotspotX = 0;
     int hotspotY = 0;
 
-    bool loadFromFile(const char* path);
+    bool loadFromFile(const char* path, int maxSize = kMaxCursorSize);
     bool ready() const { return image.valid(); }
 };
 

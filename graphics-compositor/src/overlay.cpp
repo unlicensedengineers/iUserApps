@@ -97,6 +97,10 @@ void overlays_update(bool* dirty) {
         gBannerUntil = 0;
         *dirty = true;
     }
+    if (gFlashUntil && t >= gFlashUntil) {
+        gFlashUntil = 0;
+        *dirty = true;
+    }
     if (greeter_active()) return;
     const std::int32_t seq = is_sequence();
     if (seq == gSeenSeq) return;
@@ -120,6 +124,10 @@ void overlays_update(bool* dirty) {
     char dndKey[96];
     user_key(dndKey, sizeof(dndKey), "notifications.dnd");
     if (is_get_int(dndKey, 0) != 0 || notify_center_open()) return;
+    // Privacy & security › Notifications: off, no banners (the centre keeps them).
+    char bannersKey[96];
+    user_key(bannersKey, sizeof(bannersKey), "notifications.banners");
+    if (is_get_int(bannersKey, 1) == 0) return;
     gBanner = {};
     std::memcpy(gBanner.id, id, sizeof(gBanner.id));
     field("app", gBanner.app, sizeof(gBanner.app));
@@ -133,6 +141,11 @@ void overlays_update(bool* dirty) {
     if (!plain(gBanner.run, true)) gBanner.run[0] = 0;
     if (!gBanner.run[0]) gBanner.action[0] = 0;
     gBannerUntil = t + 6000;
+    {
+        char flashKey[96];
+        user_key(flashKey, sizeof(flashKey), "accessibility.flash");
+        if (is_get_int(flashKey, 0) != 0) gFlashUntil = t + 180;
+    }
     *dirty = true;
 }
 

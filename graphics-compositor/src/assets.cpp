@@ -3,7 +3,7 @@
 // Loads the pointer image and, when it is larger than kMaxCursorSize, scales
 // it down by area averaging with the colours weighted by their alpha (so
 // transparent pixels do not darken the edges).
-bool CursorImage::loadFromFile(const char* path) {
+bool CursorImage::loadFromFile(const char* path, int maxSize) {
     image.reset();
     hotspotX = 0;
     hotspotY = 0;
@@ -18,13 +18,13 @@ bool CursorImage::loadFromFile(const char* path) {
 
     int targetWidth = imageWidth;
     int targetHeight = imageHeight;
-    if (targetWidth > kMaxCursorSize || targetHeight > kMaxCursorSize) {
+    if (targetWidth > maxSize || targetHeight > maxSize) {
         if (targetWidth >= targetHeight) {
-            targetHeight = (targetHeight * kMaxCursorSize) / targetWidth;
-            targetWidth = kMaxCursorSize;
+            targetHeight = (targetHeight * maxSize) / targetWidth;
+            targetWidth = maxSize;
         } else {
-            targetWidth = (targetWidth * kMaxCursorSize) / targetHeight;
-            targetHeight = kMaxCursorSize;
+            targetWidth = (targetWidth * maxSize) / targetHeight;
+            targetHeight = maxSize;
         }
         if (targetWidth < 1) {
             targetWidth = 1;

@@ -253,8 +253,17 @@ bool gNightLight = false;
 int gBrightness = 100;
 
 // Night light and brightness as the account left them (at sign-in).
+int gPointerPixels = kMaxCursorSize;
+std::uint64_t gFlashUntil = 0;
+
 void load_display_settings() {
     gNightLight = setting_on("display.night-light");
+    {
+        char pk[96];
+        key_of(pk, sizeof(pk), "pointer.size");
+        const long size = is_get_int(pk, 1);
+        gPointerPixels = size <= 0 ? 18 : size >= 2 ? 32 : kMaxCursorSize;
+    }
     char k[96];
     key_of(k, sizeof(k), "display.brightness");
     const long b = is_get_int(k, 100);

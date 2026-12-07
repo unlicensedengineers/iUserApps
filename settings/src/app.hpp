@@ -2,6 +2,7 @@
 // The Settings window: the shell (nav pane, header, search, history) in
 // main.cpp, the pages in pages.cpp.
 #include "settings.hpp"
+#include <ui/menu.hpp>
 
 #include <instantos/audio.h>
 
@@ -120,6 +121,12 @@ public:
     void build_wifi();
     void build_devices();
     void build_appearance();
+    void build_updates();
+    void build_privacy();
+    void build_accessibility();
+    void build_search();
+    // A switch row for a per-account setting (on by default when `fallback`).
+    ui::Switch* user_toggle(Row* r, const char* key, bool fallback, bool invert = false);
     void reset_password(std::uint32_t uid, const char* name);
     void build_network_advanced();
     void build_background();
@@ -199,6 +206,9 @@ private:
     void show_search(bool show);
     void run_search(const char* query);
     void open_result(int index);
+    void show_all_results();
+    int rank_search(const char* query, int* out, int max);
+    char searchQuery_[64] = {};
     void flash(const char* title);
     // A question in a sheet; `then` gets the button (0: yes).
     template <class F> void ask(const char* title, const char* message, const char* yes, const char* no, F then) {
@@ -261,6 +271,11 @@ private:
     int liveTimer_ = 0;
     int flashTimer_ = 0;
     int identifyTimer_ = 0;               // Display's Identify, while the number shows
+    char appFilter_[64] = {};             // Installed apps: the search
+    int appSort_ = 0;                     // 0 name, 1 size
+    bool appGrid_ = false;
+    ui::Menu* appMenu_ = nullptr;          // the ⋮ menu (a popup over the window)
+    ui::TextBox* appSearch_ = nullptr;
     ui::Control* identifyStage_ = nullptr;
     Row* flashed_ = nullptr;
     char pendingFlash_[96] = {};

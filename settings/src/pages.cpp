@@ -3,6 +3,7 @@
 // bottom with the shell's helpers (heading, status, begin_card/row/end_card,
 // button, select); changes apply at once and rebuild the page.
 #include <ui/wallpaper.hpp>
+#include <ui/notify.hpp>
 #include <timezone.hpp>
 #include "app.hpp"
 
@@ -234,6 +235,7 @@ namespace {
 using A = SettingsApp;
 const PageInfo kPages[] = {
     PAGE("home", "Home", nullptr, "home", nullptr, &A::build_home),
+    PAGE("search", "Search", "home", "search", nullptr, &A::build_search),
     PAGE("system", "System", nullptr, "monitor", nullptr, &A::build_category),
     PAGE("display", "Display", "system", "monitor", "Resolution, graphics", &A::build_display),
     PAGE("sound", "Sound", "system", "volume-2", "Output, volume, latency", &A::build_sound),
@@ -276,20 +278,19 @@ const PageInfo kPages[] = {
     SOON("language", "Language & region", "time", "globe", "Display language, formats",
          "Zandex is in English (United States) only for now."),
     SOON("typing", "Typing", "time", "keyboard", "Keyboard layouts", "The kernel types the US layout only for now."),
-    PAGE("accessibility", "Accessibility", nullptr, "accessibility", nullptr, &A::build_category),
+    PAGE("accessibility", "Accessibility", nullptr, "accessibility", nullptr, &A::build_accessibility),
     PAGE("visual-effects", "Visual effects", "accessibility", "sparkles", "Animation effects",
          &A::build_visual_effects),
     SOON("text-size", "Text size", "accessibility", "type", "Bigger text everywhere",
          "The UI library draws at one scale for now."),
     SOON("contrast", "Contrast themes", "accessibility", "moon", "High-contrast colours",
          "A high-contrast theme file is planned."),
-    PAGE("privacy", "Privacy & security", nullptr, "shield", nullptr, &A::build_category),
+    PAGE("privacy", "Privacy & security", nullptr, "shield", nullptr, &A::build_privacy),
     PAGE("screen-capture", "Screen capture", "privacy", "screen-share", "Apps that may see your screen",
          &A::build_screen_capture),
     SOON("firewall", "Firewall", "privacy", "shield", "Incoming connections",
          "A firewall is planned."),
-    SOON("update", "Updates", nullptr, "refresh", nullptr,
-         "Updates come with instant-install --update from the live image for now."),
+    PAGE("update", "Updates", nullptr, "refresh", nullptr, &A::build_updates),
 };
 #undef PAGE
 #undef SOON
@@ -807,6 +808,197 @@ void SettingsApp::build_devices() {
     }
     link(row("usb", "USB devices", "Drives, printers and other USB devices"), "usb");
     end_card();
+}
+
+// Updates (Figma Settings 09): the state of the system's update, what's new,
+// the options. There's no update service yet: new versions come with the
+// installer (instant-install --update); the page says so in the design's
+// places and lists what this version brought.
+void SettingsApp::build_updates() {
+    const ui::Theme& t = ui::theme();
+    StatusCard* card = status("download", t.accentSoft, t.color("accent/soft-text", t.accent), "Zandex 1.0",
+                              "No update service yet: new versions come with the installer.", 96);
+    card->set_align_top(true);
+    card->set_chip("info", "Up to date as installed", t.subtle, t.textDim);
+    ui::Button* store = own(new ui::Button(card, "App updates"));
+    store->set_icon(icon("package", t.text, 16));
+    const int sw = t.fontMedium().width("App updates") + 48;
+    store->set_bounds({ columnWidth_ - 21 - sw, 27, sw, 32 });
+    store->on_click = [] {
+        ui::AppManifest manifest = {};
+        if (ui::find_app("Store", manifest)) spawn(manifest.launch);
+    };
+    card->set_text_right(columnWidth_ - 21 - sw - 16);
+
+    heading("What\xE2\x80\x99s new in 1.0");
+    begin_card();
+    row("sparkles", "A new look: Zandex", "The desktop, launcher, sign-in and Settings follow the Zandex design");
+    row("volume-2", "A volume for every app", "The volume mixer in Sound sets each app's level");
+    row("clock", "Time zones", "Local time everywhere, with summer time, a 12-hour clock and the week's first day");
+    Row* known = row("alert", "Known issue", "No Wi-Fi or Bluetooth drivers yet: use Ethernet and wired devices");
+    (void)known;
+    end_card();
+
+    heading("Options");
+    begin_card();
+    Row* install = row("clock", "Install updates", "Coming with the update service");
+    install->set_unavailable(true);
+    ui::Select* when = select(install, 160);
+    when->add("When I restart").set_selected(0);
+    when->set_enabled(false);
+    Row* apps = row("package", "App updates from Store", "Store's Library lists the apps that have an update");
+    button(apps, "Open Store")->on_click = [] {
+        ui::AppManifest manifest = {};
+        if (ui::find_app("Store", manifest)) spawn(manifest.launch);
+    };
+    row("rotate-ccw", "Update history", "Zandex 1.0 is the first version on this device");
+    end_card();
+}
+
+namespace {
+// Privacy & security's overview tile (Figma Settings 10): an icon, the name,
+// a chip with the state.
+class OverviewTile : public Card {
+public:
+    OverviewTile(ui::Control* parent, const char* iconName, const char* name, const char* chipIcon, const char* chip,
+                 Color fill, Color ink)
+        : Card(parent), icon_(iconName), chipIcon_(chipIcon), fill_(fill), ink_(ink) {
+        copy(name_, sizeof(name_), name);
+        copy(chip_, sizeof(chip_), chip);
+    }
+
+protected:
+    void paint(ui::Canvas& c) override {
+        Card::paint(c);
+        const ui::Theme& t = ui::theme();
+        if (const ui::Image* i = icon(icon_, t.color("text/strong", t.text), 20)) c.image(*i, ui::Point { 17, 17 });
+        c.text({ 17, 47, bounds().width - 34, 20 }, name_, semi13(), t.text);
+        draw_chip(c, 17, 77, chipIcon_, chip_, fill_, ink_);
+    }
+
+private:
+    const char* icon_;
+    const char* chipIcon_;
+    char name_[48] = {};
+    char chip_[48] = {};
+    Color fill_;
+    Color ink_;
+};
+}  // namespace
+
+// Privacy & security (Figma Settings 10): the overview, app permissions,
+// recent access.
+void SettingsApp::build_privacy() {
+    const ui::Theme& t = ui::theme();
+    ac_account me = {};
+    const bool known = ac_me(&me) == 0;
+    // The overview: what protects this device today.
+    char password[48] = {};
+    const char* pwIcon = "circle-check";
+    Color pwFill = t.successSoft, pwInk = t.success;
+    if (!known || (me.flags & AC_NO_PASSWORD)) {
+        copy(password, sizeof(password), "No password");
+        pwIcon = "alert";
+        pwFill = t.warningSoft;
+        pwInk = t.warning;
+    } else if (me.password_changed_unix) {
+        const std::uint64_t now = unix_ns() / 1000000000ull;
+        const std::uint64_t days = now > me.password_changed_unix ? (now - me.password_changed_unix) / 86400 : 0;
+        copy(password, sizeof(password), "Set ");
+        if (days == 0) {
+            append(password, sizeof(password), "today");
+        } else if (days < 60) {
+            append_u64(password, sizeof(password), days);
+            append(password, sizeof(password), days == 1 ? " day ago" : " days ago");
+        } else {
+            append_u64(password, sizeof(password), days / 30);
+            append(password, sizeof(password), " months ago");
+        }
+    } else {
+        copy(password, sizeof(password), "Set");
+    }
+    struct Tile {
+        const char* icon;
+        const char* name;
+        const char* chipIcon;
+        const char* chip;
+        Color fill, ink;
+    } tiles[4] = {
+        { "shield-check", "Firewall", "minus-circle", "Not yet", t.subtle, t.textDim },
+        { "lock", "Disk encryption", "minus-circle", "Not yet", t.subtle, t.textDim },
+        { "key", "Password", pwIcon, password, pwFill, pwInk },
+        { "refresh", "Security updates", "info", "With the installer", t.subtle, t.textDim },
+    };
+    const int w = (columnWidth_ - 36) / 4;
+    for (int i = 0; i < 4; ++i) {
+        OverviewTile* tile = own(new OverviewTile(content(), tiles[i].icon, tiles[i].name, tiles[i].chipIcon, tiles[i].chip,
+                                                  tiles[i].fill, tiles[i].ink));
+        tile->set_bounds({ columnX_ + i * (w + 12), y_, i == 3 ? columnWidth_ - 3 * (w + 12) : w, 116 });
+    }
+    y_ += 116 + 6;
+
+    heading("App permissions");
+    begin_card();
+    Row* camera = row("camera", "Camera", "No camera support yet");
+    camera->set_unavailable(true);
+    toggle(camera, false)->set_enabled(false);
+    Row* mic = row("mic", "Microphone", "Recording isn't supported yet");
+    mic->set_unavailable(true);
+    toggle(mic, false)->set_enabled(false);
+    Row* location = row("map-pin", "Location", "No apps allowed");
+    location->set_unavailable(true);
+    toggle(location, false)->set_enabled(false);
+    Row* screen = row("screen-share", "Screen capture", "Apps you let see your screen");
+    link(screen, "screen-capture");
+    // Notifications: banners on or off (the centre keeps every one).
+    char key[96];
+    user_key(key, sizeof(key), "notifications.banners");
+    const bool banners = is_get_int(key, 1) != 0;
+    char apps[48] = {};
+    {
+        char prefix[96];
+        ui::notify_key(prefix, sizeof(prefix), "");
+        static char lines[8192];
+        const int n = is_list(prefix, lines, sizeof(lines));
+        static char seen[16][40];
+        int count = 0;
+        for (const char* line = lines; n > 0 && *line;) {
+            const char* end = line;
+            while (*end && *end != '\n') ++end;
+            const char* eq = line;
+            while (eq < end && *eq != '=') ++eq;
+            if (eq - line > 4 && std::memcmp(eq - 4, ".app", 4) == 0 && eq + 1 < end) {
+                char name[40] = {};
+                std::size_t m = static_cast<std::size_t>(end - eq - 1);
+                if (m >= sizeof(name)) m = sizeof(name) - 1;
+                std::memcpy(name, eq + 1, m);
+                bool dup = false;
+                for (int i = 0; i < count; ++i) dup = dup || std::strcmp(seen[i], name) == 0;
+                if (!dup && count < 16) copy(seen[count++], sizeof(seen[0]), name);
+            }
+            line = *end ? end + 1 : end;
+        }
+        if (count == 0) copy(apps, sizeof(apps), "No app has sent one yet");
+        else {
+            append_u64(apps, sizeof(apps), static_cast<std::uint64_t>(count));
+            append(apps, sizeof(apps), count == 1 ? " app" : " apps");
+        }
+    }
+    Row* notifications = row("bell", "Notifications", banners ? apps : "No banners: they wait in the notification centre");
+    toggle(notifications, banners)->on_change = [this](bool on) {
+        char k[96];
+        user_key(k, sizeof(k), "notifications.banners");
+        is_set_int(k, on ? 1 : 0);
+        rebuild();
+    };
+    end_card();
+
+    heading("Recent access");
+    begin_card();
+    Row* none = row("eye", "Nothing to show", "No app has used the camera, microphone or location");
+    none->set_unavailable(true);
+    end_card();
+
 }
 
 void SettingsApp::build_unavailable() {
@@ -2511,55 +2703,330 @@ void SettingsApp::build_start() {
 
 // ---- Apps ------------------------------------------------------------------------------------
 
-void SettingsApp::build_apps() {
-    static ui::AppManifest manifests[32];
-    int count = 0;
-    char userApps[160];
-    copy(userApps, sizeof(userApps), home_dir());
-    append(userApps, sizeof(userApps), "/Apps");
-    const char* roots[] = { INSTANTOS_APPS_DIR, userApps };
-    for (const char* rootDir : roots) {
-        static std::DirEntry found[32];
-        const std::uint64_t n = std::readdir(rootDir, found, 32);
-        for (std::uint64_t i = 0; n != fail && i < n && count < 32; ++i) {
-            if (found[i].name[0] == '.') continue;
-            char dir[256];
-            copy(dir, sizeof(dir), rootDir);
-            append(dir, sizeof(dir), "/");
-            append(dir, sizeof(dir), found[i].name);
-            if (manifests[count].load(dir)) ++count;
+namespace {
+// Bytes in a folder and everything under it (at most 6 levels).
+std::uint64_t folder_bytes(const char* dir, int depth = 0) {
+    if (depth > 6) return 0;
+    static std::DirEntry found[7][64];
+    const std::uint64_t n = std::readdir(dir, found[depth], 64);
+    std::uint64_t total = 0;
+    for (std::uint64_t i = 0; n != fail && i < n && i < 64; ++i) {
+        const std::DirEntry& e = found[depth][i];
+        if (e.name[0] == '.' && (!e.name[1] || (e.name[1] == '.' && !e.name[2]))) continue;
+        char path[512];
+        copy(path, sizeof(path), dir);
+        append(path, sizeof(path), "/");
+        append(path, sizeof(path), e.name);
+        if (e.type == std::FileType::Directory) {
+            total += folder_bytes(path, depth + 1);
+        } else {
+            std::Stat st = {};
+            if (std::stat(path, &st) != fail) total += st.st_size;
         }
     }
-    // By name.
+    return total;
+}
+
+// Removes a folder and everything in it.
+bool remove_tree(const char* dir, int depth = 0) {
+    if (depth > 8) return false;
+    std::DirEntry found[32];
+    for (;;) {
+        const std::uint64_t n = std::readdir(dir, found, 32);
+        if (n == fail) return false;
+        int removed = 0;
+        for (std::uint64_t i = 0; i < n && i < 32; ++i) {
+            const std::DirEntry& e = found[i];
+            if (e.name[0] == '.' && (!e.name[1] || (e.name[1] == '.' && !e.name[2]))) continue;
+            char path[512];
+            copy(path, sizeof(path), dir);
+            append(path, sizeof(path), "/");
+            append(path, sizeof(path), e.name);
+            if (e.type == std::FileType::Directory) {
+                if (!remove_tree(path, depth + 1)) return false;
+            } else if (std::unlink(path) == fail) {
+                return false;
+            }
+            ++removed;
+        }
+        if (removed == 0) break;
+    }
+    return std::rmdir(dir) != fail;
+}
+
+struct InstalledApp {
+    ui::AppManifest manifest;
+    std::uint64_t bytes;
+    bool user;          // in ~/Apps (yours to remove)
+    ui::Image icon;
+};
+InstalledApp gApps[32];
+int gAppCount = 0;
+
+// An installed app: its icon in a 32 px tile, the name, where it came from,
+// its size, a ⋮ button (the page opens the menu).
+class AppRow : public ui::Control {
+public:
+    AppRow(ui::Control* parent, int index, bool divider) : ui::Control(parent), index_(index), divider_(divider) {}
+    ui::Callback<void(ui::Point)> on_more;
+    ui::Callback<void()> on_open;
+
+protected:
+    Rect more() const { return { bounds().width - 16 - 32, (bounds().height - 32) / 2, 32, 32 }; }
+    void paint(ui::Canvas& c) override {
+        const ui::Theme& t = ui::theme();
+        const InstalledApp& a = gApps[index_];
+        const int h = bounds().height;
+        if (divider_) c.fill({ 0, 0, bounds().width, 1 }, t.divider);
+        if (hovered()) c.fill_rounded({ 4, 4, bounds().width - 8, h - 8 }, t.rowRadius, t.subtle);
+        c.fill_rounded({ 16, (h - 32) / 2, 32, 32 }, 8, t.subtle);
+        if (a.icon.valid()) c.image(a.icon, ui::Point { 24, (h - 16) / 2 });
+        c.text({ 60, h / 2 - 19, bounds().width - 300, 20 }, a.manifest.name, t.font(), t.text);
+        char desc[96] = {};
+        copy(desc, sizeof(desc), a.user ? "Installed by you" : "Built-in");
+        if (a.manifest.description[0]) {
+            append(desc, sizeof(desc), " \xC2\xB7 ");
+            append(desc, sizeof(desc), a.manifest.description);
+        }
+        c.text({ 60, h / 2 + 3, bounds().width - 300, 16 }, desc, t.fontSmall(), t.textDim);
+        char size[24] = {};
+        append_bytes(size, sizeof(size), a.bytes);
+        c.text({ bounds().width - 60 - 120, 0, 120, h }, size, mono12(), t.color("text/strong", t.text),
+               ui::AlignRight | ui::AlignMiddle);
+        const Rect m = more();
+        if (overMore_) c.fill_rounded(m, 8, t.controlHover);
+        if (const ui::Image* i = icon("more-v", t.color("text/strong", t.text), 16)) c.image(*i, ui::Point { m.x + 8, m.y + 8 });
+    }
+    void mouse_move(const ui::MouseEvent& m) override {
+        const bool over = more().contains(m.x, m.y);
+        if (over != overMore_) {
+            overMore_ = over;
+            invalidate();
+        }
+    }
+    void mouse_enter() override { invalidate(); }
+    void mouse_leave() override {
+        overMore_ = false;
+        invalidate();
+    }
+    void mouse_up(const ui::MouseEvent& m) override {
+        if (m.button != ui::MouseLeft) return;
+        if (more().contains(m.x, m.y)) {
+            if (on_more) on_more(ui::Point { more().right(), more().bottom() + 4 });
+        } else if (on_open) {
+            on_open();
+        }
+    }
+
+private:
+    int index_;
+    bool divider_;
+    bool overMore_ = false;
+};
+
+// The grid's tile: the icon large, the name, the size.
+class AppTile : public Card {
+public:
+    AppTile(ui::Control* parent, int index) : Card(parent), index_(index) {}
+    ui::Callback<void()> on_open;
+
+protected:
+    void paint(ui::Canvas& c) override {
+        Card::paint(c);
+        const ui::Theme& t = ui::theme();
+        const InstalledApp& a = gApps[index_];
+        if (hovered()) c.frame({ 0, 0, bounds().width, bounds().height }, t.borderControl, 1, t.cardRadius);
+        c.fill_rounded({ 17, 17, 40, 40 }, 10, t.subtle);
+        if (a.icon.valid()) c.image(a.icon, ui::Point { 29, 29 });
+        c.text({ 17, 69, bounds().width - 34, 20 }, a.manifest.name, semi13(), t.text);
+        char size[24] = {};
+        append_bytes(size, sizeof(size), a.bytes);
+        c.text({ 17, 91, bounds().width - 34, 16 }, size, mono12(), t.textDim);
+    }
+    void mouse_enter() override { invalidate(); }
+    void mouse_leave() override { invalidate(); }
+    void mouse_up(const ui::MouseEvent& m) override {
+        if (m.button == ui::MouseLeft && on_open) on_open();
+    }
+
+private:
+    int index_;
+};
+}  // namespace
+
+// Apps › Installed apps (Figma Settings 11): find, sort, list or grid; each
+// app's ⋮ menu opens it, finds it in Store or uninstalls one of yours.
+void SettingsApp::build_apps() {
+    const ui::Theme& t = ui::theme();
+    if (gAppCount == 0) {
+        char userApps[160];
+        copy(userApps, sizeof(userApps), home_dir());
+        append(userApps, sizeof(userApps), "/Apps");
+        const char* roots[] = { INSTANTOS_APPS_DIR, userApps };
+        for (int r = 0; r < 2; ++r) {
+            static std::DirEntry found[32];
+            const std::uint64_t n = std::readdir(roots[r], found, 32);
+            for (std::uint64_t i = 0; n != fail && i < n && gAppCount < 32; ++i) {
+                if (found[i].name[0] == '.') continue;
+                char dir[256];
+                copy(dir, sizeof(dir), roots[r]);
+                append(dir, sizeof(dir), "/");
+                append(dir, sizeof(dir), found[i].name);
+                InstalledApp& a = gApps[gAppCount];
+                if (!a.manifest.load(dir)) continue;
+                a.user = r == 1;
+                a.bytes = folder_bytes(dir);
+                a.icon.reset();
+                // The icons are white line drawings: each app's colour (as the
+                // design gives them), else the strong ink.
+                if (a.manifest.icon[0] && a.icon.load_svg(a.manifest.icon, 16, 16)) {
+                    static const struct { const char* name; std::uint32_t color; } kTints[] = {
+                        { "NetSurf", 0x13848a }, { "Browser", 0x13848a }, { "Music", 0xc0473d }, { "Photos", 0xb0621c },
+                        { "Notepad", 0x8a7612 }, { "Notes", 0x8a7612 }, { "Store", 0x6a55c9 }, { "Terminal", 0x2f8a52 },
+                        { "Files", 0x2559e0 }, { "Task Manager", 0x2f8a52 }, { "Install Zandex", 0x2559e0 },
+                    };
+                    ui::Color tint = t.color("text/strong", t.text);
+                    for (const auto& k : kTints) {
+                        if (std::strcmp(k.name, a.manifest.name) == 0) tint = ui::rgb(k.color);
+                    }
+                    a.icon.tint(tint);
+                }
+                ++gAppCount;
+            }
+        }
+    }
+    // The tools: search, sort, list or grid.
+    ui::TextBox* search = own(new ui::TextBox(content()));
+    char placeholder[48] = "Search ";
+    append_u64(placeholder, sizeof(placeholder), static_cast<std::uint64_t>(gAppCount));
+    append(placeholder, sizeof(placeholder), " apps");
+    static char placeholderText[48];
+    copy(placeholderText, sizeof(placeholderText), placeholder);
+    search->set_placeholder(placeholderText);
+    search->set_icon(icon("search", t.textDim, 16));
+    search->set_bounds({ columnX_, y_, 320, 32 });
+    search->set_text(appFilter_);
+    search->on_change = [this](const char* text) {
+        copy(appFilter_, sizeof(appFilter_), text);
+        rebuild();
+        if (appSearch_) appSearch_->focus();
+    };
+    appSearch_ = search;
+    Segmented* view = own(new Segmented(content()));
+    view->add("List").add("Grid").set_selected(appGrid_ ? 1 : 0);
+    const int vw = view->width_needed();
+    view->set_bounds({ columnX_ + columnWidth_ - vw, y_, vw, 32 });
+    view->on_choose = [this](int i) {
+        appGrid_ = i == 1;
+        rebuild();
+    };
+    ui::Select* sort = own(new ui::Select(content()));
+    sort->add("Sort by name").add("Sort by size").set_selected(appSort_);
+    sort->set_bounds({ columnX_ + columnWidth_ - vw - 8 - 170, y_, 170, 32 });
+    sort->on_change = [this](int i) {
+        appSort_ = i;
+        rebuild();
+    };
+    y_ += 32 + 20;
+
+    // Which apps, in which order.
     int order[32];
-    for (int i = 0; i < count; ++i) order[i] = i;
-    for (int i = 1; i < count; ++i) {
+    int shown = 0;
+    for (int i = 0; i < gAppCount; ++i) {
+        if (appFilter_[0] && find_ci(gApps[i].manifest.name, appFilter_) < 0 &&
+            find_ci(gApps[i].manifest.description, appFilter_) < 0) continue;
+        order[shown++] = i;
+    }
+    for (int i = 1; i < shown; ++i) {
         const int v = order[i];
         int j = i;
         while (j > 0) {
-            const char* a = manifests[order[j - 1]].name;
-            const char* b = manifests[v].name;
-            int k = 0;
-            while (a[k] && lower(a[k]) == lower(b[k])) ++k;
-            if (lower(a[k]) <= lower(b[k])) break;
+            const InstalledApp& a = gApps[order[j - 1]];
+            const InstalledApp& b = gApps[v];
+            bool before;
+            if (appSort_ == 1) {
+                before = a.bytes >= b.bytes;
+            } else {
+                const char* x = a.manifest.name;
+                const char* y = b.manifest.name;
+                int k = 0;
+                while (x[k] && lower(x[k]) == lower(y[k])) ++k;
+                before = lower(x[k]) <= lower(y[k]);
+            }
+            if (before) break;
             order[j] = order[j - 1];
             --j;
         }
         order[j] = v;
     }
-    char headline[48] = {};
-    append_u64(headline, sizeof(headline), static_cast<std::uint64_t>(count));
-    append(headline, sizeof(headline), count == 1 ? " app" : " apps");
-    note(headline, ui::theme().textDim);
-    begin_card();
-    for (int i = 0; i < count; ++i) {
-        const ui::AppManifest& m = manifests[order[i]];
-        Row* r = row(m.icon[0] ? m.icon : "app", m.name, m.description[0] ? m.description : m.dir);
-        const char* launch = m.launch;
-        button(r, "Open")->on_click = [launch] { spawn(launch); };
+    if (!appMenu_) appMenu_ = new ui::Menu(this);
+    auto open_menu = [this](int index, ui::Point at) {
+        const InstalledApp& a = gApps[index];
+        appMenu_->clear();
+        appMenu_->add("Open", icon("external-link", ui::theme().text, 16));
+        appMenu_->add("App settings", icon("settings", ui::theme().textDisabled, 16), false, false);
+        appMenu_->add("Find in Store", icon("refresh", ui::theme().text, 16));
+        appMenu_->add("Reset app data", icon("rotate-ccw", ui::theme().textDisabled, 16), false, false);
+        appMenu_->add_separator();
+        appMenu_->add("Uninstall", icon("trash", a.user ? ui::theme().danger : ui::theme().textDisabled, 16), true, a.user);
+        appMenu_->on_choose = [this, index](int choice) {
+            InstalledApp& app = gApps[index];
+            if (choice == 0) {
+                spawn(app.manifest.launch);
+            } else if (choice == 2) {
+                ui::AppManifest store = {};
+                if (ui::find_app("Store", store)) spawn(store.launch);
+            } else if (choice == 5) {
+                char question[96] = "Uninstall ";
+                append(question, sizeof(question), app.manifest.name);
+                append(question, sizeof(question), "?");
+                ask(question, "It goes from ~/Apps with everything in its folder.", "Uninstall", "Cancel", [this, index](int c) {
+                    if (c == 0) {
+                        if (!remove_tree(gApps[index].manifest.dir)) {
+                            copy(saveError_, sizeof(saveError_), "Couldn't remove the app's folder");
+                        }
+                        gAppCount = 0;   // list them again
+                    }
+                    rebuild();
+                });
+            }
+        };
+        appMenu_->open_at(at, true);
+    };
+    if (appGrid_) {
+        const int cols = 4;
+        const int w = (columnWidth_ - 12 * (cols - 1)) / cols;
+        for (int i = 0; i < shown; ++i) {
+            AppTile* tile = own(new AppTile(content(), order[i]));
+            tile->set_bounds({ columnX_ + (i % cols) * (w + 12), y_ + (i / cols) * (124 + 12), w, 124 });
+            const char* launch = gApps[order[i]].manifest.launch;
+            tile->on_open = [launch] { spawn(launch); };
+        }
+        y_ += ((shown + cols - 1) / cols) * (124 + 12);
+    } else {
+        Card* list = own(new Card(content()));
+        int h = 0;
+        for (int i = 0; i < shown; ++i) {
+            AppRow* r = own(new AppRow(list, order[i], i > 0));
+            r->set_bounds({ 1, 1 + h, columnWidth_ - 2, i == 0 ? 58 : 59 });
+            const int index = order[i];
+            r->on_more = [this, r, index, open_menu](ui::Point at) {
+                ui::Point p = at;
+                for (ui::Control* c = r; c; c = c->parent()) {
+                    p.x += c->bounds().x;
+                    p.y += c->bounds().y;
+                }
+                open_menu(index, p);
+            };
+            const char* launch = gApps[index].manifest.launch;
+            r->on_open = [launch] { spawn(launch); };
+            h += i == 0 ? 58 : 59;
+        }
+        list->set_bounds({ columnX_, y_, columnWidth_, h + 2 });
+        y_ += h + 2 + 8;
     }
-    if (count == 0) unavailable(row("layout-grid", "No apps"), "There are no bundles in /Apps");
-    end_card();
+    if (shown == 0) note(appFilter_[0] ? "No app matches." : "There are no bundles in /Apps", t.textDim);
+    if (saveError_[0]) note(saveError_, t.danger);
 }
 
 void SettingsApp::user_key(char* out, std::size_t size, const char* key) {
@@ -2784,6 +3251,162 @@ void SettingsApp::build_datetime() {
         rebuild();
     };
     end_card();
+}
+
+ui::Switch* SettingsApp::user_toggle(Row* r, const char* key, bool fallback, bool invert) {
+    char k[96];
+    user_key(k, sizeof(k), key);
+    const bool value = is_get_int(k, fallback ? 1 : 0) != 0;
+    ui::Switch* sw = toggle(r, invert ? !value : value);
+    sw->on_change = [this, key, invert](bool on) {
+        char k2[96];
+        user_key(k2, sizeof(k2), key);
+        is_set_int(k2, (invert ? !on : on) ? 1 : 0);
+        rebuild();
+    };
+    return sw;
+}
+
+// Accessibility (Figma Settings 12): vision, hearing, motion and interaction.
+void SettingsApp::build_accessibility() {
+    heading("Vision");
+    begin_card();
+    Row* size = row("type", "Text size", "The UI draws at one scale for now");
+    size->set_unavailable(true);
+    ui::Label* pct = own(new ui::Label(size, "100%"));
+    pct->set_font(&ui::theme().fontSmall());
+    pct->set_color(ui::theme().textDisabled);
+    pct->set_align(ui::AlignRight | ui::AlignMiddle);
+    place_right(size, pct, 34, 16);
+    ui::Slider* slider = own(new ui::Slider(size));
+    slider->set_range(80, 150).set_value(100);
+    slider->set_enabled(false);
+    place_right(size, slider, 200, 20);
+    Row* contrast = row("contrast", "High contrast", "Coming in a future update");
+    contrast->set_unavailable(true);
+    toggle(contrast, false)->set_enabled(false);
+    Row* magnifier = row("zoom-in", "Magnifier", "Coming in a future update");
+    magnifier->set_unavailable(true);
+    toggle(magnifier, false)->set_enabled(false);
+    Row* pointer = row("mouse", "Pointer size");
+    Segmented* sizes = own(new Segmented(pointer));
+    sizes->add("Small").add("Medium").add("Large");
+    char pk[96];
+    user_key(pk, sizeof(pk), "pointer.size");
+    long ps = is_get_int(pk, 1);
+    sizes->set_selected(ps < 0 ? 0 : ps > 2 ? 2 : static_cast<int>(ps));
+    place_right(pointer, sizes, sizes->width_needed(), 32);
+    sizes->on_choose = [this](int i) {
+        char k[96];
+        user_key(k, sizeof(k), "pointer.size");
+        is_set_int(k, i);
+    };
+    end_card();
+
+    heading("Hearing");
+    begin_card();
+    Row* mono = row("headphones", "Mono audio", "Play both channels in each ear");
+    toggle(mono, is_get_int("audio.mono", 0) != 0)->on_change = [this](bool on) {
+        is_set_int("audio.mono", on ? 1 : 0);
+        rebuild();
+    };
+    Row* flash = row("bell", "Flash the screen for alerts", "When a notification arrives");
+    user_toggle(flash, "accessibility.flash", false);
+    end_card();
+
+    heading("Motion and interaction");
+    begin_card();
+    Row* motion = row("activity", "Reduce motion", "Windows and menus appear without animation");
+    user_toggle(motion, "desktop.animations", true, true);
+    Row* sticky = row("keyboard", "Sticky keys", "Coming in a future update");
+    sticky->set_unavailable(true);
+    toggle(sticky, false)->set_enabled(false);
+    Row* reader = row("mic", "Screen reader", "Coming in a future update");
+    reader->set_unavailable(true);
+    toggle(reader, false)->set_enabled(false);
+    end_card();
+}
+
+// Search results (Figma Settings 13): every setting that matches, grouped
+// by where it lives; Enter opens the first.
+void SettingsApp::build_search() {
+    const ui::Theme& t = ui::theme();
+    int ranked[64];
+    const int found = rank_search(searchQuery_, ranked, 64);
+    char line[128] = {};
+    if (found == 0) {
+        copy(line, sizeof(line), "No settings match.");
+    } else {
+        append_u64(line, sizeof(line), static_cast<std::uint64_t>(found));
+        append(line, sizeof(line), found == 1 ? " setting matches. Press Enter to open it." : " settings match. Press Enter to open the first one.");
+    }
+    ui::Label* summary = own(new ui::Label(content(), line));
+    summary->set_color(t.color("text/strong", t.text));
+    summary->set_bounds({ columnX_, y_, columnWidth_, 20 });
+    y_ += 20 + 6;
+    int count = 0;
+    const SearchEntry* entries = search_entries(&count);
+    // The categories in the order their first result comes.
+    const char* groups[16] = {};
+    int groupCount = 0;
+    auto category_of = [](const SearchEntry& e) -> const char* {
+        const PageInfo* page = find_page(e.page);
+        while (page && page->parent) page = find_page(page->parent);
+        return page ? page->title : "Settings";
+    };
+    for (int i = 0; i < found; ++i) {
+        const char* c = category_of(entries[ranked[i]]);
+        bool have = false;
+        for (int g = 0; g < groupCount; ++g) have = have || groups[g] == c;
+        if (!have && groupCount < 16) groups[groupCount++] = c;
+    }
+    bool first = true;
+    for (int g = 0; g < groupCount; ++g) {
+        heading(groups[g]);
+        begin_card();
+        for (int i = 0; i < found; ++i) {
+            const SearchEntry& e = entries[ranked[i]];
+            if (category_of(e) != groups[g]) continue;
+            // Where it is: the path after "Settings › <category> › ", else its page.
+            char where[128] = {};
+            const char* path = e.path;
+            int arrows = 0;
+            for (const char* q = path; *q; ++q) {
+                if (q[0] == '\xE2' && q[1] == '\x80' && q[2] == '\xBA') {
+                    if (++arrows == 2) {
+                        path = q + 3;
+                        while (*path == ' ') ++path;
+                        break;
+                    }
+                }
+            }
+            if (arrows == 2 && *path) {
+                copy(where, sizeof(where), path);
+            } else {
+                const PageInfo* page = find_page(e.page);
+                copy(where, sizeof(where), page ? page->title : "");
+            }
+            Row* r = row(e.icon, e.title, where);
+            r->set_link(true);
+            const char* pageId = e.page;
+            const char* title = e.title;
+            r->on_click = [this, pageId, title] { navigate(pageId, true, title); };
+            if (first) {
+                r->set_highlight(true);
+                first = false;
+            }
+        }
+        end_card();
+    }
+    y_ += 12;
+    ui::Label* hint = own(new ui::Label(content(), "Can\xE2\x80\x99t find it? Search also looks inside setting descriptions."));
+    hint->set_font(&t.fontSmall());
+    hint->set_color(t.textDim);
+    hint->set_bounds({ columnX_ + 22, y_, columnWidth_ - 22, 16 });
+    ui::ImageView* info = own(new ui::ImageView(content()));
+    info->set_image(icon("info", t.textDim, 14));
+    info->set_bounds({ columnX_, y_ + 1, 14, 14 });
+    y_ += 24;
 }
 
 }  // namespace settings

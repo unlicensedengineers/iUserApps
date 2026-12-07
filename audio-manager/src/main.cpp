@@ -397,11 +397,14 @@ void publishPlaying() {
 }
 
 // When the settings change: each stream's app volume again.
+bool g_mono = false;   // Accessibility › Mono audio (audio.mono)
+
 void refreshAppGains() {
     static std::int32_t seen = -1;
     const std::int32_t now = is_sequence();
     if (now == seen) return;
     seen = now;
+    g_mono = is_get_int("audio.mono", 0) != 0;
     for (Stream& s : g_streams) {
         if (s.used && !s.monitor) s.appGain = appGainOf(s.app);
     }
@@ -547,8 +550,13 @@ void mixPeriod(std::int16_t* out) {
             frame[0] = toSample((g_acc[2 * k] + g_acc[2 * k + 1]) * 0.5f);
             continue;
         }
-        frame[0] = toSample(g_acc[2 * k]);
-        frame[1] = toSample(g_acc[2 * k + 1]);
+        if (g_mono) {   // both ears hear both channels
+            const std::int16_t m = toSample((g_acc[2 * k] + g_acc[2 * k + 1]) * 0.5f);
+            frame[0] = frame[1] = m;
+        } else {
+            frame[0] = toSample(g_acc[2 * k]);
+            frame[1] = toSample(g_acc[2 * k + 1]);
+        }
         for (std::uint32_t c = 2; c < channels; ++c) frame[c] = 0;
     }
 }

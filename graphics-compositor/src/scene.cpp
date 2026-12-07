@@ -604,6 +604,8 @@ static void draw_scene(ui::Canvas& canvas, const std::WindowInfo* windows, std::
     }
     draw_power_dialog(canvas, w, h);
     draw_capture_prompt(canvas, w, h);
+    // Accessibility › Flash the screen for alerts: a moment of white.
+    if (gFlashUntil) canvas.fill({ 0, 0, static_cast<int>(w), static_cast<int>(h) }, ui::Color { 255, 255, 255, 140 });
     add_elapsed(redrawStart, &gTiming.sceneRedrawMs);
 }
 

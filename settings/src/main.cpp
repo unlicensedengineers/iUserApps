@@ -18,8 +18,9 @@ namespace {
 constexpr const char* kOpenFile = "/tmp/settings.open";
 constexpr int kNavRow = 36;    // a 34 px row and a 2 px gap (Zandex design)
 constexpr int kNavTop = 118;
-constexpr int kResultRow = 52;
-constexpr int kMaxResults = 6;
+constexpr int kResultRow = 32;   // the dropdown's rows (Figma Settings 08)
+constexpr int kMaxResults = 64;
+constexpr int kShownResults = 5;
 constexpr int kPendingNone = 0;
 
 // The nav pane's categories, in order (§2.5).
@@ -165,87 +166,55 @@ private:
 
 // Drops down under the search box (§5): up to 6 rows, the matched part of
 // each title in Medium, the page under it.
+// The sidebar search's dropdown (Figma Settings 08): "Results for …", the
+// first five, a line, "Show all N results" (the results page).
 class SearchResults : public ui::Control {
 public:
     SearchResults(ui::Window* window, SettingsApp* app) : ui::Control(window), app_(app) {}
 
     int indices[kMaxResults] = {};
     int count = 0;
-    int selected = 0;
+    int selected = 0;   // 0..shown()-1 a result, shown(): Show all
     char query[64] = {};
+
+    int shown() const { return count < kShownResults ? count : kShownResults; }
+    int height() const { return count == 0 ? 6 + 28 + 32 + 6 : 6 + 28 + shown() * kResultRow + 9 + kResultRow + 6; }
 
 protected:
     void paint(ui::Canvas& canvas) override {
         const ui::Theme& t = ui::theme();
         const Rect all = { 0, 0, bounds().width, bounds().height };
-        canvas.fill_rounded(all, t.cardRadius, t.window);
-        canvas.frame(all, t.border, 1, t.cardRadius);
+        canvas.fill_rounded(all, 10, t.color("overlay/bg", t.window));
+        canvas.frame(all, t.color("overlay/border", t.border), 1, 10);
+        char head[96] = "Results for \xE2\x80\x9C";
+        append(head, sizeof(head), query);
+        append(head, sizeof(head), "\xE2\x80\x9D");
+        canvas.text({ 16, 6, all.width - 32, 28 }, head, t.fontSmallMedium(), t.textDim, ui::AlignLeft | ui::AlignMiddle);
         if (count == 0) {
-            char line[120] = "No settings match \xE2\x80\x9C";
-            append(line, sizeof(line), query);
-            append(line, sizeof(line), "\xE2\x80\x9D.");
-            canvas.text({ 16, 0, all.width - 32, all.height }, line, t.font(), t.textDim);
+            canvas.text({ 16, 34, all.width - 32, 32 }, "No settings match", t.font(), t.textDim, ui::AlignLeft | ui::AlignMiddle);
             return;
         }
         int n = 0;
         const SearchEntry* entries = search_entries(&n);
-        for (int i = 0; i < count; ++i) {
-            const SearchEntry& e = entries[indices[i]];
-            const Rect row = { 6, 6 + i * kResultRow, all.width - 12, kResultRow - 4 };
-            if (i == selected) {
-                canvas.fill_rounded(row, t.rowRadius, t.selection);
-            } else if (i == hot_) {
-                canvas.fill_rounded(row, t.radius, t.subtle);
-            }
-            if (const ui::Image* image = icon(e.icon, t.text, 20)) {
-                canvas.image(*image, ui::Point { row.x + 12, row.y + (row.height - 20) / 2 });
-            }
-            // The title, the matched part stronger.
-            const int at = find_ci(e.title, query);
-            const int qn = static_cast<int>(std::strlen(query));
-            int x = row.x + 44;
-            const int y = row.y + 6;
-            auto piece = [&](int from, int length, const ui::Font& font) {
-                if (length <= 0) return;
-                char part[96];
-                const int n2 = length < 95 ? length : 95;
-                std::memcpy(part, e.title + from, static_cast<std::size_t>(n2));
-                part[n2] = '\0';
-                canvas.text({ x, y, row.right() - x - 8, 20 }, part, font, t.text);
-                x += font.width(part);
-            };
-            const int length = static_cast<int>(std::strlen(e.title));
-            if (at >= 0 && qn > 0) {
-                piece(0, at, t.font());
-                piece(at, qn, t.fontMedium());
-                piece(at + qn, length - at - qn, t.font());
+        const Color strong = t.color("text/strong", t.text);
+        for (int i = 0; i <= shown(); ++i) {
+            const bool all_ = i == shown();
+            const int y = all_ ? 34 + shown() * kResultRow + 9 : 34 + i * kResultRow;
+            const Rect row = { 6, y, all.width - 12, kResultRow };
+            if (i == selected || i == hot_) canvas.fill_rounded(row, 6, t.subtle);
+            const char* iconName = all_ ? "search" : entries[indices[i]].icon;
+            if (const ui::Image* image = icon(iconName, strong, 16)) canvas.image(*image, ui::Point { 16, y + 8 });
+            char label[96] = {};
+            if (all_) {
+                copy(label, sizeof(label), "Show all ");
+                append_u64(label, sizeof(label), static_cast<std::uint64_t>(count));
+                append(label, sizeof(label), count == 1 ? " result" : " results");
             } else {
-                piece(0, length, t.font());
+                copy(label, sizeof(label), entries[indices[i]].title);
             }
-            const PageInfo* page = find_page(e.page);
-            char sub[128] = {};
-            copy(sub, sizeof(sub), page ? page->title : "");
-            if (at < 0 && e.words[0]) {
-                // Found by another word: say which.
-                const char* w = e.words;
-                while (*w) {
-                    const char* end = w;
-                    while (*end && *end != ',') ++end;
-                    char word[48] = {};
-                    const int wl = static_cast<int>(end - w) < 47 ? static_cast<int>(end - w) : 47;
-                    std::memcpy(word, w, static_cast<std::size_t>(wl));
-                    if (find_ci(word, query) >= 0) {
-                        append(sub, sizeof(sub), " \xC2\xB7 \xE2\x80\x9C");
-                        append(sub, sizeof(sub), word);
-                        append(sub, sizeof(sub), "\xE2\x80\x9D");
-                        break;
-                    }
-                    w = *end ? end + 1 : end;
-                    while (*w == ' ') ++w;
-                }
-            }
-            canvas.text({ row.x + 44, row.y + 26, row.width - 52, 18 }, sub, t.fontSmall(), t.textDim);
+            canvas.text({ 42, y, row.width - 44, kResultRow }, label, t.font(), t.text, ui::AlignLeft | ui::AlignMiddle);
         }
+        canvas.fill({ 6, 34 + shown() * kResultRow + 4, all.width - 12, 1 }, t.divider);
     }
 
     void mouse_move(const ui::MouseEvent& mouse) override {
@@ -261,13 +230,17 @@ protected:
     }
     void mouse_up(const ui::MouseEvent& mouse) override {
         const int i = row_at(mouse.y);
-        if (mouse.button == ui::MouseLeft && i >= 0) app_->open_result(i);
+        if (mouse.button != ui::MouseLeft || i < 0) return;
+        if (i == shown()) app_->show_all_results();
+        else app_->open_result(i);
     }
 
 private:
     int row_at(int y) const {
-        const int i = (y - 6) / kResultRow;
-        return y >= 6 && i < count ? i : -1;
+        if (count == 0) return -1;
+        if (y >= 34 && y < 34 + shown() * kResultRow) return (y - 34) / kResultRow;
+        const int allY = 34 + shown() * kResultRow + 9;
+        return y >= allY && y < allY + kResultRow ? shown() : -1;
     }
 
     SettingsApp* app_;
@@ -304,7 +277,10 @@ void SettingsApp::on_create() {
     search_.set_icon(icon("search", t.textDim, 16));
     search_.on_change = [this](const char* text) { run_search(text); };
     search_.on_enter = [this](const char*) {
-        if (results_ && results_->visible() && results_->count > 0) open_result(results_->selected);
+        if (results_ && results_->visible() && results_->count > 0) {
+            if (results_->selected >= results_->shown()) show_all_results();
+            else open_result(results_->selected);
+        }
     };
     search_.on_focus_change = [this](bool focused) {
         if (!focused) show_search(false);
@@ -374,6 +350,16 @@ void SettingsApp::update_header() {
         title_.set_bounds({ left, 24, columnWidth_, 32 });
     }
     title_.set_text(page_ ? page_->title : "");
+    if (page_ && std::strcmp(page_->id, "search") == 0) {
+        // Results for "…" under the breadcrumb "Settings".
+        crumb_.set_text("Settings");
+        crumb_.set_bounds({ left, 24, ui::theme().fontSmallMedium().width("Settings"), 16 });
+        static char title[96];
+        copy(title, sizeof(title), "Results for \xE2\x80\x9C");
+        append(title, sizeof(title), searchQuery_);
+        append(title, sizeof(title), "\xE2\x80\x9D");
+        title_.set_text(title);
+    }
     Rect tb = title_.bounds();
     // Room for the page's switch or button at the right (the label would
     // take their clicks).
@@ -457,6 +443,7 @@ void SettingsApp::clear_page() {
     lastRow_ = nullptr;
     flashed_ = nullptr;
     clock_ = clockDate_ = volumeText_ = nullptr;
+    appSearch_ = nullptr;
     volume_ = nullptr;
 }
 
@@ -759,8 +746,7 @@ void SettingsApp::show_search(bool show) {
         }
         return;
     }
-    const int rows = results_->count > 0 ? results_->count : 1;
-    results_->set_bounds({ 12, 120, 340, rows * kResultRow + 8 });
+    results_->set_bounds({ 12, 112, 298, results_->height() });
     results_->bring_to_front();
     sheet_.bring_to_front();
     results_->set_visible(true);
@@ -778,12 +764,19 @@ void SettingsApp::run_search(const char* text) {
         show_search(false);
         return;
     }
-    // Ranked (§5): a title word's start > in the title > another word >
-    // the page's name.
+    results_->count = rank_search(query, results_->indices, kMaxResults);
+    results_->selected = 0;
+    show_search(true);
+}
+
+// Ranked (§5): a title word's start > in the title > another word > the
+// page's name. The best `max` into `out`; returns how many.
+int SettingsApp::rank_search(const char* query, int* out, int max) {
     int count = 0;
     const SearchEntry* entries = search_entries(&count);
     int scores[kMaxResults] = {};
-    results_->count = 0;
+    int found = 0;
+    if (max > kMaxResults) max = kMaxResults;
     for (int i = 0; i < count; ++i) {
         const SearchEntry& e = entries[i];
         int score = 0;
@@ -793,24 +786,29 @@ void SettingsApp::run_search(const char* text) {
         else if (find_ci(e.words, query) >= 0) score = 60;
         else if (const PageInfo* page = find_page(e.page); page && find_ci(page->title, query) >= 0) score = 40;
         if (!score) continue;
-        // Insert, keeping the best kMaxResults.
-        int slot = results_->count;
-        if (slot == kMaxResults) {
-            if (score <= scores[kMaxResults - 1]) continue;
-            slot = kMaxResults - 1;
+        int slot = found;
+        if (slot == max) {
+            if (score <= scores[max - 1]) continue;
+            slot = max - 1;
         } else {
-            ++results_->count;
+            ++found;
         }
         while (slot > 0 && scores[slot - 1] < score) {
             scores[slot] = scores[slot - 1];
-            results_->indices[slot] = results_->indices[slot - 1];
+            out[slot] = out[slot - 1];
             --slot;
         }
         scores[slot] = score;
-        results_->indices[slot] = i;
+        out[slot] = i;
     }
-    results_->selected = 0;
-    show_search(true);
+    return found;
+}
+
+void SettingsApp::show_all_results() {
+    if (!results_) return;
+    copy(searchQuery_, sizeof(searchQuery_), results_->query);
+    show_search(false);
+    navigate("search");
 }
 
 void SettingsApp::open_result(int index) {
@@ -826,10 +824,21 @@ void SettingsApp::open_result(int index) {
 
 bool SettingsApp::on_key_down(const ui::KeyEvent& key) {
     const bool inSearch = focused_control() == &search_;
+    // The results page: Enter opens the first.
+    if (page_ && std::strcmp(page_->id, "search") == 0 && !inSearch &&
+        (key.key == std::KeyEnter || key.key == std::KeypadEnter)) {
+        int ranked[1];
+        if (rank_search(searchQuery_, ranked, 1) == 1) {
+            int n = 0;
+            const SearchEntry& e = search_entries(&n)[ranked[0]];
+            navigate(e.page, true, e.title);
+        }
+        return true;
+    }
     if (results_ && results_->visible()) {
         if (key.key == std::KeyDown || key.key == std::KeyUp) {
             if (results_->count > 0) {
-                const int n = results_->count;
+                const int n = results_->shown() + 1;
                 results_->selected = (results_->selected + (key.key == std::KeyDown ? 1 : n - 1)) % n;
                 results_->invalidate();
             }
