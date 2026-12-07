@@ -1342,11 +1342,17 @@ std::Handle gSettingsWakeQueue = fail;
 void settings_watch_loop(void*) {
     for (;;) {
         const std::int32_t seen = is_sequence();
+        const std::uint64_t asked = std::gettime();
         is_wait(seen, 60000);
         if (is_sequence() != seen && gSettingsWakeQueue != fail) {
             std::IPCMessage wake = {};
             std::queue_send(gSettingsWakeQueue, &wake, false);
         }
+        // is_wait can come back at once (no settings service yet, the word
+        // moving while settings are written, an interruption): never spin,
+        // which starved the compositor on one CPU (boot hung on its fade,
+        // the input queue filled), and never flood the event queue.
+        if (std::gettime() - asked < 5) std::sleep(20);
     }
 }
 }  // namespace
