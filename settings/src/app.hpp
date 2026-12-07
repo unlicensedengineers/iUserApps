@@ -75,6 +75,7 @@ public:
     void build_ethernet();
     void build_wifi();
     void build_devices();
+    void build_appearance();
     void build_network_advanced();
     void build_background();
     void build_colors();

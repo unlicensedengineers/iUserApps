@@ -2,6 +2,7 @@
 // index, and each page's builder. A builder lays its cards out top to
 // bottom with the shell's helpers (heading, status, begin_card/row/end_card,
 // button, select); changes apply at once and rebuild the page.
+#include <ui/wallpaper.hpp>
 #include "app.hpp"
 
 #include <fcntl.h>
@@ -254,7 +255,7 @@ const PageInfo kPages[] = {
     SOON("keyboard", "Keyboard", "devices", "keyboard", "Repeat delay and rate",
          "The kernel's key repeat (500 ms, then every 33 ms) can't be changed yet."),
     SOON("usb", "USB", "devices", "plug", "Connected USB devices", "Listing USB devices needs a device list from the kernel."),
-    PAGE("personalization", "Appearance", nullptr, "contrast", nullptr, &A::build_category),
+    PAGE("personalization", "Appearance", nullptr, "contrast", nullptr, &A::build_appearance),
     PAGE("background", "Background", "personalization", "image", "The desktop's picture", &A::build_background),
     PAGE("colors", "Colors", "personalization", "palette", "Light or dark mode, accent colour", &A::build_colors),
     SOON("fonts", "Fonts", "personalization", "type", "Installed fonts", "Installing fonts needs a font list service."),
@@ -2063,9 +2064,294 @@ bool theme_is_dark() { return read_theme_choice().dark; }
 void set_theme_dark(bool dark) {
     ThemeChoice choice = read_theme_choice();
     choice.dark = dark;
-    save_theme_choice(choice);
+    if (save_theme_choice(choice)) {
+        char key[96];
+        user_setting_key(key, sizeof(key), "theme.mode");
+        is_set(key, dark ? "dark" : "light");
+    }
 }
+
+// Corners outside a rounded rect painted in `outside` (a picture drawn into
+// a rounded frame).
+void round_corners(ui::Canvas& c, const Rect& r, int radius, Color outside) {
+    for (int dy = 0; dy < radius; ++dy) {
+        for (int dx = 0; dx < radius; ++dx) {
+            const int xs[2] = { r.x + dx, r.right() - 1 - dx };
+            const int ys[2] = { r.y + dy, r.bottom() - 1 - dy };
+            for (int x : xs) {
+                for (int y : ys) {
+                    if (!ui::in_rounded_rect(r, radius, x, y)) c.fill({ x, y, 1, 1 }, outside);
+                }
+            }
+        }
+    }
+}
+
+// The wallpapers Appearance offers: the theme's own, then the pictures in
+// /System/Assets/backgrounds, as 132 x 84 thumbnails.
+struct Wallpapers {
+    int count = 0;
+    char paths[8][160] = {};
+    ui::Image thumbs[8];
+};
+Wallpapers& wallpapers() {
+    static Wallpapers w;
+    if (w.count) return w;
+    copy(w.paths[w.count++], sizeof(w.paths[0]), "theme:");
+    static std::DirEntry found[24];
+    const std::uint64_t n = std::readdir(INSTANTOS_BACKGROUNDS_DIR, found, 24);
+    for (std::uint64_t i = 0; n != fail && i < n && w.count < 8; ++i) {
+        const char* name = found[i].name;
+        const std::size_t len = std::strlen(name);
+        if (len < 5 || find_ci(name + len - 4, ".png") != 0) continue;
+        char path[160] = INSTANTOS_BACKGROUNDS_DIR "/";
+        append(path, sizeof(path), name);
+        if (w.thumbs[w.count].load(path) && w.thumbs[w.count].resize(132, 84)) copy(w.paths[w.count++], sizeof(w.paths[0]), path);
+    }
+    return w;
+}
+
+// The theme's own wallpaper (as the desktop draws it) at a thumbnail's size.
+void theme_wallpaper(ui::Image& image, int w, int h) {
+    const ui::Theme& t = ui::theme();
+    if (!image.create(w, h, t.color("wallpaper/base", t.canvas))) return;
+    ui::Canvas c = image.canvas();
+    ui::draw_mark_wallpaper(c);
+    // As on the screen: opaque (the renderer leaves its own alpha).
+    ui::Color* px = image.pixels();
+    for (int i = 0; i < w * h; ++i) px[i].a = 255;
+}
+
+// Appearance's preview: the wallpaper in use with a window and the taskbar.
+class ThemePreview : public ui::Control {
+public:
+    ThemePreview(ui::Control* parent, const char* wallpaper) : ui::Control(parent) {
+        if (wallpaper[0] && std::strcmp(wallpaper, "theme:") != 0 && picture_.load(wallpaper)) picture_.resize(240, 150);
+        if (!picture_.valid()) theme_wallpaper(picture_, 240, 150);
+    }
+
+protected:
+    void paint(ui::Canvas& c) override {
+        const ui::Theme& t = ui::theme();
+        const Rect all = { 0, 0, 240, 150 };
+        if (picture_.valid()) c.image(picture_, ui::Point { 0, 0 });
+        else c.fill(all, t.color("wallpaper/base", t.canvas));
+        const Rect w = { 14, 15, 139, 84 };
+        c.fill_rounded(w, 4, t.window);
+        c.frame(w, t.border, 1, 4);
+        c.fill({ w.x + 1, w.y + 1, w.width - 2, 11 }, t.color("bg/chrome", t.canvas));
+        c.fill_rounded({ w.x + 8, w.y + 27, 83, 4 }, 2, t.textDisabled);
+        c.fill_rounded({ w.x + 8, w.y + 60, 31, 12 }, 2, t.accent);
+        c.fill({ 0, 133, 240, 17 }, t.color("bg/chrome", t.canvas));
+        c.fill({ 0, 133, 240, 1 }, t.border);
+        round_corners(c, all, 8, t.window);
+    }
+
+private:
+    ui::Image picture_;
+};
+
+// Figma's segmented control: a raised track, the chosen item white (r6).
+class Segmented : public ui::Control {
+public:
+    explicit Segmented(ui::Control* parent) : ui::Control(parent) {}
+    Segmented& add(const char* text, bool enabled = true) {
+        if (count_ < 4) {
+            items_[count_] = text;
+            enabled_[count_++] = enabled;
+        }
+        return *this;
+    }
+    Segmented& set_selected(int i) { selected_ = i; invalidate(); return *this; }
+    int width_needed() const {
+        int w = 4;
+        for (int i = 0; i < count_; ++i) w += item_width(i);
+        return w;
+    }
+    ui::Callback<void(int)> on_choose;
+
+protected:
+    int item_width(int i) const { return ui::theme().font().width(items_[i]) + 26; }
+    void paint(ui::Canvas& c) override {
+        const ui::Theme& t = ui::theme();
+        c.fill_rounded({ 0, 0, bounds().width, bounds().height }, 8, t.subtle);
+        int x = 2;
+        for (int i = 0; i < count_; ++i) {
+            const int w = item_width(i);
+            const Rect r = { x, 2, w, bounds().height - 4 };
+            if (i == selected_) c.fill_rounded(r, 6, t.window);
+            else if (i == hover_ && enabled_[i]) c.fill_rounded(r, 6, t.controlHover);
+            c.text(r, items_[i], i == selected_ ? t.fontMedium() : t.font(), enabled_[i] ? t.text : t.textDisabled,
+                   ui::AlignCenter | ui::AlignMiddle);
+            x += w;
+        }
+    }
+    int at(int px) const {
+        int x = 2;
+        for (int i = 0; i < count_; ++i) {
+            const int w = item_width(i);
+            if (px >= x && px < x + w) return i;
+            x += w;
+        }
+        return -1;
+    }
+    void mouse_move(const ui::MouseEvent& m) override {
+        const int h = at(m.x);
+        if (h != hover_) {
+            hover_ = h;
+            invalidate();
+        }
+    }
+    void mouse_leave() override {
+        hover_ = -1;
+        invalidate();
+    }
+    void mouse_up(const ui::MouseEvent& m) override {
+        const int i = at(m.x);
+        if (m.button == ui::MouseLeft && i >= 0 && enabled_[i] && i != selected_) {
+            selected_ = i;
+            invalidate();
+            if (on_choose) on_choose(i);
+        }
+    }
+
+private:
+    const char* items_[4] = {};
+    bool enabled_[4] = {};
+    int count_ = 0;
+    int selected_ = 0;
+    int hover_ = -1;
+};
+
+// The wallpapers in a row: 132 x 84, the one in use with an accent ring.
+class WallpaperStrip : public ui::Control {
+public:
+    WallpaperStrip(ui::Control* parent, const char* current) : ui::Control(parent) {
+        copy(current_, sizeof(current_), current);
+        theme_wallpaper(theme_, 132, 84);
+    }
+    ui::Callback<void(const char*)> on_choose;
+
+protected:
+    int shown() const {
+        const int fit = (bounds().width + 12) / 144;
+        return fit < wallpapers().count ? fit : wallpapers().count;
+    }
+    Rect thumb(int i) const { return { i * 144, 0, 132, 84 }; }
+    void paint(ui::Canvas& c) override {
+        const ui::Theme& t = ui::theme();
+        Wallpapers& w = wallpapers();
+        for (int i = 0; i < shown(); ++i) {
+            const Rect r = thumb(i);
+            if (i == 0 && theme_.valid()) c.image(theme_, ui::Point { r.x, r.y });
+            else if (i == 0) c.fill(r, t.color("wallpaper/base", t.canvas));
+            else c.image(w.thumbs[i], ui::Point { r.x, r.y });
+            round_corners(c, r, 8, t.window);
+            const bool on = current_[0] ? std::strcmp(current_, w.paths[i]) == 0 : i == 0;
+            if (on) c.frame(r, t.accent, 2, 8);
+            else c.frame(r, i == hover_ ? t.borderControl : t.border, 1, 8);
+        }
+    }
+    void mouse_move(const ui::MouseEvent& m) override {
+        int h = -1;
+        for (int i = 0; i < shown(); ++i) {
+            if (thumb(i).contains(m.x, m.y)) h = i;
+        }
+        if (h != hover_) {
+            hover_ = h;
+            invalidate();
+        }
+    }
+    void mouse_up(const ui::MouseEvent& m) override {
+        for (int i = 0; i < shown(); ++i) {
+            if (m.button == ui::MouseLeft && thumb(i).contains(m.x, m.y) && on_choose) on_choose(wallpapers().paths[i]);
+        }
+    }
+
+private:
+    char current_[160] = {};
+    int hover_ = -1;
+    ui::Image theme_;
+};
 }  // namespace
+
+// Appearance (Figma Settings 06): the theme with a preview, the wallpaper,
+// text.
+void SettingsApp::build_appearance() {
+    const ui::Theme& t = ui::theme();
+    char wallKey[96];
+    user_key(wallKey, sizeof(wallKey), "desktop.wallpaper");
+    if (!wallpaper_[0]) is_get(wallKey, wallpaper_, sizeof(wallpaper_));
+
+    Card* current = own(new Card(content()));
+    current->set_bounds({ columnX_, y_, columnWidth_, 184 });
+    ThemePreview* preview = own(new ThemePreview(current, wallpaper_));
+    preview->set_bounds({ 17, 17, 240, 150 });
+    ui::Label* themeLabel = own(new ui::Label(current, "Theme"));
+    themeLabel->set_font(&t.fontSmallMedium());
+    themeLabel->set_color(t.textDim);
+    themeLabel->set_bounds({ 277, 17, 200, 16 });
+    Segmented* mode = own(new Segmented(current));
+    mode->add("Light").add("Dark").add("Match sunset", false);
+    mode->set_selected(read_theme_choice().dark ? 1 : 0);
+    mode->set_bounds({ 277, 41, mode->width_needed(), 32 });
+    mode->on_choose = [this](int i) {
+        set_theme_dark(i == 1);
+        rebuild();
+    };
+    ui::Label* modeNote = own(new ui::Label(current, "Apps and the desktop change at once. Match sunset comes later."));
+    modeNote->set_font(&t.fontSmall());
+    modeNote->set_color(t.textDim);
+    modeNote->set_bounds({ 277, 81, columnWidth_ - 277 - 17, 16 });
+    y_ += 184 + 6;
+
+    heading_link("Wallpaper", "Browse\xE2\x80\xA6")->on_click = [this] { navigate("background"); };
+    begin_card();
+    Row* strip = row(nullptr, "", nullptr, 116);
+    WallpaperStrip* thumbs = own(new WallpaperStrip(strip, wallpaper_));
+    thumbs->set_bounds({ 16, 16, columnWidth_ - 32, 84 });
+    thumbs->on_choose = [this](const char* path) {
+        char chosen[160] = {};
+        copy(chosen, sizeof(chosen), path);
+        if (apply_background(chosen)) {
+            copy(wallpaper_, sizeof(wallpaper_), chosen);
+            saveError_[0] = '\0';
+        } else {
+            copy(saveError_, sizeof(saveError_), "The desktop didn't take the picture");
+        }
+        rebuild();
+    };
+    Row* fit = row("image", "Fit");
+    select(fit, 180)->add("Fill screen").set_selected(0);
+    Row* daily = row("clock", "Change every day", "Coming in a future update");
+    daily->set_unavailable(true);
+    toggle(daily, false)->set_enabled(false);
+    end_card();
+    if (saveError_[0]) note(saveError_, t.danger);
+
+    heading("Text");
+    begin_card();
+    Row* size = row("type", "Text size", "The UI draws at one scale for now");
+    size->set_unavailable(true);
+    ui::Label* pct = own(new ui::Label(size, "100%"));
+    pct->set_font(&mono12());
+    pct->set_color(t.textDisabled);
+    pct->set_align(ui::AlignRight | ui::AlignMiddle);
+    place_right(size, pct, 34, 16);
+    ui::Slider* slider = own(new ui::Slider(size));
+    slider->set_range(80, 150).set_value(100);
+    slider->set_enabled(false);
+    place_right(size, slider, 200, 20);
+    Row* font = row("type", "Font");
+    select(font, 180)->add("Inter").set_selected(0);
+    end_card();
+
+    heading("More");
+    begin_card();
+    link(row("palette", "Accent colour", "Buttons, selection, focus"), "colors");
+    link(row("layout-grid", "Start", "Pinned apps, recent files"), "start");
+    end_card();
+}
 
 void SettingsApp::build_colors() {
     const ui::Theme& t = ui::theme();
