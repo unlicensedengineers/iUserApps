@@ -178,11 +178,11 @@ bool IconPair::load(const char* name, int size) {
            load_line_icon(&accent, name, size, t.accent);
 }
 
-// terminal, folder, image, cube, globe, notepad, activity, settings, download, store, app
+// terminal, folder, image, cube, globe, notepad, activity, settings, download, store, music, app
 ui::Color app_icon_color(int icon) {
     static const char* const kTokens[kTitleIconCount] = { "app/green", "app/blue", "app/orange", "app/violet",
                                                           "app/teal", "app/yellow", "app/green", "text/strong",
-                                                          "app/blue", "app/violet", "text/secondary" };
+                                                          "app/blue", "app/violet", "app/coral", "text/secondary" };
     const ui::Theme& t = ui::theme();
     if (icon < 0 || icon >= kTitleIconCount) {
         return t.textDim;
@@ -242,7 +242,7 @@ const ui::Font& mono_medium() {
 
 bool TaskbarAssets::load() {
     const ui::Theme& t = ui::theme();
-    static const char* const kApps[kTitleIconCount] = { "terminal", "folder", "image", "cube", "globe", "notepad", "activity", "settings", "download", "store", "app" };
+    static const char* const kApps[kTitleIconCount] = { "terminal", "folder", "image", "cube", "globe", "notepad", "activity", "settings", "download", "store", "music", "app" };
     bool ok = true;
     // App icons keep their app colour, focused or not (the tile and the bar
     // under it say which is focused).
@@ -306,7 +306,7 @@ bool TaskbarAssets::load() {
 bool WindowControlAssets::load() {
     const ui::Theme& t = ui::theme();
     static const char* const kGlyphs[4] = { "win-close", "win-maximize", "win-minimize", "win-restore" };
-    static const char* const kApps[kTitleIconCount] = { "terminal", "folder", "image", "cube", "globe", "notepad", "activity", "settings", "download", "store", "app" };
+    static const char* const kApps[kTitleIconCount] = { "terminal", "folder", "image", "cube", "globe", "notepad", "activity", "settings", "download", "store", "music", "app" };
     bool ok = true;
     for (int g = 0; g < 4; ++g) {
         ok = load_line_icon(&glyphs[g][0], kGlyphs[g], kControlGlyphSize, t.color("text/strong", t.textDim)) && ok;

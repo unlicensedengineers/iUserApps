@@ -52,7 +52,7 @@ constexpr int kShadowOffsetY = 16;
 constexpr int kShadowAlphaFocused = 40;     // of 255, at the frame's edge
 constexpr int kShadowAlphaUnfocused = 20;
 constexpr int kShadowMargin = kShadowBlur + kShadowOffsetY;
-constexpr int kTitleIconCount = 11;   // terminal, folder, image, cube, globe, notepad, activity, settings, download (the installer), store, app
+constexpr int kTitleIconCount = 12;   // terminal, folder, image, cube, globe, notepad, activity, settings, download (the installer), store, music, app
 
 // The taskbar: one bar along the bottom edge, in the chrome colour with a
 // hairline on top. The launcher button and a search field on the left, app
