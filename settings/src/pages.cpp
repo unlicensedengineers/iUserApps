@@ -248,7 +248,7 @@ const PageInfo kPages[] = {
     SOON("proxy", "Proxy", "network", "globe", "Proxy server for apps", "Proxy settings aren't passed to apps yet."),
     PAGE("network-advanced", "Advanced network settings", "network", "sliders", "Properties, data usage, reset",
          &A::build_network_advanced),
-    PAGE("devices", "Bluetooth & devices", nullptr, "bluetooth", nullptr, &A::build_category),
+    PAGE("devices", "Bluetooth & devices", nullptr, "bluetooth", nullptr, &A::build_devices),
     SOON("mouse", "Mouse", "devices", "mouse", "Pointer speed, buttons, scrolling",
          "The pointer's speed and buttons need settings in the input service."),
     SOON("keyboard", "Keyboard", "devices", "keyboard", "Repeat delay and rate",
@@ -712,6 +712,109 @@ void SettingsApp::build_category() {
         link(r, p.id);
         if (!p.build) r->set_value("Coming later");
     }
+    end_card();
+}
+
+namespace {
+// Figma Settings 05's device card: a 40 px tile, the name (SemiBold 13), its
+// state, a button at the bottom right (the page adds it).
+class DeviceCard : public Card {
+public:
+    DeviceCard(ui::Control* parent, const char* iconName, const char* name, const char* state)
+        : Card(parent), icon_(iconName) {
+        copy(name_, sizeof(name_), name);
+        copy(state_, sizeof(state_), state);
+    }
+
+protected:
+    void paint(ui::Canvas& c) override {
+        Card::paint(c);
+        const ui::Theme& t = ui::theme();
+        c.fill_rounded({ 17, 17, 40, 40 }, 10, t.subtle);
+        if (const ui::Image* i = icon(icon_, t.color("text/strong", t.text), 20)) c.image(*i, ui::Point { 27, 27 });
+        c.text({ 17, 69, bounds().width - 34, 20 }, name_, semi13(), t.text);
+        c.text({ 17, 91, bounds().width - 34, 16 }, state_, t.fontSmall(), t.textDim);
+    }
+
+private:
+    const char* icon_;
+    char name_[64] = {};
+    char state_[64] = {};
+};
+}  // namespace
+
+// Bluetooth & devices (Figma Settings 05): the devices in use as cards, adding
+// one, the others. There's no Bluetooth stack yet: the switch is off and the
+// cards are the wired devices Zandex drives.
+void SettingsApp::build_devices() {
+    const ui::Theme& t = ui::theme();
+    header_toggle(false, false);
+    read_sound();
+    struct Device {
+        const char* icon;
+        char name[64];
+        const char* state;
+        const char* button;
+        const char* page;
+    };
+    Device devices[3] = {
+        { "keyboard", "Keyboard", "Connected \xC2\xB7 wired", "Settings", "keyboard" },
+        { "mouse", "Pointer", "Connected \xC2\xB7 wired", "Settings", "mouse" },
+        { "speaker", "Sound output", "No sound output found", "Sound", "sound" },
+    };
+    if (sound_.ok && sound_.label[0]) {
+        copy(devices[2].name, sizeof(devices[2].name), sound_.label);
+        devices[2].state = "Connected \xC2\xB7 audio";
+    }
+    const int w = (columnWidth_ - 24) / 3;
+    for (int i = 0; i < 3; ++i) {
+        DeviceCard* card = own(new DeviceCard(content(), devices[i].icon, devices[i].name, devices[i].state));
+        card->set_bounds({ columnX_ + i * (w + 12), y_, i == 2 ? columnWidth_ - 2 * (w + 12) : w, 164 });
+        ui::Button* b = own(new ui::Button(card, devices[i].button));
+        const int bw = t.fontMedium().width(devices[i].button) + 26;
+        b->set_bounds({ card->bounds().width - 17 - bw, 119, bw, 28 });
+        const char* page = devices[i].page;
+        b->on_click = [this, page] { navigate(page); };
+    }
+    y_ += 164 + 6;
+
+    heading("Add a device");
+    begin_card();
+    Row* bt = row("bluetooth", "Bluetooth isn't available", "Zandex has no Bluetooth stack yet: plug devices in instead");
+    bt->set_unavailable(true);
+    end_card();
+
+    // Other devices: the disks the kernel found.
+    heading("Other devices");
+    begin_card();
+    static std::PartitionRecord parts[32];
+    const std::uint64_t got = sys(std::Syscall::PartitionList, reinterpret_cast<std::uint64_t>(parts), 32);
+    const int count = sys_failed(got) || got > 32 ? 0 : static_cast<int>(got);
+    int disks = 0;
+    for (std::uint32_t disk = 0; disk < 8; ++disk) {
+        int n = 0;
+        std::uint64_t bytes = 0;
+        for (int i = 0; i < count; ++i) {
+            if (parts[i].disk != disk) continue;
+            ++n;
+            bytes += parts[i].lengthByte;
+        }
+        if (!n) continue;
+        char name[32] = "Disk ";
+        append_u64(name, sizeof(name), disk + 1);
+        char detail[96] = "Drive \xC2\xB7 ";
+        append_u64(detail, sizeof(detail), static_cast<std::uint64_t>(n));
+        append(detail, sizeof(detail), n == 1 ? " partition \xC2\xB7 " : " partitions \xC2\xB7 ");
+        append_bytes(detail, sizeof(detail), bytes);
+        Row* r = row("hard-drive", name, detail);
+        link(r, "storage");
+        ++disks;
+    }
+    if (!disks) {
+        Row* none = row("hard-drive", "No disks", "The system runs from the live image");
+        none->set_unavailable(true);
+    }
+    link(row("usb", "USB devices", "Drives, printers and other USB devices"), "usb");
     end_card();
 }
 
