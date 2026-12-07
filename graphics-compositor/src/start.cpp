@@ -47,7 +47,7 @@ constexpr int kMaxResults = 24;
 const char* const kDefaultPins[][2] = {
     { "Files", nullptr },  { "Terminal", nullptr }, { "Ladybird", "NetSurf" }, { "Store", nullptr },
     { "Music", nullptr },  { "Settings", nullptr }, { "Photos", nullptr },     { "Mail", nullptr },
-    { "Calendar", nullptr }, { "Notes", "Notepad" }, { "Calculator", nullptr }, { "Monitor", "Task Manager" },
+    { "Calendar", nullptr }, { "Notes", "Notepad" }, { "Calculator", nullptr }, { "System monitor", "Task Manager" },
 };
 
 enum class View { Main, AllApps, Search };

@@ -22,8 +22,8 @@ constexpr int kMaxProcs = 256;
 constexpr int kMaxBundles = 32;
 constexpr int kHistory = 60;               // seconds of history in a graph
 constexpr int kMaxCpus = static_cast<int>(std::kSysStatsMaxCpus);
-constexpr int kNavWidth = 200;
-constexpr int kHeaderHeight = 64;
+constexpr int kNavWidth = 0;        // Figma Apps 07: tabs at the top, no rail
+constexpr int kHeaderHeight = 240;  // the summary cards and the filter row (Processes)
 constexpr int kColumnHeaderHeight = 48;
 constexpr int kTileHeight = 68;
 constexpr int kTileListWidth = 248;
@@ -875,7 +875,7 @@ private:
 
 // ---- the window ----------------------------------------------------------------
 
-enum class Page : std::uint8_t { Processes, Performance, Details };
+enum class Page : std::uint8_t { Processes, Performance, Details, Startup };
 
 enum class RowKind : std::uint8_t { Group, App, Child, Process };
 
@@ -907,13 +907,144 @@ constexpr int kDetailColumnCount = 8;
 
 constexpr int kMaxRows = kMaxProcs + kMaxBundles + 4;
 
+// The tabs at the top (Figma Apps 07): Medium 13, the chosen one in ink
+// with a 2 px accent line under it.
+class Tabs : public ui::Control {
+public:
+    using ui::Control::Control;
+    int selected = 0;
+    ui::Callback<void(int)> on_choose;
+    static constexpr const char* kNames[4] = { "Processes", "Performance", "Startup", "Services" };
+
+protected:
+    int x_of(int i) const {
+        int x = 24;
+        for (int k = 0; k < i; ++k) x += ui::theme().fontMedium().width(kNames[k]) + 20;
+        return x;
+    }
+    void paint(ui::Canvas& c) override {
+        const ui::Theme& t = ui::theme();
+        c.fill({ 0, 0, bounds().width, bounds().height }, t.color("bg/chrome", t.canvas));
+        c.fill({ 0, bounds().height - 1, bounds().width, 1 }, t.divider);
+        for (int i = 0; i < 4; ++i) {
+            const int w = t.fontMedium().width(kNames[i]);
+            const bool on = i == selected;
+            c.text({ x_of(i), 0, w + 2, bounds().height - 2 }, kNames[i], t.fontMedium(),
+                   on ? t.text : t.color("text/strong", t.text), ui::AlignLeft | ui::AlignMiddle);
+            if (on) c.fill({ x_of(i), bounds().height - 2, w, 2 }, t.accent);
+        }
+    }
+    void mouse_up(const ui::MouseEvent& m) override {
+        for (int i = 0; i < 4; ++i) {
+            if (m.x >= x_of(i) - 6 && m.x < x_of(i) + ui::theme().fontMedium().width(kNames[i]) + 6) {
+                selected = i;
+                invalidate();
+                if (on_choose) on_choose(i);
+            }
+        }
+    }
+};
+
+// The four cards over the processes: processor, memory, disk, temperature
+// (an icon and name, the figure large with its unit, a meter, a line).
+class Summary : public ui::Control {
+public:
+    using ui::Control::Control;
+    double cpu = 0;               // 0..1
+    std::uint32_t cores = 0;
+    std::uint32_t mhz = 0;
+    std::uint64_t memUsed = 0, memTotal = 0;
+    std::uint64_t diskUsed = 0, diskTotal = 0;
+
+protected:
+    static const ui::Font& big() {
+        static ui::Font f;
+        static bool tried = false;
+        if (!tried) {
+            tried = true;
+            f.load_em(INSTANTOS_FONTS_DIR "JetBrainsMono-Medium.ttf", 40.0f);
+        }
+        return f.valid() ? f : ui::theme().fontHeading();
+    }
+    static const ui::Font& mono() {
+        static ui::Font f;
+        static bool tried = false;
+        if (!tried) {
+            tried = true;
+            f.load_em(INSTANTOS_FONTS_DIR "JetBrainsMono-Regular.ttf", 12.0f);
+        }
+        return f.valid() ? f : ui::theme().fontMono();
+    }
+    void card(ui::Canvas& c, const ui::Rect& r, const char* iconName, const char* name, const char* value, const char* unit,
+              int permille, const char* line, bool off) {
+        const ui::Theme& t = ui::theme();
+        c.fill_rounded(r, 12, t.window);
+        c.frame(r, t.border, 1, 12);
+        char path[96];
+        std::snprintf(path, sizeof(path), "%s%s.svg", INSTANTOS_ICONS_DIR, iconName);
+        ui::Image icon;
+        if (icon.load_svg(path, 14, 14)) {
+            icon.tint(t.color("text/strong", t.text));
+            c.image(icon, ui::Point { r.x + 17, r.y + 19 });
+        }
+        c.text({ r.x + 40, r.y + 16, r.width - 56, 20 }, name, t.fontSmall(), t.text, ui::AlignLeft | ui::AlignMiddle);
+        c.text({ r.x + 17, r.y + 42, 200, 48 }, value, big(), off ? t.textDisabled : t.text, ui::AlignLeft | ui::AlignMiddle, -2.0f);
+        const int vw = big().width(value);
+        c.text({ r.x + 17 + vw + 4, r.y + 66, 60, 16 }, unit, mono(), t.textDim, ui::AlignLeft | ui::AlignMiddle);
+        const ui::Rect meter = { r.x + 17, r.y + 100, r.width - 34, 6 };
+        c.fill_rounded(meter, 3, t.subtle);
+        if (permille > 0) {
+            const int w = meter.width * (permille > 1000 ? 1000 : permille) / 1000;
+            c.fill_rounded({ meter.x, meter.y, w < 6 ? 6 : w, 6 }, 3, t.accent);
+        }
+        c.text({ r.x + 17, r.y + 116, r.width - 34, 16 }, line, t.fontSmall(), t.textDim, ui::AlignLeft | ui::AlignMiddle);
+    }
+    void paint(ui::Canvas& c) override {
+        const int gap = 12;
+        const int w = (bounds().width - 3 * gap) / 4;
+        char value[24], line[64];
+        std::snprintf(value, sizeof(value), "%d", static_cast<int>(cpu * 100.0 + 0.5));
+        if (mhz) std::snprintf(line, sizeof(line), "%u cores \xC2\xB7 %u.%u GHz", cores, mhz / 1000, mhz % 1000 / 100);
+        else std::snprintf(line, sizeof(line), "%u cores", cores);
+        card(c, { 0, 0, w, 150 }, "cpu", "Processor", value, "%", static_cast<int>(cpu * 1000), line, false);
+        // GB, or MB below one.
+        auto amount = [](char* out, std::size_t n, std::uint64_t bytes, const char** unit) {
+            const double gb = static_cast<double>(bytes) / (1024.0 * 1024.0 * 1024.0);
+            if (gb >= 10) std::snprintf(out, n, "%d", static_cast<int>(gb + 0.5));
+            else if (gb >= 1) std::snprintf(out, n, "%d.%d", static_cast<int>(gb), static_cast<int>(gb * 10) % 10);
+            else std::snprintf(out, n, "%d", static_cast<int>(static_cast<double>(bytes) / (1024.0 * 1024.0) + 0.5));
+            *unit = gb >= 1 ? "GB" : "MB";
+        };
+        const char* unit = "GB";
+        const char* totalUnit = "GB";
+        char total[24];
+        amount(value, sizeof(value), memUsed, &unit);
+        amount(total, sizeof(total), memTotal, &totalUnit);
+        std::snprintf(line, sizeof(line), "of %s %s", total, totalUnit);
+        card(c, { w + gap, 0, w, 150 }, "memory", "Memory", value, unit, memTotal ? static_cast<int>(memUsed * 1000 / memTotal) : 0,
+             line, false);
+        if (diskTotal) {
+            amount(value, sizeof(value), diskUsed, &unit);
+            amount(total, sizeof(total), diskTotal, &totalUnit);
+            std::snprintf(line, sizeof(line), "used of %s %s", total, totalUnit);
+            card(c, { 2 * (w + gap), 0, w, 150 }, "hard-drive", "Disk", value, unit, static_cast<int>(diskUsed * 1000 / diskTotal), line, false);
+        } else {
+            card(c, { 2 * (w + gap), 0, w, 150 }, "hard-drive", "Disk", "\xE2\x80\x94", "", 0, "The live image: no disk", true);
+        }
+        card(c, { 3 * (w + gap), 0, bounds().width - 3 * (w + gap), 150 }, "thermometer", "Temperature", "\xE2\x80\x94", "\xC2\xB0" "C", 0,
+             "No sensor this system can read", true);
+    }
+};
+
 class TaskManager : public ui::Window {
     // Docked: the rail, then the page's header, the status line, the page.
     ui::Panel rail_{ this };
     ui::Label railTitle_{ &rail_, "Task Manager" };
     ui::ListBox nav_{ &rail_ };
     ui::Panel railLine_{ this };
+    Tabs tabs_{ this };
     ui::Panel header_{ this };
+    Summary summary_{ &header_ };
     ui::Label title_{ &header_, "Processes" };
     ui::TextBox search_{ &header_ };
     ui::Button runTask_{ &header_, "Run new task" };
@@ -926,6 +1057,7 @@ class TaskManager : public ui::Window {
     ColumnHeader columns_{ &content_ };
     TableList list_{ &content_ };
     PerformancePage performance_{ &content_ };
+    ui::Label startup_{ &content_, "Nothing starts when you sign in: the desktop starts its own services." };
     ui::MessageSheet confirm_{ this };
     RunSheet runSheet_{ this };
 
@@ -1015,23 +1147,28 @@ class TaskManager : public ui::Window {
                 show_page(static_cast<Page>(row));
             }
         };
-        railLine_.set_bounds({ 0, 0, 1, size.height }).set_dock(ui::Dock::Left);
+        railLine_.set_bounds({ 0, 0, 0, size.height }).set_dock(ui::Dock::Left);
         railLine_.set_background(&ui::Theme::divider);
+        rail_.set_visible(false);
+        railLine_.set_visible(false);
+        tabs_.set_bounds({ 0, 0, size.width, 44 }).set_dock(ui::Dock::Top);
+        tabs_.on_choose = [this](int i) {
+            show_page(i == 0 ? Page::Processes : i == 1 ? Page::Performance : i == 3 ? Page::Details : Page::Startup);
+        };
 
         header_.set_bounds({ 0, 0, size.width, kHeaderHeight }).set_dock(ui::Dock::Top);
-        const int w = size.width - kNavWidth - 1;
-        title_.set_font(&t.fontHeading());
-        title_.set_bounds({ 24, 0, 220, kHeaderHeight });
+        header_.set_background(&ui::Theme::window);
+        const int w = size.width;
+        title_.set_visible(false);
+        summary_.set_bounds({ 24, 20, w - 48, 150 }).set_anchor(ui::AnchorLeft | ui::AnchorTop | ui::AnchorRight);
+        // The filter at the left, End task (and Run new task) at the right.
+        endTask_.set_style(ui::Button::Style::Danger);
         endTask_.set_icon(&endIcon_, &endIconOff_);
-        endTask_.set_bounds({ w - 16 - 112, (kHeaderHeight - t.controlHeight) / 2, 112, t.controlHeight })
-            .set_anchor(ui::AnchorTop | ui::AnchorRight);
+        endTask_.set_bounds({ w - 24 - 102, 192, 102, 32 }).set_anchor(ui::AnchorTop | ui::AnchorRight);
         runTask_.set_icon(&plusIcon_);
-        runTask_.set_bounds({ w - 16 - 112 - 8 - 140, (kHeaderHeight - t.controlHeight) / 2, 140, t.controlHeight })
-            .set_anchor(ui::AnchorTop | ui::AnchorRight);
-        search_.set_icon(&searchIcon_).set_filled(true).set_placeholder("Type a name or PID to search");
-        search_.set_bounds({ w - 16 - 112 - 8 - 140 - 12 - 280, (kHeaderHeight - t.controlHeight) / 2, 280,
-                             t.controlHeight })
-            .set_anchor(ui::AnchorTop | ui::AnchorRight);
+        runTask_.set_bounds({ w - 24 - 102 - 8 - 140, 192, 140, 32 }).set_anchor(ui::AnchorTop | ui::AnchorRight);
+        search_.set_icon(&searchIcon_).set_placeholder("Filter processes");
+        search_.set_bounds({ 24, 192, 280, 32 });
         search_.on_change = [this](const char*) { rebuild(); };
         runTask_.on_click = [this] { runSheet_.show(); };
         endTask_.on_click = [this] { end_selected(); };
@@ -1044,6 +1181,9 @@ class TaskManager : public ui::Window {
             .set_anchor(ui::AnchorLeft | ui::AnchorTop | ui::AnchorRight);
         statusLine_.set_bounds({ 0, 0, size.width, 1 }).set_dock(ui::Dock::Bottom);
         statusLine_.set_background(&ui::Theme::divider);
+        statusBar_.set_visible(false);
+        statusLine_.set_visible(false);
+        headerLine_.set_visible(false);
 
         content_.set_dock(ui::Dock::Fill);
         content_.set_background(&ui::Theme::window);
@@ -1143,14 +1283,30 @@ class TaskManager : public ui::Window {
 
     void show_page(Page page) {
         page_ = page;
-        static const char* const kTitles[3] = { "Processes", "Performance", "Details" };
-        title_.set_text(kTitles[static_cast<int>(page)]);
-        const bool table = page != Page::Performance;
+        tabs_.selected = page == Page::Processes ? 0 : page == Page::Performance ? 1 : page == Page::Startup ? 2 : 3;
+        tabs_.invalidate();
+        const bool table = page == Page::Processes || page == Page::Details;
         columns_.set_visible(table);
         list_.set_visible(table);
-        performance_.set_visible(!table);
+        performance_.set_visible(page == Page::Performance);
+        startup_.set_visible(page == Page::Startup);
+        startup_.set_color(&ui::Theme::textDim);
+        startup_.set_bounds({ 24, 24, 700, 20 });
         search_.set_visible(table);
         endTask_.set_visible(table);
+        runTask_.set_visible(table);
+        // The cards over the processes; the filter row alone over the
+        // services; nothing over the others.
+        const bool cards = page == Page::Processes;
+        summary_.set_visible(cards);
+        const int filterY = cards ? 192 : 16;
+        const int w = client_size().width;
+        search_.set_bounds({ 24, filterY, 280, 32 });
+        endTask_.set_bounds({ w - 24 - 102, filterY, 102, 32 });
+        runTask_.set_bounds({ w - 24 - 102 - 8 - 140, filterY, 140, 32 });
+        header_.set_bounds({ 0, 0, w, cards ? kHeaderHeight : table ? 64 : 0 });
+        header_.set_visible(table);
+        if (root()) root()->layout();
         if (page == Page::Processes) {
             columns_.columns = kProcessColumns;
             columns_.count = kProcessColumnCount;
@@ -1171,6 +1327,22 @@ class TaskManager : public ui::Window {
 
     void refresh() {
         gSampler.sample();
+        // The cards.
+        summary_.cpu = gSampler.cpu;
+        summary_.cores = gSampler.now.cpuCount;
+        summary_.mhz = gSampler.now.tscKhz / 1000;
+        summary_.memTotal = gSampler.now.memTotalBytes;
+        summary_.memUsed = gSampler.now.memTotalBytes > gSampler.now.memFreeBytes ? gSampler.now.memTotalBytes - gSampler.now.memFreeBytes : 0;
+        {
+            struct { std::uint64_t blockSize, totalBlocks, freeBlocks, totalInodes, freeInodes, nameMax; std::uint32_t fsType, reserved; } fs = {};
+            const std::uint64_t r = _syscall_impl(static_cast<std::uint64_t>(std::Syscall::Statfs), reinterpret_cast<std::uint64_t>("/"), 0,
+                                                  reinterpret_cast<std::uint64_t>(&fs));
+            if (r < static_cast<std::uint64_t>(-4095) && fs.totalBlocks > 0) {
+                summary_.diskTotal = fs.totalBlocks * fs.blockSize;
+                summary_.diskUsed = (fs.totalBlocks - fs.freeBlocks) * fs.blockSize;
+            }
+        }
+        summary_.invalidate();
         rebuild();
         if (page_ == Page::Performance) {
             performance_.invalidate();
@@ -1605,5 +1777,5 @@ class TaskManager : public ui::Window {
 }  // namespace
 
 int main(int, char**) {
-    return ui::run<TaskManager>({ .width = 1000, .height = 680, .title = "Task Manager" });
+    return ui::run<TaskManager>({ .width = 1238, .height = 766, .title = "System monitor" });
 }
