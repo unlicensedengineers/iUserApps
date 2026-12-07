@@ -286,7 +286,8 @@ char gStartPage[48] = {};
 }  // namespace
 
 SettingsApp::SettingsApp()
-    : search_(this), backButton_(this), crumb_(this), title_(this), view_(this), form_(this), sheet_(this) {}
+    : search_(this), backButton_(this), crumb_(this), headerSwitch_(this, "Off"), title_(this), view_(this), form_(this),
+      sheet_(this) {}
 
 SettingsApp::~SettingsApp() {
     clear_page();
@@ -372,6 +373,8 @@ void SettingsApp::update_header() {
         title_.set_bounds({ left, 24, columnWidth_, 32 });
     }
     title_.set_text(page_ ? page_->title : "");
+    const Rect tb = title_.bounds();
+    headerSwitch_.set_bounds({ tb.x + columnWidth_ - 68, tb.y + 6, 68, 20 });
     invalidate({ kNavWidth, 0, client_size().width - kNavWidth, kHeaderHeight });
     view_.set_bounds({ kNavWidth, header_height(), client_size().width - kNavWidth, client_size().height - header_height() });
 }
@@ -485,6 +488,8 @@ void SettingsApp::on_timer(int id) {
         gPendingRebuild = false;
         show_search(false);
         clear_page();
+        headerSwitch_.set_visible(false);
+        headerSwitch_.on_change = [](bool) {};
         y_ = 8;
         if (page_->build) {
             (this->*(page_->build))();
@@ -677,6 +682,33 @@ ui::Select* SettingsApp::select(Row* r, int width) {
     ui::Select* s = own(new ui::Select(r));
     place_right(r, s, width, 32);
     return s;
+}
+
+ui::Button* SettingsApp::heading_link(const char* text, const char* linkText, const char* linkIcon) {
+    const ui::Theme& t = ui::theme();
+    if (y_ > 8) y_ += 14;
+    ui::Label* label = own(new ui::Label(content(), text));
+    label->set_font(&t.fontTitle());
+    label->set_bounds({ columnX_, y_ + 4, columnWidth_ - 160, 20 });
+    ui::Button* link = own(new ui::Button(content(), linkText));
+    link->set_style(ui::Button::Style::Link);
+    int w = t.fontMedium().width(linkText);
+    if (linkIcon) {
+        link->set_icon(icon(linkIcon, t.color("accent/soft-text", t.accent), 16), icon(linkIcon, t.textDisabled, 16));
+        w += 22;
+    }
+    link->set_bounds({ columnX_ + columnWidth_ - w, y_, w, 28 });
+    y_ += 36;
+    return link;
+}
+
+ui::Switch* SettingsApp::header_toggle(bool on, bool enabled) {
+    headerSwitch_.on_change = [](bool) {};
+    headerSwitch_.set_on(on);
+    headerSwitch_.set_text(on ? "On" : "Off");
+    headerSwitch_.set_enabled(enabled);
+    headerSwitch_.set_visible(true);
+    return &headerSwitch_;
 }
 
 // The design's toggle with its word ("On", "Off") to the left.

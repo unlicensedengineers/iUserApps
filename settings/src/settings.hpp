@@ -141,6 +141,17 @@ public:
     StatusCard& set_text_right(int x) { textRight_ = x; return *this; }
     // Tile and text at the top (controls go under the text).
     StatusCard& set_align_top(bool top) { alignTop_ = top; invalidate(); return *this; }
+    // A status chip after the headline ("Connected").
+    StatusCard& set_chip(const char* iconName, const char* text, Color fill, Color ink) {
+        chipIcon_ = iconName;
+        chipText_ = text;
+        chipFill_ = fill;
+        chipInk_ = ink;
+        invalidate();
+        return *this;
+    }
+    // The detail line in JetBrains Mono 11 (link speeds, addresses).
+    StatusCard& set_detail_mono(bool mono) { detailMono_ = mono; invalidate(); return *this; }
 
 protected:
     void paint(ui::Canvas& canvas) override;
@@ -155,7 +166,17 @@ private:
     int bar_ = -1;
     int textRight_ = 0;
     bool alignTop_ = false;
+    const char* chipIcon_ = nullptr;
+    const char* chipText_ = nullptr;
+    Color chipFill_ = {};
+    Color chipInk_ = {};
+    bool detailMono_ = false;
 };
+
+// A status chip (Figma "Status · …"): 22 tall, r4, a 14 px icon and Medium 12.
+// Returns its width.
+int chip_width(const char* iconName, const char* text);
+void draw_chip(ui::Canvas& canvas, int x, int y, const char* iconName, const char* text, Color fill, Color ink);
 
 // A picture to choose (Personalization › Background).
 class Thumb : public ui::Control {

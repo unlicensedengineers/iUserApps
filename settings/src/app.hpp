@@ -73,6 +73,7 @@ public:
     void build_about();
     void build_network();
     void build_ethernet();
+    void build_wifi();
     void build_network_advanced();
     void build_background();
     void build_colors();
@@ -129,6 +130,10 @@ private:
     void end_card();
     // Puts `control` at the right of `row` (width x height), centred.
     ui::Switch* toggle(Row* r, bool on);
+    // The page's own on/off beside its title; hidden unless a page asks.
+    ui::Switch* header_toggle(bool on, bool enabled);
+    // A group's heading with a link at its right (Rescan, Reset): 28 tall.
+    ui::Button* heading_link(const char* text, const char* linkText, const char* linkIcon = nullptr);
     template <class T> T* at_right(Row* row, T* control, int width, int height) {
         place_right(row, control, width, height);
         return control;
@@ -174,6 +179,7 @@ private:
     NavList* nav_ = nullptr;
     ui::Button backButton_;
     ui::Button crumb_;          // the parent page in the breadcrumb
+    ui::Switch headerSwitch_;   // a page's switch beside its title (Wi-Fi, Bluetooth)
     ui::Label title_;
     ui::ScrollView view_;
     SearchResults* results_ = nullptr;

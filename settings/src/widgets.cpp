@@ -314,35 +314,56 @@ StatusCard& StatusCard::set_detail(const char* text) {
     return *this;
 }
 
+// The design's top card (Figma Settings 04 "Connected"): a 40 px tile (r10)
+// at 17, the name in SemiBold 18 with its chip, a detail line under it.
 void StatusCard::paint(ui::Canvas& canvas) {
     Card::paint(canvas);
     const ui::Theme& t = ui::theme();
     const int h = bounds().height;
-    int x = 20;
+    int x = 17;
     const bool atTop = bar_ >= 0 || alignTop_;
     if (icon_) {
-        const Rect tile = { 20, atTop ? 20 : (h - 48) / 2, 48, 48 };
-        canvas.fill_rounded(tile, t.cardRadius, tile_);
-        if (const ui::Image* image = icon(icon_, glyph_, 24)) {
-            canvas.image(*image, ui::Point { tile.x + 12, tile.y + 12 });
+        const Rect tile = { 17, atTop ? 19 : (h - 40) / 2, 40, 40 };
+        canvas.fill_rounded(tile, 10, tile_);
+        if (const ui::Image* image = icon(icon_, glyph_, 20)) {
+            canvas.image(*image, ui::Point { tile.x + 10, tile.y + 10 });
         }
-        x = 84;
+        x = 73;
     }
-    const int right = textRight_ > 0 ? textRight_ : bounds().width - 20;
-    const ui::Font& font = headlineFont_ ? *headlineFont_ : t.fontHeading();
-    const int top = alignTop_ || bar_ >= 0 ? 20 : (h - 48) / 2;
-    canvas.text({ x, top, right - x, 28 }, headline_, font, t.text);
-    canvas.text({ x, top + 28, right - x, 20 }, detail_, t.fontSmall(), t.textDim);
+    const int right = textRight_ > 0 ? textRight_ : bounds().width - 17;
+    const ui::Font& font = headlineFont_ ? *headlineFont_ : heading18();
+    const int top = atTop ? 17 : (h - 44) / 2;
+    canvas.text({ x, top, right - x, 24 }, headline_, font, t.text, ui::AlignLeft | ui::AlignMiddle, -0.27f);
+    if (chipText_) {
+        const int cx = x + font.width(headline_) + 8;
+        if (cx + chip_width(chipIcon_, chipText_) <= right) draw_chip(canvas, cx, top + 1, chipIcon_, chipText_, chipFill_, chipInk_);
+    }
+    canvas.text({ x, top + 28, right - x, 16 }, detail_, detailMono_ ? mono11() : t.fontSmall(), t.textDim);
     if (bar_ >= 0) {
-        const Rect track = { x, top + 58, right - x, 10 };
-        canvas.fill_rounded(track, 5, t.subtle);
-        canvas.frame(track, t.border, 1, 5);
+        const Rect track = { x, top + 56, right - x, 6 };
+        canvas.fill_rounded(track, 3, t.subtle);
         const int used = track.width * (bar_ > 1000 ? 1000 : bar_) / 1000;
         if (used > 0) {
-            canvas.fill_rounded({ track.x, track.y, used < 10 ? 10 : used, track.height }, 5,
+            canvas.fill_rounded({ track.x, track.y, used < 6 ? 6 : used, track.height }, 3,
                                 bar_ > 900 ? t.danger : t.accent);
         }
     }
+}
+
+int chip_width(const char* iconName, const char* text) {
+    return (iconName ? 6 + 14 + 4 : 8) + ui::theme().fontSmallMedium().width(text) + 8;
+}
+
+void draw_chip(ui::Canvas& canvas, int x, int y, const char* iconName, const char* text, Color fill, Color ink) {
+    const ui::Theme& t = ui::theme();
+    const int w = chip_width(iconName, text);
+    canvas.fill_rounded({ x, y, w, 22 }, 4, fill);
+    int tx = x + 8;
+    if (iconName) {
+        if (const ui::Image* i = icon(iconName, ink, 14)) canvas.image(*i, ui::Point { x + 6, y + 4 });
+        tx = x + 24;
+    }
+    canvas.text({ tx, y + 3, w - (tx - x), 16 }, text, t.fontSmallMedium(), ink);
 }
 
 // ---- Thumb -------------------------------------------------------------------------

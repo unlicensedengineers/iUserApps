@@ -243,7 +243,7 @@ const PageInfo kPages[] = {
     PAGE("about", "About", "system", "info", "Device specifications", &A::build_about),
     PAGE("network", "Network & internet", nullptr, "network", nullptr, &A::build_network),
     PAGE("ethernet", "Ethernet", "network", "network", "Address, DNS, adapter", &A::build_ethernet),
-    SOON("wifi", "Wi-Fi", "network", "wifi", "Wireless networks", "Zandex has no Wi-Fi driver yet."),
+    PAGE("wifi", "Wi-Fi", "network", "wifi", "Wireless networks", &A::build_wifi),
     SOON("vpn", "VPN", "network", "shield", "Virtual private networks", "VPN support (WireGuard first) is planned."),
     SOON("proxy", "Proxy", "network", "globe", "Proxy server for apps", "Proxy settings aren't passed to apps yet."),
     PAGE("network-advanced", "Advanced network settings", "network", "sliders", "Properties, data usage, reset",
@@ -513,12 +513,7 @@ protected:
     }
 
     void chip(ui::Canvas& c, int right, int y, const char* iconName, const char* text, Color fill, Color ink) {
-        const ui::Theme& t = ui::theme();
-        const int w = 6 + 14 + 4 + t.fontSmallMedium().width(text) + 8;
-        const Rect r = { right - w, y, w, 22 };
-        c.fill_rounded(r, 4, fill);
-        if (const ui::Image* i = icon(iconName, ink, 14)) c.image(*i, ui::Point { r.x + 6, r.y + 4 });
-        c.text({ r.x + 24, r.y + 3, w - 26, 16 }, text, t.fontSmallMedium(), ink);
+        draw_chip(c, right - chip_width(iconName, text), y, iconName, text, fill, ink);
     }
     void head(ui::Canvas& c, const Rect& r, const char* iconName, Color tileFill, Color glyph, const char* name) {
         const ui::Theme& t = ui::theme();
@@ -995,19 +990,10 @@ void SettingsApp::build_sound() {
     end_card();
 
     // The volume mixer: every app that plays, at its own level.
-    y_ += 14;
-    ui::Label* mixerTitle = own(new ui::Label(content(), "Volume mixer"));
-    mixerTitle->set_font(&t.fontTitle());
-    mixerTitle->set_bounds({ columnX_, y_ + 4, 300, 20 });   // the head is 28: Reset's height
-    ui::Button* reset = own(new ui::Button(content(), "Reset"));
-    reset->set_style(ui::Button::Style::Link);
-    const int resetW = t.fontMedium().width("Reset");
-    reset->set_bounds({ columnX_ + columnWidth_ - resetW, y_, resetW, 28 });
-    reset->on_click = [this] {
+    heading_link("Volume mixer", "Reset")->on_click = [this] {
         is_delete_prefix("audio.app.");
         rebuild();
     };
-    y_ += 36;
     begin_card();
     char playing[256] = {};
     is_get("audio.playing", playing, sizeof(playing));
@@ -1409,15 +1395,47 @@ void SettingsApp::build_network() {
     char headline[96], detail[128];
     bool connected = false;
     network_status(headline, sizeof(headline), detail, sizeof(detail), netOk_, net_, &connected);
-    status("network", connected ? t.successSoft : t.subtle, connected ? t.success : t.textDim, headline, detail, 96);
+    status("network", connected ? t.successSoft : t.subtle, connected ? t.success : t.textDim, headline, detail, 78);
     begin_card();
     Row* ethernet = row("network", "Ethernet", "Address, DNS, adapter");
     link(ethernet, "ethernet");
     ethernet->set_value(!netOk_ ? "No adapter" : connected ? "Connected" : "Not connected");
-    unavailable(row("wifi", "Wi-Fi"), "No Wi-Fi adapter found: Zandex has no Wi-Fi driver yet");
+    Row* wifi = row("wifi", "Wi-Fi", "No adapter: Zandex has no Wi-Fi driver yet");
+    link(wifi, "wifi");
     unavailable(row("shield", "VPN"), "Coming in a future update");
     unavailable(row("globe", "Proxy"), "Coming in a future update");
     link(row("sliders", "Advanced network settings", "Properties, data usage, network reset"), "network-advanced");
+    end_card();
+}
+
+// Network › Wi-Fi (Figma Settings 04): the network in use with its chip, the
+// networks around, known networks. Zandex has no Wi-Fi driver yet: the page
+// says so in the same places.
+void SettingsApp::build_wifi() {
+    const ui::Theme& t = ui::theme();
+    header_toggle(false, false);
+    StatusCard* card = status("wifi-off", t.subtle, t.color("text/strong", t.text), "No Wi-Fi adapter",
+                              "Zandex has no Wi-Fi driver yet", 78);
+    card->set_chip("minus-circle", "Unavailable", t.subtle, t.textDim);
+    card->set_detail_mono(true);
+    ui::Button* ethernet = own(new ui::Button(card, "Use Ethernet"));
+    const int w = t.fontMedium().width("Use Ethernet") + 26;
+    ethernet->set_bounds({ columnWidth_ - 17 - w, 23, w, 32 });
+    ethernet->on_click = [this] { navigate("ethernet"); };
+    card->set_text_right(columnWidth_ - 17 - w - 16);
+
+    ui::Button* rescan = heading_link("Other networks", "Rescan", "refresh");
+    rescan->set_enabled(false);
+    begin_card();
+    Row* none = row("wifi-off", "No networks found", "Networks appear here once there's an adapter to scan with");
+    none->set_unavailable(true);
+    end_card();
+    y_ += 14;
+    begin_card();
+    Row* known = row("key", "Known networks", "0 saved");
+    known->set_unavailable(true);
+    Row* hidden = row("plus", "Add a hidden network");
+    hidden->set_unavailable(true);
     end_card();
 }
 
@@ -1448,11 +1466,16 @@ void SettingsApp::build_ethernet() {
         if (!net_.linkUp) append(detail, sizeof(detail), " \xC2\xB7 cable unplugged");
     }
     StatusCard* card = status("network", connected ? t.successSoft : t.subtle, connected ? t.success : t.textDim,
-                              headline, detail, 96);
+                              netOk_ ? "Ethernet" : headline, detail, 78);
+    if (netOk_) {
+        card->set_detail_mono(true);
+        if (connected) card->set_chip("circle-check", "Connected", t.successSoft, t.success);
+        else card->set_chip("alert", net_.linkUp ? "Getting an address" : "Not connected", t.warningSoft, t.warning);
+    }
     if (!netOk_) return;
     ui::Button* copyDetails = own(new ui::Button(card, "Copy details"));
     copyDetails->set_icon(icon("copy", t.text, 16));
-    copyDetails->set_bounds({ columnWidth_ - 20 - 132, 32, 132, 32 });
+    copyDetails->set_bounds({ columnWidth_ - 17 - 132, 23, 132, 32 });
     copyDetails->on_click = [this] {
         char text[512] = "Ethernet\nDriver: ";
         append(text, sizeof(text), net_.device);
