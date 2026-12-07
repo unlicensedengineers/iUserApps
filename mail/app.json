@@ -1,0 +1,13 @@
+// Mail, /Apps/Mail (Figma Apps 13): the mail in ~/Mail, by folder.
+{
+	"name": "Mail",
+	"description": {
+		"default": "Read and file your mail",
+	},
+	"launch": "mail.app",
+	"icon": "mail.svg",
+	"keywords": ["mail", "email", "inbox", "message"],
+	"extra": {
+		"window": "Mail",
+	},
+}
