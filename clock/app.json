@@ -1,0 +1,13 @@
+// Clock, /Apps/Clock (Figma Apps 12): world clocks, alarms, a timer and a stopwatch.
+{
+	"name": "Clock",
+	"description": {
+		"default": "World clocks, alarms, timer and stopwatch",
+	},
+	"launch": "clock.app",
+	"icon": "clock.svg",
+	"keywords": ["clock", "alarm", "timer", "stopwatch", "world", "time"],
+	"extra": {
+		"window": "Clock",
+	},
+}

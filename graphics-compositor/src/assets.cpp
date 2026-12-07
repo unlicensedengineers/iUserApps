@@ -184,7 +184,7 @@ ui::Color app_icon_color(int icon) {
     static const char* const kTokens[kTitleIconCount] = { "app/green", "app/blue", "app/orange", "app/violet",
                                                           "app/teal", "app/yellow", "app/green", "text/strong",
                                                           "app/blue", "app/violet", "app/coral", "app/coral",
-                                                          "app/orange", "app/teal", "app/blue", "app/yellow", "text/secondary" };
+                                                          "app/orange", "app/blue", "app/blue", "app/yellow", "text/secondary" };
     const ui::Theme& t = ui::theme();
     if (icon < 0 || icon >= kTitleIconCount) {
         return t.textDim;
