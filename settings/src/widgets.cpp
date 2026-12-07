@@ -235,6 +235,12 @@ void Row::paint(ui::Canvas& canvas) {
             canvas.fill_circle(c, 8, t.window);
         }
         x = 46;
+    } else if (avatar_[0]) {
+        const ui::Point c = { 16 + 18, h / 2 };
+        canvas.fill_circle(c, 18, t.accentSoft);
+        canvas.text({ 16, h / 2 - 8, 36, 16 }, avatar_, t.fontSmallMedium(), t.color("accent/soft-text", t.accent),
+                    ui::AlignCenter | ui::AlignMiddle);
+        x = 64;
     } else if (tile_) {
         canvas.fill_rounded({ 16, (h - 28) / 2, 28, 28 }, 6, t.subtle);
         if (const ui::Image* image = icon(tile_, tileColor_, 14)) {
@@ -249,7 +255,12 @@ void Row::paint(ui::Canvas& canvas) {
     } else if (indent_) {
         x = 44;
     }
-    const int right = valueRight_ > 0 ? valueRight_ : (link_ ? w - 44 : w - 16);
+    int right = valueRight_ > 0 ? valueRight_ : (link_ ? w - 44 : w - 16);
+    if (chip_[0]) {
+        const int cw = chip_width(chipIcon_, chip_);
+        draw_chip(canvas, right - cw, (h - 22) / 2, chipIcon_, chip_, chipFill_, chipInk_);
+        right -= cw + 12;
+    }
     int valueWidth = 0;
     if (value_[0]) {
         valueWidth = t.font().width(value_) + 12;

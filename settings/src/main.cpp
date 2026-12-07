@@ -286,7 +286,8 @@ char gStartPage[48] = {};
 }  // namespace
 
 SettingsApp::SettingsApp()
-    : search_(this), backButton_(this), crumb_(this), headerSwitch_(this, "Off"), title_(this), view_(this), form_(this),
+    : search_(this), backButton_(this), crumb_(this), headerSwitch_(this, "Off"), headerButton_(this, ""), title_(this),
+      view_(this), form_(this),
       sheet_(this) {}
 
 SettingsApp::~SettingsApp() {
@@ -373,8 +374,15 @@ void SettingsApp::update_header() {
         title_.set_bounds({ left, 24, columnWidth_, 32 });
     }
     title_.set_text(page_ ? page_->title : "");
-    const Rect tb = title_.bounds();
+    Rect tb = title_.bounds();
+    // Room for the page's switch or button at the right (the label would
+    // take their clicks).
+    if (headerSwitch_.visible() || headerButton_.visible()) {
+        title_.set_bounds({ tb.x, tb.y, tb.width - 200, tb.height });
+    }
     headerSwitch_.set_bounds({ tb.x + columnWidth_ - 68, tb.y + 6, 68, 20 });
+    const int hbw = ui::theme().fontMedium().width(headerButton_.text()) + 46;
+    headerButton_.set_bounds({ tb.x + columnWidth_ - hbw, tb.y, hbw, 32 });
     invalidate({ kNavWidth, 0, client_size().width - kNavWidth, kHeaderHeight });
     view_.set_bounds({ kNavWidth, header_height(), client_size().width - kNavWidth, client_size().height - header_height() });
 }
@@ -490,6 +498,8 @@ void SettingsApp::on_timer(int id) {
         clear_page();
         headerSwitch_.set_visible(false);
         headerSwitch_.on_change = [](bool) {};
+        headerButton_.set_visible(false);
+        headerButton_.on_click = [] {};
         y_ = 8;
         if (page_->build) {
             (this->*(page_->build))();
@@ -700,6 +710,15 @@ ui::Button* SettingsApp::heading_link(const char* text, const char* linkText, co
     link->set_bounds({ columnX_ + columnWidth_ - w, y_, w, 28 });
     y_ += 36;
     return link;
+}
+
+ui::Button* SettingsApp::header_button(const char* text, const char* iconName) {
+    const ui::Theme& t = ui::theme();
+    headerButton_.set_text(text);
+    headerButton_.set_style(ui::Button::Style::Primary);
+    headerButton_.set_icon(icon(iconName, t.accentText, 16), icon(iconName, t.textDim, 16));
+    headerButton_.set_visible(true);
+    return &headerButton_;
 }
 
 ui::Switch* SettingsApp::header_toggle(bool on, bool enabled) {

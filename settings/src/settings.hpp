@@ -97,6 +97,17 @@ public:
     Row& set_radio(int state) { radio_ = state; invalidate(); return *this; }
     // An app's icon tile (28, its own colour) instead of the line icon.
     Row& set_tile(const char* iconName, Color glyph) { tile_ = iconName; tileColor_ = glyph; invalidate(); return *this; }
+    // A person's initials in a 36 px circle instead of the icon.
+    Row& set_avatar(const char* initials) { copy(avatar_, sizeof(avatar_), initials); invalidate(); return *this; }
+    // A status chip at the right ("Signed in").
+    Row& set_chip(const char* iconName, const char* text, Color fill, Color ink) {
+        chipIcon_ = iconName;
+        copy(chip_, sizeof(chip_), text);
+        chipFill_ = fill;
+        chipInk_ = ink;
+        invalidate();
+        return *this;
+    }
     const char* title() const { return title_; }
 
     ui::Callback<void()> on_click;
@@ -125,6 +136,11 @@ private:
     int radio_ = -1;
     const char* tile_ = nullptr;
     Color tileColor_ = {};
+    char avatar_[4] = {};
+    const char* chipIcon_ = nullptr;
+    char chip_[32] = {};
+    Color chipFill_ = {};
+    Color chipInk_ = {};
 };
 
 // The top of a page: an icon tile, a headline, a detail line; buttons and
