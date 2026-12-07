@@ -4,7 +4,11 @@
 #include <stdlib.h>
 #include <syscall.hpp>
 #include <time.hpp>
+#include <instantos/clipboard.h>
+#include <instantos/settings.h>
+#include <timezone.hpp>
 #include <ui/app.hpp>
+#include <ui/menu.hpp>
 #include <ui/ui.hpp>
 
 // Where to start (main's argument): a folder, and a name to select in it.
@@ -44,6 +48,7 @@ struct BrowserEntry {
     int icon;           // its own icon in bundleIcons_, or -1
     std::uint64_t size;
     std::uint64_t modified;   // Unix seconds, 0 when unknown
+    char full[256];           // its path in Recent and Starred (else empty: the folder's)
 };
 
 BrowserEntry gEntries[kMaxEntries];
@@ -165,6 +170,26 @@ const char* kind_of(const BrowserEntry& entry) {
     return "File";
 }
 
+bool is_image_name(const char* name) {
+    const char* ext = extension_of(name);
+    return equals_folded(ext, "png") || equals_folded(ext, "jpg") || equals_folded(ext, "jpeg");
+}
+
+// What the preview calls it: "JPEG image", "Text document" ...
+const char* kind_label(const BrowserEntry& entry) {
+    const char* ext = extension_of(entry.dir.name);
+    if (entry.bundle) return "Application";
+    if (entry.dir.type == std::FileType::Directory) return "Folder";
+    if (equals_folded(ext, "jpg") || equals_folded(ext, "jpeg")) return "JPEG image";
+    if (equals_folded(ext, "png")) return "PNG image";
+    if (equals_folded(ext, "svg")) return "SVG image";
+    if (equals_folded(ext, "txt") || equals_folded(ext, "md")) return "Text document";
+    if (equals_folded(ext, "c") || equals_folded(ext, "h") || equals_folded(ext, "cpp")) return "Source code";
+    if (equals_folded(ext, "ttf") || equals_folded(ext, "otf")) return "Font";
+    if (entry.executable) return "Program";
+    return "File";
+}
+
 // "96 KB", "1.3 MB"; "-" for folders.
 void format_size(const BrowserEntry& entry, char* out, std::size_t size) {
     out[0] = '\0';
@@ -199,6 +224,15 @@ void build_child_path(const char* base, const char* name, char* output, std::siz
         append_text(output, outputSize, "/");
     }
     append_text(output, outputSize, name);
+}
+
+// Recent and Starred are lists, not folders: their entries carry their path.
+void entry_path(const char* folder, const BrowserEntry& entry, char* out, std::size_t size) {
+    if (entry.full[0]) {
+        copy_string(out, size, entry.full);
+        return;
+    }
+    build_child_path(folder, entry.dir.name, out, size);
 }
 
 void build_parent_path(const char* current, char* output, std::size_t outputSize) {
@@ -312,17 +346,20 @@ void format_modified(std::uint64_t seconds, char* out, std::size_t size) {
     copy_string(out, size, line);
 }
 
-// The current folder as clickable segments, "/ > bin > icons", the last
-// one as a chip.
+// The path bar (Figma Apps 01 "Path"): the subtle field, the house and the
+// home folder's name (or the drive and "System" outside it), the folders in
+// Medium 13 between 14 px chevrons, the last one in the strong ink.
 class Breadcrumb : public ui::Control {
 public:
     using Control::Control;
     ui::Callback<void(const char*)> on_navigate;
     const ui::Image* chevron = nullptr;
-    const ui::Image* root = nullptr;    // drawn before the first segment
+    const ui::Image* root = nullptr;    // the drive, before "System"
+    const ui::Image* house = nullptr;   // before the home folder
 
-    void set_path(const char* path) {
+    void set_path(const char* path, const char* home) {
         copy_string(path_, sizeof(path_), path);
+        copy_string(home_, sizeof(home_), home ? home : "");
         invalidate();
     }
 
@@ -330,20 +367,18 @@ protected:
     void paint(ui::Canvas& canvas) override {
         const ui::Theme& t = ui::theme();
         const ui::Rect all = { 0, 0, bounds().width, bounds().height };
-        canvas.fill_rounded(all, t.radius, t.subtle);
+        canvas.fill_rounded(all, 8, t.subtle);
         Segment segments[kMaxSegments];
         const int count = layout(segments);
+        const ui::Image* lead = homeLed_ ? house : root;
+        if (lead && lead->valid()) canvas.image(*lead, ui::Point { 10, (all.height - lead->height()) / 2 });
         for (int i = 0; i < count; ++i) {
             const Segment& s = segments[i];
             const bool last = i == count - 1;
-            if (i == 0 && root && root->valid()) {
-                canvas.image(*root, ui::Point { 10, (all.height - root->height()) / 2 });
-            }
             if (i > 0 && chevron && chevron->valid()) {
                 canvas.image(*chevron, ui::Point { s.rect.x - 6 - chevron->width(), (all.height - chevron->height()) / 2 });
             }
-            canvas.text(s.rect, s.name, last ? t.fontMedium() : t.font(), last ? t.text : t.textDim,
-                        ui::AlignLeft | ui::AlignMiddle);
+            canvas.text(s.rect, s.name, t.fontMedium(), last ? t.text : t.textDim, ui::AlignLeft | ui::AlignMiddle);
         }
     }
 
@@ -369,25 +404,43 @@ private:
         ui::Rect rect;
     };
 
-    int layout(Segment* segments) const {
+    int layout(Segment* segments) {
         const ui::Theme& t = ui::theme();
-        const int chevronWidth = chevron && chevron->valid() ? chevron->width() : 0;
+        const int chevronWidth = chevron && chevron->valid() ? chevron->width() : 14;
         int count = 0;
-        int x = root && root->valid() ? 10 + root->width() + 8 : 12;
-        auto add = [&](const char* name, const char* path, bool chip) {
+        int x = 30;
+        auto add = [&](const char* name, const char* path) {
             if (count == kMaxSegments) {
                 return;
             }
             Segment& s = segments[count++];
             copy_string(s.name, sizeof(s.name), name);
             copy_string(s.path, sizeof(s.path), path);
-            const int width = (chip ? t.fontMedium() : t.font()).width(s.name);
+            const int width = t.fontMedium().width(s.name);
             s.rect = { x, 0, width, bounds().height };
             x += width + 6 + chevronWidth + 6;
         };
+        if (path_[0] == ':') {   // Recent, Starred
+            homeLed_ = true;
+            add(path_[1] == 'r' ? "Recent" : "Starred", path_);
+            return count;
+        }
+        // Under the home folder: from it ("maya"), else from the root.
+        const std::size_t hn = std::strlen(home_);
+        homeLed_ = hn > 1 && std::strncmp(path_, home_, hn) == 0 && (path_[hn] == '\0' || path_[hn] == '/');
         char path[256] = "/";
-        add(root && root->valid() ? "Root" : "/", "/", false);
         const char* p = path_;
+        if (homeLed_) {
+            const char* base = home_;
+            for (const char* c = home_; *c; ++c) {
+                if (*c == '/' && c[1]) base = c + 1;
+            }
+            add(base, home_);
+            copy_string(path, sizeof(path), home_);
+            p = path_ + hn;
+        } else {
+            add("System", "/");
+        }
         while (*p != '\0') {
             while (*p == '/') {
                 ++p;
@@ -406,12 +459,14 @@ private:
                 append_text(path, sizeof(path), "/");
             }
             append_text(path, sizeof(path), name);
-            add(name, path, *p == '\0');
+            add(name, path);
         }
         return count;
     }
 
     char path_[256] = "/";
+    char home_[256] = {};
+    bool homeLed_ = false;
 };
 
 // The list's column titles, lined up with the rows.
@@ -433,29 +488,526 @@ protected:
     }
 };
 
+// The sidebar (Figma Apps 01 "Sidebar"): section labels (SemiBold 12, dim)
+// and 32 px rows 2 apart, the chosen one on the accent's soft colour with
+// its icon in the deep accent and its name in SemiBold.
+class SideNav : public ui::Control {
+public:
+    using Control::Control;
+    static constexpr int kMax = 32;
+    struct Item {
+        bool section;
+        char name[64];
+        char path[256];
+        char badge[12];
+        const ui::Image* icon;
+        const ui::Image* iconOn;
+        int id;          // what it is to the window (a place, a drive, Recent ...)
+    };
+    void clear() {
+        count_ = 0;
+        selected_ = -1;
+        invalidate();
+    }
+    Item* add_section(const char* name) {
+        if (count_ >= kMax) return nullptr;
+        Item& it = items_[count_++];
+        it = {};
+        it.section = true;
+        copy_string(it.name, sizeof(it.name), name);
+        return &it;
+    }
+    Item* add(const char* name, const char* path, const ui::Image* icon, const ui::Image* iconOn, int id) {
+        if (count_ >= kMax) return nullptr;
+        Item& it = items_[count_++];
+        it = {};
+        copy_string(it.name, sizeof(it.name), name);
+        copy_string(it.path, sizeof(it.path), path);
+        it.icon = icon;
+        it.iconOn = iconOn;
+        it.id = id;
+        return &it;
+    }
+    int count() const { return count_; }
+    const Item& item(int i) const { return items_[i]; }
+    void set_selected(int i) {
+        if (i != selected_) {
+            selected_ = i;
+            invalidate();
+        }
+    }
+    int selected() const { return selected_; }
+    ui::Callback<void(int)> on_open;
+
+protected:
+    int row_top(int i) const {
+        // Sections: 32 tall (the label 10 down); after a row group 6 more.
+        int y = 12;
+        for (int k = 0; k < i; ++k) {
+            if (items_[k].section) y += 34;
+            else y += 34;
+            if (k + 1 < count_ && items_[k + 1].section && !items_[k].section) y += 30;
+        }
+        return y;
+    }
+    int at(int y) const {
+        for (int i = 0; i < count_; ++i) {
+            if (items_[i].section) continue;
+            const int t = row_top(i);
+            if (y >= t && y < t + 32) return i;
+        }
+        return -1;
+    }
+    void paint(ui::Canvas& c) override {
+        const ui::Theme& t = ui::theme();
+        for (int i = 0; i < count_; ++i) {
+            const Item& it = items_[i];
+            const int y = row_top(i);
+            if (it.section) {
+                c.text({ 16, y + 10, bounds().width - 32, 16 }, it.name, t.fontLabel(), t.textDim, ui::AlignLeft | ui::AlignMiddle);
+                continue;
+            }
+            const bool on = i == selected_;
+            const ui::Rect r = { 8, y, bounds().width - 17, 32 };
+            if (on) c.fill_rounded(r, 8, t.accentSoft);
+            else if (i == hover_) c.fill_rounded(r, 8, t.controlHover);
+            const ui::Image* icon = on && it.iconOn ? it.iconOn : it.icon;
+            if (icon && icon->valid()) c.image(*icon, ui::Point { r.x + 8, y + 8 });
+            int right = r.right() - 8;
+            if (it.badge[0]) {
+                const int bw = mono11().width(it.badge);
+                c.text({ right - bw, y, bw, 32 }, it.badge, mono11(), t.textDim, ui::AlignRight | ui::AlignMiddle);
+                right -= bw + 10;
+            }
+            c.text({ r.x + 34, y, right - r.x - 34, 32 }, it.name, on ? semi13() : t.font(),
+                   on ? t.text : t.color("text/strong", t.text), ui::AlignLeft | ui::AlignMiddle);
+        }
+    }
+    void mouse_move(const ui::MouseEvent& m) override {
+        const int h = at(m.y);
+        if (h != hover_) {
+            hover_ = h;
+            invalidate();
+        }
+    }
+    void mouse_leave() override {
+        hover_ = -1;
+        invalidate();
+    }
+    void mouse_down(const ui::MouseEvent& m) override {
+        const int i = at(m.y);
+        if (m.button == ui::MouseLeft && i >= 0 && on_open) on_open(i);
+    }
+
+public:
+    // SemiBold 13 and JetBrains Mono 11, as the design has them.
+    static const ui::Font& semi13() {
+        static ui::Font f;
+        static bool tried = false;
+        if (!tried) {
+            tried = true;
+            f.load_em(INSTANTOS_FONTS_DIR "Inter-SemiBold.ttf", 13.0f);
+        }
+        return f.valid() ? f : ui::theme().fontMedium();
+    }
+    static const ui::Font& mono11() {
+        static ui::Font f;
+        static bool tried = false;
+        if (!tried) {
+            tried = true;
+            f.load_em(INSTANTOS_FONTS_DIR "JetBrainsMono-Regular.ttf", 11.0f);
+        }
+        return f.valid() ? f : ui::theme().fontMono();
+    }
+
+private:
+    Item items_[kMax] = {};
+    int count_ = 0;
+    int selected_ = -1;
+    int hover_ = -1;
+};
+
+// List or Grid (Figma's segmented control).
+class ViewToggle : public ui::Control {
+public:
+    using Control::Control;
+    bool grid = false;
+    ui::Callback<void(bool)> on_change;
+
+protected:
+    int split() const { return 2 + ui::theme().fontMedium().width("List") + 24; }
+    void paint(ui::Canvas& c) override {
+        const ui::Theme& t = ui::theme();
+        c.fill_rounded({ 0, 0, bounds().width, bounds().height }, 8, t.subtle);
+        const ui::Rect list = { 2, 2, split() - 2, bounds().height - 4 };
+        const ui::Rect tiles = { split(), 2, bounds().width - split() - 2, bounds().height - 4 };
+        c.fill_rounded(grid ? tiles : list, 6, t.window);
+        c.text(list, "List", t.fontMedium(), grid ? t.color("text/strong", t.text) : t.text, ui::AlignCenter | ui::AlignMiddle);
+        c.text(tiles, "Grid", t.fontMedium(), grid ? t.text : t.color("text/strong", t.text), ui::AlignCenter | ui::AlignMiddle);
+    }
+    void mouse_up(const ui::MouseEvent& m) override {
+        if (m.button != ui::MouseLeft) return;
+        const bool want = m.x >= split();
+        if (want != grid) {
+            grid = want;
+            invalidate();
+            if (on_change) on_change(grid);
+        }
+    }
+};
+
+// Pictures as thumbnails, folders and other files as large icons (Figma
+// Apps 01 "Grid"): 146 x 126 items 12 apart, a 134 x 90 picture, the name
+// under it; the chosen one on the accent's soft colour with a 2 px ring.
+class GridView : public ui::Control {
+public:
+    using Control::Control;
+    static constexpr int kItemW = 146, kItemH = 126, kGap = 12, kPad = 16;
+    int count = 0;
+    int selected = -1;
+    // The window's listing: gEntries through its visible_ indices, in folder.
+    const std::uint32_t* visible = nullptr;
+    const char* folder = "/";
+    const BrowserEntry& entry(int i) const { return gEntries[visible[i]]; }
+    void path_of(int i, char* out, std::size_t size) const { entry_path(folder, entry(i), out, size); }
+    ui::Callback<void(int)> on_select;
+    ui::Callback<void(int)> on_activate;
+    const ui::Image* folderIcon = nullptr;
+    const ui::Image* fileIcon = nullptr;
+    const ui::Image* programIcon = nullptr;
+
+    void reset() {
+        scroll_ = 0;
+        for (Thumb& t : thumbs_) {
+            t.index = -1;
+            t.image.reset();
+        }
+        invalidate();
+    }
+    void ensure_visible(int i) {
+        if (i < 0) return;
+        const int cols = columns();
+        const int y = kPad + (i / cols) * (kItemH + kGap);
+        if (y < scroll_) scroll_ = y - kPad;
+        if (y + kItemH > scroll_ + bounds().height) scroll_ = y + kItemH + kPad - bounds().height;
+        if (scroll_ < 0) scroll_ = 0;
+        invalidate();
+    }
+
+protected:
+    struct Thumb {
+        int index = -1;
+        ui::Image image;
+        bool failed = false;
+    };
+    int columns() const {
+        const int c = (bounds().width - 2 * kPad + kGap) / (kItemW + kGap);
+        return c < 1 ? 1 : c;
+    }
+    ui::Rect item(int i) const {
+        const int cols = columns();
+        return { kPad + (i % cols) * (kItemW + kGap), kPad + (i / cols) * (kItemH + kGap) - scroll_, kItemW, kItemH };
+    }
+    int content_height() const { return kPad * 2 + ((count + columns() - 1) / columns()) * (kItemH + kGap); }
+    Thumb* thumb_for(int i) {
+        for (Thumb& t : thumbs_) {
+            if (t.index == i) return &t;
+        }
+        // The slot of an item furthest from this one.
+        Thumb* victim = &thumbs_[0];
+        int far = -1;
+        for (Thumb& t : thumbs_) {
+            const int d = t.index < 0 ? 1 << 30 : (t.index > i ? t.index - i : i - t.index);
+            if (d > far) {
+                far = d;
+                victim = &t;
+            }
+        }
+        victim->index = i;
+        victim->failed = false;
+        victim->image.reset();
+        char path[256];
+        path_of(i, path, sizeof(path));
+        if (victim->image.load(path) && victim->image.width() > 0) {
+            // Cover 134 x 90.
+            const int w = victim->image.width(), h = victim->image.height();
+            int tw = 134, th = 134 * h / w;
+            if (th < 90) {
+                th = 90;
+                tw = 90 * w / h;
+            }
+            victim->image.resize(tw, th);
+        } else {
+            victim->failed = true;
+        }
+        return victim;
+    }
+    void paint(ui::Canvas& c) override {
+        const ui::Theme& t = ui::theme();
+        c.fill({ 0, 0, bounds().width, bounds().height }, t.window);
+        for (int i = 0; i < count; ++i) {
+            const ui::Rect r = item(i);
+            if (r.bottom() < 0 || r.y > bounds().height) continue;
+            const BrowserEntry& e = entry(i);
+            const bool on = i == selected;
+            if (on) {
+                c.fill_rounded(r, 10, t.accentSoft);
+                c.frame(r, t.accent, 2, 10);
+            } else if (i == hover_) {
+                c.fill_rounded(r, 10, t.controlHover);
+            }
+            const ui::Rect pic = { r.x + 6, r.y + 6, 134, 90 };
+            bool drawn = false;
+            if (e.dir.type == std::FileType::Regular && is_image_name(e.dir.name)) {
+                Thumb* th = thumb_for(i);
+                if (th && !th->failed && th->image.valid()) {
+                    ui::Canvas clip = c.clipped(pic);
+                    clip.image(th->image, ui::Point { pic.x + (134 - th->image.width()) / 2, pic.y + (90 - th->image.height()) / 2 });
+                    // Rounded corners in the item's colour.
+                    const ui::Color around = on ? t.accentSoft : i == hover_ ? t.controlHover : t.window;
+                    for (int dy = 0; dy < 8; ++dy) {
+                        for (int dx = 0; dx < 8; ++dx) {
+                            const int xs[2] = { pic.x + dx, pic.right() - 1 - dx };
+                            const int ys[2] = { pic.y + dy, pic.bottom() - 1 - dy };
+                            for (int x : xs) {
+                                for (int y : ys) {
+                                    if (!ui::in_rounded_rect(pic, 8, x, y)) c.fill({ x, y, 1, 1 }, around);
+                                }
+                            }
+                        }
+                    }
+                    drawn = true;
+                }
+            }
+            if (!drawn) {
+                c.fill_rounded(pic, 8, t.subtle);
+                const ui::Image* icon = e.dir.type == std::FileType::Directory ? folderIcon : e.executable || e.bundle ? programIcon : fileIcon;
+                if (icon && icon->valid()) {
+                    c.image(*icon, ui::Point { pic.x + (pic.width - icon->width()) / 2, pic.y + (pic.height - icon->height()) / 2 });
+                }
+            }
+            c.text({ r.x + 8, r.y + 104 + (on ? 2 : 0), r.width - 16, 16 }, e.dir.name, t.fontSmallMedium(),
+                   on ? t.text : t.color("text/strong", t.text), ui::AlignCenter | ui::AlignMiddle);
+        }
+    }
+    int at(int x, int y) const {
+        for (int i = 0; i < count; ++i) {
+            if (item(i).contains(x, y)) return i;
+        }
+        return -1;
+    }
+    void mouse_move(const ui::MouseEvent& m) override {
+        const int h = at(m.x, m.y);
+        if (h != hover_) {
+            hover_ = h;
+            invalidate();
+        }
+    }
+    void mouse_leave() override {
+        hover_ = -1;
+        invalidate();
+    }
+    void mouse_down(const ui::MouseEvent& m) override {
+        if (m.button != ui::MouseLeft) return;
+        focus();
+        const int i = at(m.x, m.y);
+        if (i < 0) return;
+        if (i != selected) {
+            selected = i;
+            invalidate();
+            if (on_select) on_select(i);
+        }
+        if (m.clicks >= 2 && on_activate) on_activate(i);
+    }
+    bool wheel(int delta) override {
+        const int max = content_height() - bounds().height;
+        scroll_ -= delta * 48;
+        if (scroll_ > max) scroll_ = max;
+        if (scroll_ < 0) scroll_ = 0;
+        invalidate();
+        return true;
+    }
+    bool focusable() const override { return true; }
+    bool key_down(const ui::KeyEvent& key) override {
+        if (count == 0) return false;
+        const int cols = columns();
+        int to = selected < 0 ? 0 : selected;
+        switch (key.key) {
+        case std::KeyLeft: to -= 1; break;
+        case std::KeyRight: to += 1; break;
+        case std::KeyUp: to -= cols; break;
+        case std::KeyDown: to += cols; break;
+        case std::KeyHome: to = 0; break;
+        case std::KeyEnd: to = count - 1; break;
+        case std::KeyEnter:
+        case std::KeypadEnter:
+            if (selected >= 0 && on_activate) on_activate(selected);
+            return true;
+        default: return false;
+        }
+        if (to < 0) to = 0;
+        if (to >= count) to = count - 1;
+        if (to != selected) {
+            selected = to;
+            ensure_visible(to);
+            if (on_select) on_select(to);
+        }
+        return true;
+    }
+
+private:
+    Thumb thumbs_[24];
+    int scroll_ = 0;
+    int hover_ = -1;
+};
+
+// The preview pane (Figma Apps 01 "Preview pane"): the picture (or the
+// file's icon), its name and kind, Open / Share / more, the details card.
+class PreviewPane : public ui::Control {
+public:
+    explicit PreviewPane(ui::Window* window)
+        : ui::Control(window), open_(this, "Open"), share_(this, "Share"), more_(this, "") {
+        open_.set_style(ui::Button::Style::Primary);
+        more_.set_style(ui::Button::Style::Ghost);
+        share_.set_enabled(false);   // nothing to share with yet
+    }
+    ui::Button open_;
+    ui::Button share_;
+    ui::Button more_;
+
+    void show(const BrowserEntry* e, const char* path) {
+        has_ = e != nullptr;
+        picture_.reset();
+        rows_ = 0;
+        if (e) {
+            entry_ = *e;
+            copy_string(path_, sizeof(path_), path);
+            if (e->dir.type == std::FileType::Regular && is_image_name(e->dir.name) && picture_.load(path)) {
+                const int w = picture_.width(), h = picture_.height();
+                char dim[32] = {};
+                append_uint(dim, sizeof(dim), static_cast<std::uint64_t>(w));
+                append_text(dim, sizeof(dim), " \xC3\x97 ");
+                append_uint(dim, sizeof(dim), static_cast<std::uint64_t>(h));
+                add_row("Dimensions", dim);
+                int tw = 248, th = 248 * h / (w ? w : 1);
+                if (th < 166) {
+                    th = 166;
+                    tw = 166 * w / (h ? h : 1);
+                }
+                picture_.resize(tw, th);
+            }
+            char size[24] = {};
+            format_size(*e, size, sizeof(size));
+            if (e->dir.type != std::FileType::Directory) add_row("Size", size);
+            char when[32] = {};
+            format_modified(e->modified, when, sizeof(when));
+            if (when[0]) add_row("Modified", when);
+            add_row("Where", path);
+            // Size first, as the design lists them.
+            if (rows_ > 1 && std::strcmp(rowNames_[0], "Dimensions") == 0 && std::strcmp(rowNames_[1], "Size") == 0) {
+                char n[24], v[96];
+                copy_string(n, sizeof(n), rowNames_[0]);
+                copy_string(v, sizeof(v), rowValues_[0]);
+                copy_string(rowNames_[0], sizeof(n), rowNames_[1]);
+                copy_string(rowValues_[0], sizeof(v), rowValues_[1]);
+                copy_string(rowNames_[1], sizeof(n), n);
+                copy_string(rowValues_[1], sizeof(v), v);
+            }
+        }
+        open_.set_visible(has_);
+        share_.set_visible(has_);
+        more_.set_visible(has_);
+        layout();
+        invalidate();
+    }
+    const ui::Image* folderIcon = nullptr;
+    const ui::Image* fileIcon = nullptr;
+
+protected:
+    void add_row(const char* name, const char* value) {
+        if (rows_ >= 5) return;
+        copy_string(rowNames_[rows_], sizeof(rowNames_[0]), name);
+        copy_string(rowValues_[rows_], sizeof(rowValues_[0]), value);
+        ++rows_;
+    }
+    void layout() {
+        const ui::Theme& t = ui::theme();
+        open_.set_bounds({ 17, 248, t.fontMedium().width("Open") + 24, 28 });
+        const int sx = open_.bounds().right() + 8;
+        share_.set_bounds({ sx, 248, t.fontMedium().width("Share") + 48, 28 });
+        more_.set_bounds({ share_.bounds().right() + 8, 248, 28, 28 });
+    }
+    void resized() override { layout(); }
+    void paint(ui::Canvas& c) override {
+        const ui::Theme& t = ui::theme();
+        const int w = bounds().width;
+        c.fill({ 0, 0, w, bounds().height }, t.panel);
+        c.fill({ 0, 0, 1, bounds().height }, t.divider);
+        if (!has_) {
+            c.text({ 17, 16, w - 34, 20 }, "Nothing selected", t.font(), t.textDim);
+            return;
+        }
+        const ui::Rect pic = { 17, 16, w - 32, 166 };
+        if (picture_.valid()) {
+            ui::Canvas clip = c.clipped(pic);
+            clip.image(picture_, ui::Point { pic.x + (pic.width - picture_.width()) / 2, pic.y + (pic.height - picture_.height()) / 2 });
+        } else {
+            c.fill_rounded(pic, 8, t.subtle);
+            const ui::Image* icon = entry_.dir.type == std::FileType::Directory ? folderIcon : fileIcon;
+            if (icon && icon->valid()) c.image(*icon, ui::Point { pic.x + (pic.width - icon->width()) / 2, pic.y + (pic.height - icon->height()) / 2 });
+        }
+        c.text({ 17, 196, w - 34, 20 }, entry_.dir.name, SideNav::semi13(), t.text, ui::AlignLeft | ui::AlignMiddle);
+        c.text({ 17, 218, w - 34, 16 }, kind_label(entry_), t.fontSmall(), t.textDim, ui::AlignLeft | ui::AlignMiddle);
+        // The details card.
+        if (rows_ > 0) {
+            const ui::Rect card = { 17, 290, w - 33, rows_ * 33 + 1 };
+            c.fill_rounded(card, 12, t.window);
+            c.frame(card, t.border, 1, 12);
+            for (int i = 0; i < rows_; ++i) {
+                const int y = card.y + 1 + i * 33;
+                if (i) c.fill({ card.x + 1, y, card.width - 2, 1 }, t.divider);
+                c.text({ card.x + 13, y, 90, 32 }, rowNames_[i], t.fontSmall(), t.textDim, ui::AlignLeft | ui::AlignMiddle);
+                c.text({ card.x + 100, y, card.width - 113, 32 }, rowValues_[i], SideNav::mono11(), t.color("text/strong", t.text),
+                       ui::AlignRight | ui::AlignMiddle);
+            }
+        }
+    }
+
+private:
+    bool has_ = false;
+    BrowserEntry entry_ = {};
+    char path_[256] = {};
+    ui::Image picture_;
+    char rowNames_[5][24] = {};
+    char rowValues_[5][96] = {};
+    int rows_ = 0;
+};
+
 class FileBrowser : public ui::Window {
-    // Docked in this order: toolbar, its divider, the status line and its
-    // divider, the sidebar and its divider, then the list area.
+    // Docked in this order: the toolbar and its line, the sidebar and its
+    // line, the preview pane, then the content (Figma Apps 01).
     ui::Panel toolbar_{this};
     ui::Button back_{&toolbar_};
     ui::Button forward_{&toolbar_};
     ui::Button up_{&toolbar_};
     Breadcrumb crumbs_{&toolbar_};
-    ui::Button system_{&toolbar_};
+    ViewToggle view_{&toolbar_};
     ui::TextBox search_{&toolbar_};
     ui::Panel toolbarLine_{this};
-    ui::Panel statusBar_{this};
-    ui::Label status_{&statusBar_};
-    ui::Panel statusLine_{this};
-    ui::Panel sidebar_{this};
-    ui::Label placesLabel_{&sidebar_, "Places"};
-    ui::ListBox places_{&sidebar_};
-    ui::Label disksLabel_{&sidebar_, "Drives"};
-    ui::ListBox disks_{&sidebar_};
+    SideNav nav_{this};
     ui::Panel sidebarLine_{this};
+    PreviewPane preview_{this};
     ui::Panel content_{this};
     ColumnHeader header_{&content_};
     ui::ListBox list_{&content_};
+    GridView grid_{&content_};
+    ui::Label toast_{&content_};
+    ui::Menu* menu_ = nullptr;
+    int toastTimer_ = 0;
+    bool gridMode_ = false;
+    // What the folder is: a real folder, or Recent / Starred (a list of paths).
+    enum Listing { RealFolder, RecentFiles, StarredFiles };
+    Listing listing_ = RealFolder;
 
     char currentPath_[256] = "/";
     bool showSystem_ = false;   // the Unix directories at the root and in Places
@@ -485,10 +1037,11 @@ class FileBrowser : public ui::Window {
     char message_[160] = {};
     bool messageIsError_ = false;
 
-    ui::Image folderIcon_, programIcon_, fileIcon_;
+    ui::Image folderIcon_, programIcon_, fileIcon_, folderBig_, fileBig_, programBig_;
     ui::Image placeIcons_[kPlaceKinds], placeIconsSelected_[kPlaceKinds], diskIcon_, diskIconSelected_;
+    ui::Image recentIcon_, recentIconOn_, starIcon_, starIconOn_;
     ui::Image backIcon_, backIconOff_, forwardIcon_, forwardIconOff_, upIcon_, upIconOff_;
-    ui::Image searchIcon_, chevronIcon_, shownIcon_, hiddenIcon_, rootIcon_;
+    ui::Image searchIcon_, chevronIcon_, rootIcon_, houseIcon_, moreIcon_, shareIcon_;
     ui::Image bundleIcons_[kMaxBundleIcons];
     int bundleIconCount_ = 0;
 
@@ -497,89 +1050,87 @@ class FileBrowser : public ui::Window {
         const ui::Size size = client_size();
         load_icons();
 
-        toolbar_.set_bounds({ 0, 0, size.width, t.toolbarHeight }).set_dock(ui::Dock::Top);
-        const int navY = (t.toolbarHeight - kNavButton) / 2;
-        back_.set_icon(&backIcon_, &backIconOff_).set_flat(true).set_bounds({ 12, navY, kNavButton, kNavButton });
-        forward_.set_icon(&forwardIcon_, &forwardIconOff_).set_flat(true)
-            .set_bounds({ 12 + kNavButton + 4, navY, kNavButton, kNavButton });
-        up_.set_icon(&upIcon_, &upIconOff_).set_flat(true)
-            .set_bounds({ 12 + 2 * (kNavButton + 4), navY, kNavButton, kNavButton });
-        const int crumbsX = 12 + 3 * (kNavButton + 4) + 8;
+        // The toolbar (52, the chrome colour): back, forward, up, the path,
+        // List / Grid, search.
+        toolbar_.set_bounds({ 0, 0, size.width, 52 }).set_dock(ui::Dock::Top);
+        toolbar_.set_background(&ui::Theme::canvas);
+        back_.set_icon(&backIcon_, &backIconOff_).set_flat(true).set_bounds({ 12, 10, kNavButton, kNavButton });
+        forward_.set_icon(&forwardIcon_, &forwardIconOff_).set_flat(true).set_bounds({ 48, 10, kNavButton, kNavButton });
+        up_.set_icon(&upIcon_, &upIconOff_).set_flat(true).set_bounds({ 84, 10, kNavButton, kNavButton });
         crumbs_.chevron = &chevronIcon_;
         crumbs_.root = &rootIcon_;
-        crumbs_.set_bounds({ crumbsX, navY, size.width - crumbsX - kSearchWidth - kNavButton - 30, kNavButton })
+        crumbs_.house = &houseIcon_;
+        crumbs_.set_bounds({ 120, 10, size.width - 120 - 12 - 220 - 4 - 104 - 4, kNavButton })
             .set_anchor(ui::AnchorLeft | ui::AnchorTop | ui::AnchorRight);
-        system_.set_icon(&hiddenIcon_).set_flat(true)
-            .set_bounds({ size.width - kSearchWidth - kNavButton - 18, navY, kNavButton, kNavButton })
-            .set_anchor(ui::AnchorTop | ui::AnchorRight);
+        view_.set_bounds({ size.width - 12 - 220 - 4 - 104, 10, 104, 32 }).set_anchor(ui::AnchorTop | ui::AnchorRight);
         search_.set_icon(&searchIcon_).set_placeholder("Search")
-            .set_bounds({ size.width - kSearchWidth - 12, navY, kSearchWidth, kNavButton })
+            .set_bounds({ size.width - 12 - 220, 10, 220, 32 })
             .set_anchor(ui::AnchorTop | ui::AnchorRight);
         toolbarLine_.set_bounds({ 0, 0, size.width, 1 }).set_dock(ui::Dock::Top);
         toolbarLine_.set_background(&ui::Theme::divider);
 
-        statusBar_.set_bounds({ 0, 0, size.width, t.statusHeight - 1 }).set_dock(ui::Dock::Bottom);
-        status_.set_font(&t.fontSmall()).set_color(&ui::Theme::textDim)
-            .set_bounds({ 18, 0, size.width - 36, t.statusHeight - 1 })
-            .set_anchor(ui::AnchorLeft | ui::AnchorTop | ui::AnchorRight);
-        statusLine_.set_bounds({ 0, 0, size.width, 1 }).set_dock(ui::Dock::Bottom);
-        statusLine_.set_background(&ui::Theme::divider);
-
-        const int bodyHeight = size.height - t.toolbarHeight - t.statusHeight - 1;
-        sidebar_.set_bounds({ 0, 0, t.sidebarWidth, bodyHeight }).set_dock(ui::Dock::Left);
-        sidebar_.set_background(&ui::Theme::panel);
-        placesLabel_.set_font(&t.fontLabel()).set_color(&ui::Theme::textDim).set_bounds({ 16, 12, t.sidebarWidth - 32, 20 });
-        disksLabel_.set_font(&t.fontLabel()).set_color(&ui::Theme::textDim);
-        places_.set_sidebar(true);
-        disks_.set_sidebar(true);
+        const int bodyHeight = size.height - 53;
+        nav_.set_bounds({ 0, 0, 211, bodyHeight }).set_dock(ui::Dock::Left);
         sidebarLine_.set_bounds({ 0, 0, 1, bodyHeight }).set_dock(ui::Dock::Left);
         sidebarLine_.set_background(&ui::Theme::divider);
+        preview_.set_bounds({ 0, 0, 280, bodyHeight }).set_dock(ui::Dock::Right);
+        preview_.folderIcon = &folderBig_;
+        preview_.fileIcon = &fileBig_;
+        preview_.more_.set_icon(&moreIcon_);
+        preview_.share_.set_icon(&shareIcon_);
 
         content_.set_dock(ui::Dock::Fill);
+        content_.set_background(&ui::Theme::window);
         header_.set_bounds({ 0, 0, size.width, 33 }).set_dock(ui::Dock::Top);
         list_.set_dock(ui::Dock::Fill);
+        grid_.set_dock(ui::Dock::Fill);
+        grid_.visible = visible_;
+        grid_.folder = currentPath_;
+        grid_.folderIcon = &folderBig_;
+        grid_.fileIcon = &fileBig_;
+        grid_.programIcon = &programBig_;
+        toast_.set_font(&t.fontSmall()).set_color(&ui::Theme::textDim);
+        toast_.set_visible(false);
+        {
+            char key[64] = {};
+            user_key(key, sizeof(key), "files.view");
+            gridMode_ = is_get_int(key, 1) != 0;
+        }
+        view_.grid = gridMode_;
+        set_view(gridMode_);
 
         back_.on_click = [this] { go_back(); };
         forward_.on_click = [this] { go_forward(); };
         up_.on_click = [this] { open_parent(); };
-        system_.on_click = [this] {
-            toggle_system_folders();
-            list_.focus();   // a toolbar button does not keep the focus
+        view_.on_change = [this](bool grid) {
+            char key[64] = {};
+            user_key(key, sizeof(key), "files.view");
+            is_set_int(key, grid ? 1 : 0);
+            set_view(grid);
         };
         crumbs_.on_navigate = [this](const char* path) { navigate(path); };
         search_.on_change = [this](const char*) { apply_filter(nullptr); };
-        search_.on_enter = [this](const char*) { list_.focus(); };
+        search_.on_enter = [this](const char*) { focus_items(); };
         list_.row_text = [this](int row) -> const char* { return gEntries[visible_[row]].dir.name; };
         list_.draw_row = [this](ui::Canvas& canvas, int row, const ui::Rect& rect, bool selected) {
             draw_entry(canvas, row, rect, selected);
         };
         list_.on_activate = [this](int row) { open_entry(row); };
-        list_.on_select = [this](int) { show_status(); };
-        places_.row_text = [this](int row) -> const char* { return placeNames_[row]; };
-        places_.draw_row = [this](ui::Canvas& canvas, int row, const ui::Rect& rect, bool selected) {
-            draw_place(canvas, row, rect, selected);
+        list_.on_select = [this](int row) {
+            grid_.selected = row;
+            show_status();
         };
-        places_.on_activate = [this](int row) { open_place(row); };
-        places_.on_select = [this](int row) {
-            if (places_.focused()) {
-                open_place(row);
-            }
+        grid_.on_activate = [this](int row) { open_entry(row); };
+        grid_.on_select = [this](int row) {
+            list_.set_selected(row);
+            show_status();
         };
-        disks_.row_text = [this](int row) -> const char* { return diskNames_[row]; };
-        disks_.draw_row = [this](ui::Canvas& canvas, int row, const ui::Rect& rect, bool selected) {
-            draw_disk(canvas, row, rect, selected);
-        };
-        disks_.on_activate = [this](int row) { open_disk(row); };
-        disks_.on_select = [this](int row) {
-            if (disks_.focused()) {
-                open_disk(row);
-            }
-        };
+        nav_.on_open = [this](int i) { open_nav(i); };
+        preview_.open_.on_click = [this] { open_entry(selected_row()); };
+        preview_.more_.on_click = [this] { open_more(); };
 
         load_places();
-        load_disks();
         load_mounts();
-        layout_sidebar(bodyHeight);
         if (gStartFolder[0] != '\0') {
             // Asked for a folder (the start menu's "Open file location"):
             // there, with the file selected when one was named.
@@ -591,7 +1142,46 @@ class FileBrowser : public ui::Window {
             }
             load_directory();
         }
-        list_.focus();
+        focus_items();
+    }
+
+    // "user.NAME.KEY" for the account running Files (HOME's last part).
+    static void user_key(char* out, std::size_t size, const char* key) {
+        out[0] = '\0';
+        const char* home = home_dir();
+        if (home && std::strncmp(home, "/Users/", 7) == 0) {
+            append_text(out, size, "user.");
+            append_text(out, size, home + 7);
+            append_text(out, size, ".");
+        } else if (home && std::strncmp(home, "/home/", 6) == 0) {
+            append_text(out, size, "user.");
+            append_text(out, size, home + 6);
+            append_text(out, size, ".");
+        }
+        append_text(out, size, key);
+    }
+
+    void set_view(bool grid) {
+        gridMode_ = grid;
+        header_.set_visible(!grid);
+        list_.set_visible(!grid);
+        grid_.set_visible(grid);
+        focus_items();
+        invalidate();
+    }
+
+    void focus_items() {
+        if (gridMode_) grid_.focus();
+        else list_.focus();
+    }
+
+    int selected_row() const { return gridMode_ ? grid_.selected : list_.selected(); }
+
+    void on_timer(int id) override {
+        if (id == toastTimer_) {
+            toastTimer_ = 0;
+            toast_.set_visible(false);
+        }
     }
 
     void on_paint(ui::Canvas& canvas, const ui::Rect& dirty) override {
@@ -652,8 +1242,11 @@ class FileBrowser : public ui::Window {
         load_icon(folderIcon_, "folder", kIconSize, t.kindFolder);
         load_icon(programIcon_, "app", kIconSize, t.kindProgram);
         load_icon(fileIcon_, "file", kIconSize, t.kindFile);
-        // Sidebar icons: strong ink, the selected one in the deep accent.
-        static const char* const kPlaceIcons[kPlaceKinds] = { "home", "file", "download", "image", "headphones",
+        load_icon(folderBig_, "folder", 40, t.kindFolder);
+        load_icon(fileBig_, "file", 40, t.kindFile);
+        load_icon(programBig_, "app", 40, t.kindProgram);
+        // Sidebar icons: strong ink, the chosen one in the deep accent.
+        static const char* const kPlaceIcons[kPlaceKinds] = { "house", "file-text", "download", "image", "music",
                                                               "monitor", "folder", "hard-drive" };
         const ui::Color rest = t.color("text/strong", t.text);
         const ui::Color on = t.color("accent/soft-text", t.accent);
@@ -661,19 +1254,24 @@ class FileBrowser : public ui::Window {
             load_icon(placeIcons_[i], kPlaceIcons[i], kIconSize, rest);
             load_icon(placeIconsSelected_[i], kPlaceIcons[i], kIconSize, on);
         }
+        load_icon(recentIcon_, "clock", kIconSize, rest);
+        load_icon(recentIconOn_, "clock", kIconSize, on);
+        load_icon(starIcon_, "star", kIconSize, rest);
+        load_icon(starIconOn_, "star", kIconSize, on);
         load_icon(diskIcon_, "hard-drive", kIconSize, rest);
         load_icon(diskIconSelected_, "hard-drive", kIconSize, on);
-        load_icon(backIcon_, "back", kIconSize, t.text);
-        load_icon(backIconOff_, "back", kIconSize, t.textDisabled);
-        load_icon(forwardIcon_, "forward", kIconSize, t.text);
-        load_icon(forwardIconOff_, "forward", kIconSize, t.textDisabled);
-        load_icon(upIcon_, "up", kIconSize, t.text);
-        load_icon(upIconOff_, "up", kIconSize, t.textDisabled);
+        load_icon(backIcon_, "chevron-left", kIconSize, rest);
+        load_icon(backIconOff_, "chevron-left", kIconSize, t.textDisabled);
+        load_icon(forwardIcon_, "chevron-right", kIconSize, rest);
+        load_icon(forwardIconOff_, "chevron-right", kIconSize, t.textDisabled);
+        load_icon(upIcon_, "arrow-up", kIconSize, rest);
+        load_icon(upIconOff_, "arrow-up", kIconSize, t.textDisabled);
         load_icon(searchIcon_, "search", kIconSize, t.textDim);
-        load_icon(chevronIcon_, "chevron", kIconSize, t.textDim);
-        load_icon(rootIcon_, "hard-drive", kIconSize, t.textDim);
-        load_icon(shownIcon_, "eye", kIconSize, t.accent);
-        load_icon(hiddenIcon_, "eye-off", kIconSize, t.text);
+        load_icon(chevronIcon_, "chevron-right", 14, t.textDisabled);
+        load_icon(rootIcon_, "hard-drive", 14, t.textDim);
+        load_icon(houseIcon_, "house", 14, t.textDim);
+        load_icon(moreIcon_, "more-v", kIconSize, rest);
+        load_icon(shareIcon_, "share", kIconSize, t.textDim);
     }
 
     // Light/dark changed: the icons again, and the folder's (its bundles'
@@ -686,9 +1284,7 @@ class FileBrowser : public ui::Window {
     // Shows or hides the Unix directories at the root and in Places.
     void toggle_system_folders() {
         showSystem_ = !showSystem_;
-        system_.set_icon(showSystem_ ? &shownIcon_ : &hiddenIcon_);
         load_places();
-        layout_sidebar(sidebar_.bounds().height);
         load_directory(selected_name());
         set_message(showSystem_ ? "System folders shown (Ctrl+H hides them)" : "System folders hidden (Ctrl+H shows them)",
                     false);
@@ -736,26 +1332,6 @@ class FileBrowser : public ui::Window {
                     ui::AlignRight | ui::AlignMiddle);
     }
 
-    void draw_place(ui::Canvas& canvas, int row, const ui::Rect& rect, bool selected) {
-        const int kind = placeKinds_[row];
-        draw_side_row(canvas, rect, selected ? placeIconsSelected_[kind] : placeIcons_[kind], placeNames_[row], selected);
-    }
-
-    void draw_disk(ui::Canvas& canvas, int row, const ui::Rect& rect, bool selected) {
-        draw_side_row(canvas, rect, selected ? diskIconSelected_ : diskIcon_, diskNames_[row], selected);
-    }
-
-    static void draw_side_row(ui::Canvas& canvas, const ui::Rect& rect, const ui::Image& icon, const char* name,
-                              bool selected) {
-        const ui::Theme& t = ui::theme();
-        if (icon.valid()) {
-            canvas.image(icon, ui::Point { rect.x + 16, rect.y + (rect.height - icon.height()) / 2 });
-        }
-        canvas.text({ rect.x + 40, rect.y, rect.width - 48, rect.height }, name,
-                    selected ? t.fontMedium() : t.font(), selected ? t.text : t.color("text/strong", t.text),
-                    ui::AlignLeft | ui::AlignMiddle);
-    }
-
     // ---- places ----------------------------------------------------------------
 
     static const char* home_dir() {
@@ -778,13 +1354,22 @@ class FileBrowser : public ui::Window {
         ++placeCount_;
     }
 
+    enum NavId { NavFolder = 1, NavRecent = 2, NavStarred = 3 };
+
+    // The sidebar (Figma Apps 01): Places (Home, Recent, Starred, the usual
+    // folders that exist), Drives (System, the other disks), and with system
+    // folders shown, the Unix folders at the root.
     void load_places() {
-        placeCount_ = 0;
-        if (const char* home = home_dir()) {
-            add_place("Home", home, PlaceHome);
+        nav_.clear();
+        nav_.add_section("Places");
+        const char* home = home_dir();
+        if (home) nav_.add("Home", home, &placeIcons_[PlaceHome], &placeIconsSelected_[PlaceHome], NavFolder);
+        nav_.add("Recent", "", &recentIcon_, &recentIconOn_, NavRecent);
+        nav_.add("Starred", "", &starIcon_, &starIconOn_, NavStarred);
+        if (home) {
             static const struct { const char* name; int kind; } kUsual[] = {
-                { "Desktop", PlaceDesktop }, { "Documents", PlaceDocuments }, { "Downloads", PlaceDownloads },
-                { "Pictures", PlacePictures }, { "Music", PlaceMusic }, { "Videos", PlaceFolder },
+                { "Documents", PlaceDocuments }, { "Downloads", PlaceDownloads }, { "Pictures", PlacePictures },
+                { "Music", PlaceMusic }, { "Desktop", PlaceDesktop }, { "Videos", PlaceFolder },
             };
             for (const auto& usual : kUsual) {
                 char path[256] = {};
@@ -792,60 +1377,37 @@ class FileBrowser : public ui::Window {
                 append_text(path, sizeof(path), "/");
                 append_text(path, sizeof(path), usual.name);
                 if (is_directory(path)) {
-                    add_place(usual.name, path, usual.kind);
+                    nav_.add(usual.name, path, &placeIcons_[usual.kind], &placeIconsSelected_[usual.kind], NavFolder);
                 }
             }
         }
-        add_place("Root", "/", PlaceRoot);
+        nav_.add_section("Drives");
+        nav_.add("System", "/", &diskIcon_, &diskIconSelected_, NavFolder);
+        {
+            static std::DirEntry drives[16];
+            const std::uint64_t found = std::readdir(INSTANTOS_XTDRIVES_DIR, drives, 16);
+            for (std::uint64_t i = 0; found != fail && i < found; ++i) {
+                if (drives[i].name[0] == '.') continue;
+                char path[256] = INSTANTOS_XTDRIVES_DIR "/";
+                append_text(path, sizeof(path), drives[i].name);
+                if (SideNav::Item* it = nav_.add(drives[i].name, path, &diskIcon_, &diskIconSelected_, NavFolder)) {
+                    copy_string(it->badge, sizeof(it->badge), "Disk");
+                }
+            }
+        }
         if (showSystem_) {
-            // The folders at the root, by name.
-            const int first = placeCount_;
+            nav_.add_section("System folders");
             const std::uint64_t found = std::readdir("/", gDirScratch, kMaxEntries);
-            for (std::uint64_t i = 0; found != fail && i < found && placeCount_ < kMaxPlaces; ++i) {
+            for (std::uint64_t i = 0; found != fail && i < found; ++i) {
                 const std::DirEntry& dir = gDirScratch[i];
-                if (dir.type != std::FileType::Directory || dir.name[0] == '.') {
+                if (dir.type != std::FileType::Directory || dir.name[0] == '.' || !is_system_folder(dir.name)) {
                     continue;
                 }
                 char path[256] = "/";
                 append_text(path, sizeof(path), dir.name);
-                add_place(dir.name, path, PlaceFolder);
-            }
-            for (int i = first + 1; i < placeCount_; ++i) {
-                for (int j = i; j > first && compare_names(placeNames_[j], placeNames_[j - 1]) < 0; --j) {
-                    char name[64];
-                    char path[256];
-                    copy_string(name, sizeof(name), placeNames_[j]);
-                    copy_string(path, sizeof(path), placePaths_[j]);
-                    copy_string(placeNames_[j], sizeof(name), placeNames_[j - 1]);
-                    copy_string(placePaths_[j], sizeof(path), placePaths_[j - 1]);
-                    copy_string(placeNames_[j - 1], sizeof(name), name);
-                    copy_string(placePaths_[j - 1], sizeof(path), path);
-                }
+                nav_.add(dir.name, path, &placeIcons_[PlaceFolder], &placeIconsSelected_[PlaceFolder], NavFolder);
             }
         }
-        places_.set_count(placeCount_);
-    }
-
-    // The disks: one per mount under /XTDrives (the other partitions, read-only).
-    void load_disks() {
-        diskCount_ = 0;
-        const std::uint64_t found = std::readdir(INSTANTOS_XTDRIVES_DIR, gDirScratch, kMaxEntries);
-        for (std::uint64_t i = 0; found != fail && i < found && diskCount_ < kMaxDisks; ++i) {
-            const std::DirEntry& dir = gDirScratch[i];
-            if (dir.name[0] == '.') {
-                continue;
-            }
-            copy_string(diskNames_[diskCount_++], sizeof(diskNames_[0]), dir.name);
-        }
-        for (int i = 1; i < diskCount_; ++i) {
-            for (int j = i; j > 0 && compare_names(diskNames_[j], diskNames_[j - 1]) < 0; --j) {
-                char temp[64];
-                copy_string(temp, sizeof(temp), diskNames_[j]);
-                copy_string(diskNames_[j], sizeof(temp), diskNames_[j - 1]);
-                copy_string(diskNames_[j - 1], sizeof(temp), temp);
-            }
-        }
-        disks_.set_count(diskCount_);
     }
 
     // The mount points of /etc/mtab ("SOURCE DIR TYPE OPTS 0 0" lines) and
@@ -929,93 +1491,43 @@ class FileBrowser : public ui::Window {
         return ro;
     }
 
-    // Places sized to its rows, then the DISKS section taking the rest; or
-    // Places alone when there are no disks.
-    void layout_sidebar(int bodyHeight) {
-        const ui::Theme& t = ui::theme();
-        const int placesTop = 34;
-        const bool haveDisks = diskCount_ > 0;
-        disksLabel_.set_visible(haveDisks);
-        disks_.set_visible(haveDisks);
-        if (!haveDisks) {
-            places_.set_bounds({ 0, placesTop, t.sidebarWidth, bodyHeight - placesTop }).set_anchor(ui::AnchorAll);
-            return;
-        }
-        const int labelBlock = 16 + 24;   // the gap above DISKS, the label and its gap
-        const int disksWanted = diskCount_ * t.rowHeight + 2;
-        const int disksMin = (diskCount_ < 3 ? diskCount_ : 3) * t.rowHeight + 2;
-        const int placesWanted = placeCount_ * t.rowHeight + 2;
-        int placesHeight = bodyHeight - placesTop - labelBlock - (disksWanted < disksMin ? disksWanted : disksMin);
-        if (placesHeight > placesWanted) {
-            placesHeight = placesWanted;
-        }
-        if (placesHeight < 2 * t.rowHeight + 2) {
-            placesHeight = 2 * t.rowHeight + 2;
-        }
-        places_.set_bounds({ 0, placesTop, t.sidebarWidth, placesHeight })
-            .set_anchor(ui::AnchorLeft | ui::AnchorTop | ui::AnchorRight);
-        const int labelTop = placesTop + placesHeight + 16;
-        disksLabel_.set_bounds({ 16, labelTop, t.sidebarWidth - 32, 20 });
-        const int disksTop = labelTop + 24;
-        disks_.set_bounds({ 0, disksTop, t.sidebarWidth, bodyHeight - disksTop }).set_anchor(ui::AnchorAll);
-    }
-
-    // The place the current folder is in: the disk it is on, else its first
-    // component, or Root.
+    // The sidebar row for where we are: Recent or Starred, else the place
+    // whose folder holds this one most closely.
     void sync_place() {
-        for (int i = 0; i < diskCount_; ++i) {
-            char dir[96] = INSTANTOS_XTDRIVES_DIR "/";
-            append_text(dir, sizeof(dir), diskNames_[i]);
-            const std::size_t n = std::strlen(dir);
-            if (std::strncmp(currentPath_, dir, n) == 0 && (currentPath_[n] == '\0' || currentPath_[n] == '/')) {
-                places_.clear_selection();
-                disks_.set_selected(i);
-                return;
-            }
-        }
-        disks_.clear_selection();
-        // The place whose folder holds this one most closely (Root at the
-        // least).
         int match = -1;
         std::size_t best = 0;
-        for (int i = 0; i < placeCount_; ++i) {
-            const char* path = placePaths_[i];
-            const std::size_t n = std::strlen(path);
-            const bool root = n == 1 && path[0] == '/';
-            const bool holds = root || (std::strncmp(currentPath_, path, n) == 0 &&
+        for (int i = 0; i < nav_.count(); ++i) {
+            const SideNav::Item& it = nav_.item(i);
+            if (it.section) continue;
+            if (listing_ == RecentFiles || listing_ == StarredFiles) {
+                if (it.id == (listing_ == RecentFiles ? NavRecent : NavStarred)) match = i;
+                continue;
+            }
+            if (it.id != NavFolder) continue;
+            const std::size_t n = std::strlen(it.path);
+            const bool root = n == 1 && it.path[0] == '/';
+            const bool holds = root || (std::strncmp(currentPath_, it.path, n) == 0 &&
                                         (currentPath_[n] == '\0' || currentPath_[n] == '/'));
             if (holds && (match < 0 || n > best)) {
                 match = i;
                 best = n;
             }
         }
-        if (match >= 0) {
-            places_.set_selected(match);
-        } else {
-            places_.clear_selection();
-        }
+        nav_.set_selected(match);
     }
 
-    void open_place(int row) {
-        if (row < 0 || row >= placeCount_) {
-            return;
-        }
-        navigate(placePaths_[row]);
-    }
-
-    void open_disk(int row) {
-        if (row < 0 || row >= diskCount_) {
-            return;
-        }
-        char path[96] = INSTANTOS_XTDRIVES_DIR "/";
-        append_text(path, sizeof(path), diskNames_[row]);
-        navigate(path);
+    void open_nav(int i) {
+        if (i < 0 || i >= nav_.count()) return;
+        const SideNav::Item& it = nav_.item(i);
+        if (it.id == NavRecent) navigate(":recent");
+        else if (it.id == NavStarred) navigate(":starred");
+        else navigate(it.path);
     }
 
     // ---- folders ---------------------------------------------------------------
 
     const char* selected_name() const {
-        const int row = list_.selected();
+        const int row = gridMode_ ? grid_.selected : list_.selected();
         return row >= 0 && static_cast<std::uint32_t>(row) < visibleCount_ ? gEntries[visible_[row]].dir.name : nullptr;
     }
 
@@ -1087,7 +1599,10 @@ class FileBrowser : public ui::Window {
         if (select) {
             copy_string(keep, sizeof(keep), select);
         }
-        crumbs_.set_path(currentPath_);
+        listing_ = std::strcmp(currentPath_, ":recent") == 0 ? RecentFiles
+                   : std::strcmp(currentPath_, ":starred") == 0 ? StarredFiles : RealFolder;
+        crumbs_.set_path(currentPath_, home_dir());
+        grid_.reset();
         {
             // "Search Documents": the folder's own name ("Root" at /).
             const char* name = currentPath_;
@@ -1097,7 +1612,9 @@ class FileBrowser : public ui::Window {
                 }
             }
             char placeholder[80] = "Search ";
-            append_text(placeholder, sizeof(placeholder), path_is_root(currentPath_) ? "Root" : name);
+            append_text(placeholder, sizeof(placeholder),
+                        listing_ == RecentFiles ? "Recent" : listing_ == StarredFiles ? "Starred"
+                        : path_is_root(currentPath_) ? "System" : name);
             search_.set_placeholder(placeholder);
         }
         readOnly_ = current_read_only();
@@ -1106,6 +1623,16 @@ class FileBrowser : public ui::Window {
         bundleIconCount_ = 0;
         hiddenCount_ = 0;
         const bool atRoot = path_is_root(currentPath_);
+        if (listing_ != RealFolder) {
+            load_list(listing_ == RecentFiles ? "recent.files." : "files.starred.");
+            sort_entries(gEntries, count_);
+            apply_filter(keep);
+            back_.set_enabled(backCount_ > 0);
+            forward_.set_enabled(forwardCount_ > 0);
+            up_.set_enabled(false);
+            sync_place();
+            return;
+        }
         const std::uint64_t found = std::readdir(currentPath_, gDirScratch, kMaxEntries);
         for (std::uint64_t index = 0; found != fail && index < found && count_ < kMaxEntries; ++index) {
             const std::DirEntry& dir = gDirScratch[index];
@@ -1120,6 +1647,7 @@ class FileBrowser : public ui::Window {
             }
             BrowserEntry& entry = gEntries[count_++];
             entry.dir = dir;
+            entry.full[0] = '\0';
             entry.executable = dir.type == std::FileType::Regular && is_launchable_name(dir.name);
             entry.bundle = false;
             entry.icon = -1;
@@ -1154,6 +1682,47 @@ class FileBrowser : public ui::Window {
         sync_place();
     }
 
+    // Recent or Starred: the paths in the account's list (KEY0, KEY1 ...)
+    // that still exist.
+    void load_list(const char* prefix) {
+        char fullPrefix[96] = {};
+        user_key(fullPrefix, sizeof(fullPrefix), prefix);
+        static char lines[8192];
+        const int n = is_list(fullPrefix, lines, sizeof(lines));
+        for (const char* line = lines; n > 0 && *line && count_ < kMaxEntries;) {
+            const char* end = line;
+            while (*end && *end != '\n') ++end;
+            const char* eq = line;
+            while (eq < end && *eq != '=') ++eq;
+            if (eq + 1 < end && eq[1] == '/') {
+                char path[256] = {};
+                std::size_t m = static_cast<std::size_t>(end - eq - 1);
+                if (m >= sizeof(path)) m = sizeof(path) - 1;
+                std::memcpy(path, eq + 1, m);
+                std::Stat st = {};
+                bool dup = false;
+                for (std::uint32_t k = 0; k < count_; ++k) dup = dup || std::strcmp(gEntries[k].full, path) == 0;
+                if (!dup && std::stat(path, &st) != fail) {
+                    BrowserEntry& entry = gEntries[count_++];
+                    entry = {};
+                    const char* base = path;
+                    for (const char* c = path; *c; ++c) {
+                        if (*c == '/' && c[1]) base = c + 1;
+                    }
+                    copy_string(entry.dir.name, sizeof(entry.dir.name), base);
+                    const bool dir = (st.st_mode & 0170000) == 0040000;
+                    entry.dir.type = dir ? std::FileType::Directory : std::FileType::Regular;
+                    entry.executable = !dir && is_launchable_name(base);
+                    entry.size = dir ? 0 : st.st_size;
+                    entry.modified = st.st_mtime;
+                    entry.icon = -1;
+                    copy_string(entry.full, sizeof(entry.full), path);
+                }
+            }
+            line = *end ? end + 1 : end;
+        }
+    }
+
     // Shows the entries whose name contains the search text, selecting
     // `select`, or (null) what is selected now, when it is shown.
     void apply_filter(const char* select) {
@@ -1180,6 +1749,10 @@ class FileBrowser : public ui::Window {
         list_.set_selected(selected);
         list_.ensure_visible(selected);
         list_.invalidate();
+        grid_.count = static_cast<int>(visibleCount_);
+        grid_.selected = selected;
+        grid_.ensure_visible(selected);
+        grid_.invalidate();
         show_status();
     }
 
@@ -1189,39 +1762,153 @@ class FileBrowser : public ui::Window {
         show_status();
     }
 
-    // "36 items  ·  backgrounds selected", or the last message.
+    // A message shows a moment at the bottom of the files; the preview
+    // follows the selection.
     void show_status() {
-        const ui::Theme& t = ui::theme();
         if (message_[0] != '\0') {
-            status_.set_text(message_).set_color(messageIsError_ ? &ui::Theme::danger : &ui::Theme::textDim);
-            message_[0] = '\0';   // until the next change
+            toast_.set_text(message_).set_color(messageIsError_ ? &ui::Theme::danger : &ui::Theme::textDim);
+            const ui::Rect c = content_.bounds();
+            toast_.set_bounds({ 16, c.height - 28, c.width - 32, 20 });
+            toast_.set_visible(true);
+            toast_.bring_to_front();
+            if (toastTimer_) kill_timer(toastTimer_);
+            toastTimer_ = set_timer(4000, false);
+            message_[0] = '\0';
+        }
+        const int row = selected_row();
+        if (row >= 0 && static_cast<std::uint32_t>(row) < visibleCount_) {
+            const BrowserEntry& entry = gEntries[visible_[row]];
+            char path[256];
+            entry_path(currentPath_, entry, path, sizeof(path));
+            preview_.show(&entry, path);
+        } else {
+            preview_.show(nullptr, "");
+        }
+    }
+
+    // The ⋮ menu: star, copy the path, show where it is, move it to Trash.
+    void open_more() {
+        const int row = selected_row();
+        if (row < 0 || static_cast<std::uint32_t>(row) >= visibleCount_) return;
+        if (!menu_) menu_ = new ui::Menu(this);
+        const ui::Theme& t = ui::theme();
+        static ui::Image star, copy, folder, trash;
+        load_icon(star, "star", 16, t.text);
+        load_icon(copy, "copy", 16, t.text);
+        load_icon(folder, "folder", 16, t.text);
+        load_icon(trash, "trash", 16, t.danger);
+        const BrowserEntry& entry = gEntries[visible_[row]];
+        char path[256];
+        entry_path(currentPath_, entry, path, sizeof(path));
+        const bool starred = is_starred(path);
+        menu_->clear();
+        menu_->add(starred ? "Remove star" : "Star", &star);
+        menu_->add("Copy path", &copy);
+        menu_->add("Show in folder", &folder, false, listing_ != RealFolder);
+        menu_->add_separator();
+        menu_->add("Move to Trash", &trash, true);
+        static char chosen[256];
+        copy_string(chosen, sizeof(chosen), path);
+        menu_->on_choose = [this, starred](int i) {
+            if (i == 0) {
+                set_star(chosen, !starred);
+                if (listing_ == StarredFiles) load_directory();
+            } else if (i == 1) {
+                ic_set_text(chosen, std::strlen(chosen));
+                set_message("Path copied", false);
+            } else if (i == 2) {
+                char parent[256];
+                build_parent_path(chosen, parent, sizeof(parent));
+                const char* base = chosen;
+                for (const char* c = chosen; *c; ++c) {
+                    if (*c == '/' && c[1]) base = c + 1;
+                }
+                char keep[256];
+                copy_string(keep, sizeof(keep), base);
+                navigate(parent, keep);
+            } else if (i == 4) {
+                move_to_trash(chosen);
+            }
+        };
+        const ui::Rect b = preview_.more_.bounds();
+        const ui::Rect p = preview_.bounds();
+        menu_->open_at({ p.x + b.right(), p.y + b.bottom() + 4 }, true);
+    }
+
+    bool is_starred(const char* path) {
+        char prefix[96] = {};
+        user_key(prefix, sizeof(prefix), "files.starred.");
+        static char lines[8192];
+        const int n = is_list(prefix, lines, sizeof(lines));
+        for (const char* line = lines; n > 0 && *line;) {
+            const char* end = line;
+            while (*end && *end != '\n') ++end;
+            const char* eq = line;
+            while (eq < end && *eq != '=') ++eq;
+            const std::size_t m = static_cast<std::size_t>(end - eq - 1);
+            if (eq < end && std::strlen(path) == m && std::strncmp(eq + 1, path, m) == 0) return true;
+            line = *end ? end + 1 : end;
+        }
+        return false;
+    }
+
+    // Stars are the list files.starred (newest first): written again whole.
+    void set_star(const char* path, bool on) {
+        char prefix[96] = {};
+        user_key(prefix, sizeof(prefix), "files.starred.");
+        static char lines[8192];
+        const int n = is_list(prefix, lines, sizeof(lines));
+        static char keep[32][256];
+        int kept = 0;
+        for (const char* line = lines; n > 0 && *line && kept < 32;) {
+            const char* end = line;
+            while (*end && *end != '\n') ++end;
+            const char* eq = line;
+            while (eq < end && *eq != '=') ++eq;
+            if (eq < end) {
+                std::size_t m = static_cast<std::size_t>(end - eq - 1);
+                if (m >= sizeof(keep[0])) m = sizeof(keep[0]) - 1;
+                std::memcpy(keep[kept], eq + 1, m);
+                keep[kept][m] = '\0';
+                if (std::strcmp(keep[kept], path) != 0) ++kept;
+            }
+            line = *end ? end + 1 : end;
+        }
+        is_delete_prefix(prefix);
+        char base[96] = {};
+        user_key(base, sizeof(base), "files.starred");
+        for (int i = kept - 1; i >= 0; --i) is_push(base, keep[i], 32);
+        if (on) is_push(base, path, 32);
+        set_message(on ? "Starred" : "Star removed", false);
+    }
+
+    // Into ~/.local/share/Trash/files (as the desktop's Trash has it).
+    void move_to_trash(const char* path) {
+        const char* home = home_dir();
+        if (!home) {
+            set_message("There's no home folder for the Trash", true);
             return;
         }
-        char line[200] = {};
-        if (count_ == 0) {
-            append_text(line, sizeof(line), "Empty folder");
-        } else {
-            if (visibleCount_ != count_) {
-                append_uint(line, sizeof(line), visibleCount_);
-                append_text(line, sizeof(line), " of ");
-            }
-            append_uint(line, sizeof(line), count_);
-            append_text(line, sizeof(line), count_ == 1 ? " item" : " items");
-            if (const char* name = selected_name()) {
-                append_text(line, sizeof(line), " \xC2\xB7 ");
-                append_text(line, sizeof(line), name);
-                append_text(line, sizeof(line), " selected");
-            }
+        char trash[256] = {};
+        copy_string(trash, sizeof(trash), home);
+        const char* parts[] = { "/.local", "/share", "/Trash", "/files" };
+        for (const char* part : parts) {
+            append_text(trash, sizeof(trash), part);
+            std::mkdir(trash, 0700);
         }
-        if (readOnly_) {
-            append_text(line, sizeof(line), " \xC2\xB7 read-only");
+        const char* base = path;
+        for (const char* c = path; *c; ++c) {
+            if (*c == '/' && c[1]) base = c + 1;
         }
-        if (hiddenCount_ > 0) {
-            append_text(line, sizeof(line), " \xC2\xB7 ");
-            append_uint(line, sizeof(line), hiddenCount_);
-            append_text(line, sizeof(line), " hidden");
+        append_text(trash, sizeof(trash), "/");
+        append_text(trash, sizeof(trash), base);
+        if (_syscall_impl(static_cast<std::uint64_t>(std::Syscall::Rename), reinterpret_cast<std::uint64_t>(path),
+                          reinterpret_cast<std::uint64_t>(trash), 0) >= 0x8000000000000000ull) {
+            set_message("Couldn't move it to the Trash", true);
+            return;
         }
-        status_.set_text(line).set_color(&ui::Theme::textDim);
+        set_message("Moved to the Trash", false);
+        load_directory();
     }
 
     void open_entry(int row) {
@@ -1230,7 +1917,7 @@ class FileBrowser : public ui::Window {
         }
         const BrowserEntry& entry = gEntries[visible_[row]];
         char target[256];
-        build_child_path(currentPath_, entry.dir.name, target, sizeof(target));
+        entry_path(currentPath_, entry, target, sizeof(target));
 
         if (entry.bundle) {
             open_bundle(target, entry.dir.name);
@@ -1241,6 +1928,10 @@ class FileBrowser : public ui::Window {
             return;
         }
         if (!entry.executable) {
+            // Recent files remember it (the launcher lists them too).
+            char recentKey[96] = {};
+            user_key(recentKey, sizeof(recentKey), "recent.files");
+            is_push(recentKey, target, 20);
             // Other files open in Notepad (it refuses ones that are not text).
             static ui::AppManifest notepad;
             const char* program = ui::find_app("Notepad", notepad) ? notepad.launch : "/bin/notepad";
@@ -1315,5 +2006,5 @@ int main(int argc, char** argv) {
             copy_string(gStartSelect, sizeof(gStartSelect), slash + 1);
         }
     }
-    return ui::run<FileBrowser>({ .width = 820, .height = 540, .title = "Files" });
+    return ui::run<FileBrowser>({ .width = 1158, .height = 742, .title = "Files" });
 }
