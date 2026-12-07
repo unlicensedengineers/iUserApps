@@ -346,7 +346,7 @@ void SettingsApp::layout_shell() {
     columnWidth_ = viewWidth - 80 < 960 ? viewWidth - 80 : 960;
     if (columnWidth_ < 200) columnWidth_ = viewWidth - 16;
     columnX_ = (viewWidth - columnWidth_) / 2;
-    view_.set_bounds({ kNavWidth, kHeaderHeight, viewWidth, size.height - kHeaderHeight });
+    view_.set_bounds({ kNavWidth, header_height(), viewWidth, size.height - header_height() });
     update_header();
 }
 
@@ -372,6 +372,7 @@ void SettingsApp::update_header() {
     }
     title_.set_text(page_ ? page_->title : "");
     invalidate({ kNavWidth, 0, client_size().width - kNavWidth, kHeaderHeight });
+    view_.set_bounds({ kNavWidth, header_height(), client_size().width - kNavWidth, client_size().height - header_height() });
 }
 
 // Light/dark changed: the header's icons in the new colours, the page again.
@@ -819,5 +820,5 @@ int main(int argc, char** argv) {
         settings::copy(settings::gStartPage, sizeof(settings::gStartPage), argv[1]);
     }
     std::unlink("/tmp/settings.open");
-    return ui::run<settings::SettingsApp>({ .width = 1100, .height = 760, .title = "Settings" });
+    return ui::run<settings::SettingsApp>({ .width = 1158, .height = 742, .title = "Settings" });
 }

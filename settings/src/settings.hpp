@@ -45,6 +45,13 @@ bool write_file(const char* path, const char* text);
 // A line icon from /System/Assets/icons (or an absolute path: an app's) in
 // one colour, loaded once.
 const ui::Image* icon(const char* name, Color color, int size = 20);
+// The design's faces at its sizes (by em, as Figma sizes them).
+const ui::Font& semi13();      // Inter SemiBold 13
+const ui::Font& heading18();   // Inter SemiBold 18
+const ui::Font& mono11();      // JetBrains Mono 11
+const ui::Font& mono12();      // JetBrains Mono 12
+// The account's key for a setting the desktop reads: "user.NAME.KEY".
+void user_setting_key(char* out, std::size_t size, const char* key);
 
 // ---- widgets ----------------------------------------------------------------------
 

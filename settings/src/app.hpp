@@ -162,7 +162,9 @@ private:
 
     static constexpr int kMaxOwned = 320;
     static constexpr int kNavWidth = 256;
-    static constexpr int kHeaderHeight = 92;
+    static constexpr int kHeaderHeight = 92;   // with a back button or breadcrumb
+    static constexpr int kHeaderPlain = 68;    // a top page (Figma 01: the title 24 down, the page 76)
+    int header_height() const { return (page_ && page_->parent) || historyCount_ > 0 ? kHeaderHeight : kHeaderPlain; }
 
     // ---- shell ----
     ui::Font titleFont_;        // the page title (SemiBold 24)

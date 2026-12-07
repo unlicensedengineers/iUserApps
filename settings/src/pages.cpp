@@ -404,6 +404,283 @@ void SettingsApp::page_tick() {
 
 // ---- Home ----------------------------------------------------------------------------
 
+namespace {
+struct ThemeChoice;
+ThemeChoice read_theme_choice();
+bool save_theme_choice(const ThemeChoice& choice);
+bool theme_is_dark();
+void set_theme_dark(bool dark);
+
+// Home (Figma "Screens · Settings", 01 Home): the device, four status tiles
+// and Appearance, drawn as the frame draws them.
+class HomeView : public ui::Control {
+public:
+    HomeView(ui::Control* parent, SettingsApp* app) : ui::Control(parent), app_(app) {}
+    static constexpr int kHeight = 102 + 20 + 106 + 12 + 112 + 20 + 28 + 241;
+
+protected:
+    enum Part { None = -1, Rename, Properties, CleanUp, Volume, ThemeLight, ThemeDark, ThemeAuto, NightLight };
+    SettingsApp* app_;
+    int hover_ = None;
+    bool dragging_ = false;
+
+    int width() const { return bounds().width; }
+    int half() const { return (width() - 12) / 2; }
+    Rect device() const { return { 0, 0, width(), 102 }; }
+    Rect tile(int i) const { return { (i % 2) * (half() + 12), 122 + (i / 2) * (106 + 12), half(), i < 2 ? 106 : 112 }; }
+    Rect rename_button() const { return { width() - 17 - 99, 35, 99, 32 }; }
+    Rect link_rect(int i, const char* label) const {
+        const Rect r = tile(i);
+        const int w = ui::theme().fontMedium().width(label) + 20;
+        return i == 0 ? Rect { r.right() - 17 - w, r.y + 61, w, 28 } : Rect { r.right() - 17 - w, r.y + 19, w, 28 };
+    }
+    Rect track() const { const Rect r = tile(1); return { r.x + 17, r.y + 73, r.width - 68, 4 }; }
+    Rect appearance() const { return { 0, 400, width(), 241 }; }
+    Rect choice(int i) const {
+        const Rect a = appearance();
+        const int w = (a.width - 34 - 2 * 14) / 3;
+        return { a.x + 17 + i * (w + 14), a.y + 17, w, 147 };
+    }
+    Rect night_toggle() const { const Rect a = appearance(); return { a.right() - 17 - 36, a.bottom() - 40, 36, 20 }; }
+
+    int part_at(int x, int y) const {
+        if (rename_button().contains(x, y)) return Rename;
+        if (link_rect(0, "Properties").contains(x, y)) return Properties;
+        if (link_rect(2, "Clean up").contains(x, y)) return CleanUp;
+        const Rect tr = track();
+        if (app_->sound_.ok && Rect { tr.x - 8, tr.y - 10, tr.width + 16, 24 }.contains(x, y)) return Volume;
+        for (int i = 0; i < 3; ++i) {
+            if (choice(i).contains(x, y)) return ThemeLight + i;
+        }
+        const Rect a = appearance();
+        if (Rect { a.x, a.bottom() - 60, a.width, 60 }.contains(x, y)) return NightLight;
+        return None;
+    }
+
+    void set_volume_at(int x) {
+        const Rect tr = track();
+        int v = (x - tr.x) * 100 / tr.width;
+        v = v < 0 ? 0 : v > 100 ? 100 : v;
+        ia_reply reply = {};
+        if (ia_master(static_cast<std::uint32_t>(v), IA_KEEP, &reply) == IA_OK) app_->sound_.reply = reply;
+        invalidate();
+    }
+
+    bool night_light() const {
+        char key[96] = {};
+        user_setting_key(key, sizeof(key), "display.night-light");
+        return is_get_int(key, 0) != 0;
+    }
+
+    void mouse_move(const ui::MouseEvent& m) override {
+        if (dragging_) {
+            set_volume_at(m.x);
+            return;
+        }
+        const int p = part_at(m.x, m.y);
+        if (p != hover_) {
+            hover_ = p;
+            invalidate();
+        }
+    }
+    void mouse_up(const ui::MouseEvent&) override { dragging_ = false; }
+    void mouse_down(const ui::MouseEvent& m) override {
+        if (m.button != ui::MouseLeft) return;
+        switch (part_at(m.x, m.y)) {
+        case Rename: app_->navigate("about"); break;
+        case Properties: app_->navigate("ethernet"); break;
+        case CleanUp: app_->navigate("storage"); break;
+        case Volume:
+            dragging_ = true;
+            set_volume_at(m.x);
+            break;
+        case ThemeLight: set_theme_dark(false); break;
+        case ThemeDark: set_theme_dark(true); break;
+        case ThemeAuto: break;   // the schedule is not there yet
+        case NightLight: {
+            char key[96] = {};
+            user_setting_key(key, sizeof(key), "display.night-light");
+            is_set_int(key, night_light() ? 0 : 1);
+            invalidate();
+            break;
+        }
+        default: break;
+        }
+    }
+
+    void chip(ui::Canvas& c, int right, int y, const char* iconName, const char* text, Color fill, Color ink) {
+        const ui::Theme& t = ui::theme();
+        const int w = 6 + 14 + 4 + t.fontSmallMedium().width(text) + 8;
+        const Rect r = { right - w, y, w, 22 };
+        c.fill_rounded(r, 4, fill);
+        if (const ui::Image* i = icon(iconName, ink, 14)) c.image(*i, ui::Point { r.x + 6, r.y + 4 });
+        c.text({ r.x + 24, r.y + 3, w - 26, 16 }, text, t.fontSmallMedium(), ink);
+    }
+    void head(ui::Canvas& c, const Rect& r, const char* iconName, Color tileFill, Color glyph, const char* name) {
+        const ui::Theme& t = ui::theme();
+        c.fill_rounded(r, 12, t.window);
+        c.frame(r, t.border, 1, 12);
+        c.fill_rounded({ r.x + 17, r.y + 17, 32, 32 }, 8, tileFill);
+        if (const ui::Image* i = icon(iconName, glyph, 16)) c.image(*i, ui::Point { r.x + 25, r.y + 25 });
+        c.text({ r.x + 61, r.y + 23, r.width - 61 - 140, 20 }, name, semi13(), t.text);
+    }
+    void link(ui::Canvas& c, const Rect& r, const char* label, bool hover) {
+        const ui::Theme& t = ui::theme();
+        const Color ink = t.color("accent/soft-text", t.accent);
+        if (hover) c.fill_rounded(r, 8, t.subtle);
+        c.text({ r.x, r.y + 6, r.width - 20, 16 }, label, t.fontMedium(), ink);
+        if (const ui::Image* i = icon("chevron-right", ink, 14)) c.image(*i, ui::Point { r.right() - 14, r.y + 7 });
+    }
+
+    void paint(ui::Canvas& c) override {
+        const ui::Theme& t = ui::theme();
+        const Color strong = t.color("text/strong", t.text);
+        // The device: a little picture of the desktop, its name, what it is,
+        // the system's version; Rename.
+        const Rect d = device();
+        c.fill_rounded(d, 12, t.window);
+        c.frame(d, t.border, 1, 12);
+        const Rect pic = { 17, 17, 112, 68 };
+        c.fill_rounded(pic, 8, t.color("wallpaper/base", t.canvas));
+        const Rect win = { pic.x + 7, pic.y + 7, 65, 38 };
+        c.fill_rounded(win, 4, t.window);
+        c.frame(win, t.border, 1, 4);
+        c.fill({ win.x + 1, win.y + 1, win.width - 2, 5 }, t.color("bg/chrome", t.canvas));
+        c.fill_rounded({ win.x + 8, win.y + 12, 39, 4 }, 2, t.textDisabled);
+        c.fill_rounded({ win.x + 8, win.y + 27, 14, 6 }, 2, t.accent);
+        c.fill({ pic.x, pic.bottom() - 8, pic.width, 8 }, t.color("bg/chrome", t.canvas));
+        c.fill({ pic.x, pic.bottom() - 8, pic.width, 1 }, t.border);
+        char name[64] = {};
+        if (is_get("device.name", name, sizeof(name)) <= 0 || !name[0]) copy(name, sizeof(name), "zandex");
+        c.text({ 145, 19, width() - 145 - 140, 24 }, name, heading18(), t.text, ui::AlignLeft | ui::AlignMiddle, -0.27f);
+        std::SysStatsInfo stats = {};
+        std::sys_stats(&stats);
+        char detail[160] = {};
+        copy(detail, sizeof(detail), stats.cpuName[0] ? stats.cpuName : "Processor");
+        // The processor's name without the padding some put in it.
+        for (std::size_t n = std::strlen(detail); n > 0 && detail[n - 1] == ' '; --n) detail[n - 1] = '\0';
+        append(detail, sizeof(detail), " \xC2\xB7 ");
+        append_bytes(detail, sizeof(detail), stats.memTotalBytes);
+        append(detail, sizeof(detail), " memory");
+        c.text({ 145, 47, width() - 145 - 140, 16 }, detail, t.fontSmall(), strong);
+        c.text({ 145, 67, width() - 145 - 140, 16 }, "Zandex 1.0", mono11(), t.textDim);
+        const Rect rb = rename_button();
+        c.fill_rounded(rb, t.radius, hover_ == Rename ? t.controlHover : t.subtle);
+        c.frame(rb, t.border, 1, t.radius);
+        if (const ui::Image* i = icon("pencil", t.text, 16)) c.image(*i, ui::Point { rb.x + 13, rb.y + 8 });
+        c.text({ rb.x + 35, rb.y + 8, 60, 16 }, "Rename", t.fontMedium(), t.text);
+
+        // The network: green while connected, its address, Properties.
+        const SettingsApp::SoundInfo& snd = app_->sound_;
+        const std::NetConfig& net = app_->net_;
+        const bool connected = app_->netOk_ && net.linkUp && (net.flags & std::NetConfigUp);
+        Rect r = tile(0);
+        head(c, r, "network", connected ? t.successSoft : t.subtle, connected ? t.success : strong, "Ethernet");
+        if (connected) chip(c, r.right() - 17, r.y + 22, "circle-check", "Connected", t.successSoft, t.success);
+        else chip(c, r.right() - 17, r.y + 22, "alert", app_->netOk_ ? "Not connected" : "No adapter", t.warningSoft, t.warning);
+        if (connected) {
+            c.text({ r.x + 17, r.y + 67, 30, 16 }, "IPv4", t.fontSmall(), t.textDim);
+            char ip[32] = {};
+            append_ip(ip, sizeof(ip), net.address);
+            c.text({ r.x + 49, r.y + 67, 160, 16 }, ip, mono12(), strong);
+        }
+        link(c, link_rect(0, "Properties"), "Properties", hover_ == Properties);
+        // Sound: the output, what plays, the volume.
+        r = tile(1);
+        char label[96] = "Sound";
+        if (snd.ok) {
+            copy(label, sizeof(label), "Speakers \xC2\xB7 ");
+            append(label, sizeof(label), snd.label);
+        }
+        head(c, r, "volume", t.subtle, strong, label);
+        char playing[48] = {};
+        if (snd.ok && snd.reply.streams) {
+            append_u64(playing, sizeof(playing), snd.reply.streams);
+            append(playing, sizeof(playing), snd.reply.streams == 1 ? " app playing" : " apps playing");
+        } else {
+            copy(playing, sizeof(playing), snd.ok ? "Nothing playing" : "No sound output");
+        }
+        c.text({ r.right() - 17 - 140, r.y + 25, 140, 16 }, playing, t.fontSmall(), t.textDim, ui::AlignRight | ui::AlignMiddle);
+        const Rect tr = track();
+        const int v = snd.ok ? static_cast<int>(snd.reply.master_volume) : 0;
+        c.fill_rounded(tr, 2, t.border);
+        if (snd.ok) {
+            const int filled = tr.width * v / 100;
+            if (filled > 0) c.fill_rounded({ tr.x, tr.y, filled, 4 }, 2, t.accent);
+            c.fill_circle({ tr.x + filled, tr.y + 2 }, 8, t.accent);
+            c.fill_circle({ tr.x + filled, tr.y + 2 }, 4, t.accentText);
+        }
+        char pct[8] = {};
+        append_u64(pct, sizeof(pct), static_cast<std::uint64_t>(v));
+        append(pct, sizeof(pct), "%");
+        c.text({ r.right() - 17 - 40, r.y + 67, 40, 16 }, snd.ok ? pct : "\xE2\x80\x94", mono12(), strong, ui::AlignRight | ui::AlignMiddle);
+        // Storage: a meter and what is free.
+        r = tile(2);
+        head(c, r, "hard-drive", t.subtle, strong, "Storage");
+        link(c, link_rect(2, "Clean up"), "Clean up", hover_ == CleanUp);
+        const Rect meter = { r.x + 17, r.y + 61, r.width - 34, 6 };
+        c.fill_rounded(meter, 3, t.subtle);
+        FsStats fs = {};
+        if (fs_stats("/", &fs) && fs.totalBlocks) {
+            const int used = static_cast<int>((fs.totalBlocks - fs.freeBlocks) * static_cast<std::uint64_t>(meter.width) / fs.totalBlocks);
+            if (used > 0) c.fill_rounded({ meter.x, meter.y, used, 6 }, 3, t.accent);
+            char freeText[32] = {}, totalText[32] = {};
+            append_bytes(freeText, sizeof(freeText), fs.freeBlocks * fs.blockSize);
+            append_bytes(totalText, sizeof(totalText), fs.totalBlocks * fs.blockSize);
+            int x = r.x + 17;
+            c.text({ x, r.y + 79, 120, 16 }, freeText, mono12(), strong);
+            x += mono12().width(freeText) + 6;
+            c.text({ x, r.y + 79, 60, 16 }, "free of", t.fontSmall(), t.textDim);
+            x += t.fontSmall().width("free of") + 6;
+            c.text({ x, r.y + 79, 120, 16 }, totalText, mono12(), strong);
+        } else {
+            c.text({ r.x + 17, r.y + 79, r.width - 34, 16 }, "The live image: nothing is on a disk", t.fontSmall(), t.textDim);
+        }
+        // The system's version (there are no updates to offer yet).
+        r = tile(3);
+        head(c, r, "refresh", t.accentSoft, t.color("accent/soft-text", t.accent), "Zandex 1.0");
+        c.text({ r.x + 17, r.y + 67, r.width - 34, 16 }, "Updates come with the installer for now.", t.fontSmall(), strong);
+
+        // Appearance: Light, Dark, Match sunset; Night light.
+        c.text({ 0, 372, 300, 20 }, "Appearance", t.fontTitle(), t.text, ui::AlignLeft | ui::AlignMiddle, -0.07f);
+        const Rect a = appearance();
+        c.fill_rounded(a, 12, t.window);
+        c.frame(a, t.border, 1, 12);
+        const bool dark = theme_is_dark();
+        static const char* const kNames[3] = { "Light", "Dark", "Match sunset" };
+        for (int i = 0; i < 3; ++i) {
+            const Rect ch = choice(i);
+            const bool on = (i == 0 && !dark) || (i == 1 && dark);
+            c.fill_rounded(ch, 10, on ? t.selection : t.window);
+            c.frame(ch, on ? t.accent : t.border, on ? 2 : 1, 10);
+            const Rect pv = { ch.x + 9, ch.y + 9, ch.width - 18, 90 };
+            const Color lightBg = ui::rgb(0xdde3ec), darkBg = ui::rgb(0x0b0f17);
+            c.fill_rounded(pv, 6, i == 1 ? darkBg : lightBg);
+            if (i == 2) c.fill({ pv.x + pv.width / 2, pv.y, pv.width - pv.width / 2, pv.height }, darkBg);
+            const Rect w = { pv.x + 12, pv.y + 12, pv.width * 2 / 3, 46 };
+            c.fill_rounded(w, 4, i == 1 ? ui::rgb(0x141a25) : ui::rgb(0xffffff));
+            c.fill_rounded({ w.x + 10, w.y + 10, w.width / 2, 4 }, 2, ui::rgb(0xa7aebb));
+            c.fill_rounded({ w.x + 10, w.y + 26, 32, 8 }, 2, t.accent);
+            // The radio and the name.
+            const ui::Point dot = { ch.x + 18, ch.y + ch.height - 20 };
+            c.fill_circle(dot, 9, on ? t.accent : t.borderControl);
+            c.fill_circle(dot, on ? 4 : 8, on ? t.accentText : t.window);
+            c.text({ ch.x + 36, ch.y + ch.height - 30, ch.width - 44, 20 }, kNames[i], t.font(), i == 2 ? t.textDim : t.text);
+        }
+        c.fill({ a.x + 1, a.bottom() - 60, a.width - 2, 1 }, t.divider);
+        if (const ui::Image* i = icon("moon", strong, 16)) c.image(*i, ui::Point { a.x + 17, a.bottom() - 38 });
+        c.text({ a.x + 45, a.bottom() - 48, 300, 20 }, "Night light", t.font(), t.text);
+        c.text({ a.x + 45, a.bottom() - 28, 300, 16 }, "Warmer colours on the screen", t.fontSmall(), t.textDim);
+        const bool nl = night_light();
+        const Rect tg = night_toggle();
+        c.text({ tg.x - 34, tg.y + 2, 26, 16 }, nl ? "On" : "Off", t.fontSmallMedium(), strong, ui::AlignRight | ui::AlignMiddle);
+        c.fill_rounded(tg, 10, nl ? t.accent : t.subtle);
+        if (!nl) c.frame(tg, t.borderControl, 1, 10);
+        c.fill_circle({ nl ? tg.right() - 10 : tg.x + 10, tg.y + 10 }, 7, nl ? t.accentText : strong);
+    }
+};
+}  // namespace
+
 void SettingsApp::build_home() {
     const ui::Theme& t = ui::theme();
     read_sound();
@@ -418,123 +695,9 @@ void SettingsApp::build_home() {
         banner("You're running from the live image. Changes last until you restart.", "info", t.infoSoft, t.infoSoft,
                t.info);
     }
-    // The device.
-    std::SysStatsInfo stats = {};
-    std::sys_stats(&stats);
-    std::FBInfo fb = {};
-    std::fb_info(&fb);
-    char detail[160] = {};
-    copy(detail, sizeof(detail), stats.cpuName[0] ? stats.cpuName : "Processor");
-    append(detail, sizeof(detail), " \xC2\xB7 ");
-    append_bytes(detail, sizeof(detail), stats.memTotalBytes);
-    append(detail, sizeof(detail), " \xC2\xB7 ");
-    append_u64(detail, sizeof(detail), fb.width);
-    append(detail, sizeof(detail), " \xC3\x97 ");
-    append_u64(detail, sizeof(detail), fb.height);
-    StatusCard* device = status("monitor", t.accentSoft, t.accent, "Zandex", detail, 96);
-    ui::Button* about = own(new ui::Button(device, "About"));
-    about->set_bounds({ columnWidth_ - 20 - 96, 32, 96, 32 });
-    about->on_click = [this] { navigate("about"); };
-    device->set_text_right(columnWidth_ - 128);
-
-    // Four cards, two by two.
-    const int gap = 12;
-    const int w = (columnWidth_ - gap) / 2;
-    const int h = 116;
-    const int top = y_;
-    auto card_at = [&](int i, const char* iconName, Color tile, Color glyph, const char* headline, const char* text) {
-        StatusCard* card = own(new StatusCard(content()));
-        card->set_icon(iconName, tile, glyph).set_headline(headline).set_detail(text);
-        card->set_headline_font(&t.fontTitle()).set_align_top(true);
-        card->set_bounds({ columnX_ + (i % 2) * (w + gap), top + (i / 2) * (h + gap), w, h });
-        return card;
-    };
-    // Network.
-    char net[96] = {};
-    const bool connected = netOk_ && net_.linkUp && (net_.flags & std::NetConfigUp);
-    if (!netOk_) {
-        copy(net, sizeof(net), "No network adapter found");
-    } else if (!net_.linkUp) {
-        copy(net, sizeof(net), "Not connected: cable unplugged");
-    } else if (!(net_.flags & std::NetConfigUp)) {
-        copy(net, sizeof(net), "Getting an address\xE2\x80\xA6");
-    } else {
-        copy(net, sizeof(net), "Connected \xC2\xB7 ");
-        append_ip(net, sizeof(net), net_.address);
-    }
-    StatusCard* network = card_at(0, "network", connected ? t.successSoft : t.subtle, connected ? t.success : t.textDim,
-                                  "Ethernet", net);
-    ui::Button* properties = own(new ui::Button(network, "Properties"));
-    properties->set_style(ui::Button::Style::Ghost);
-    properties->set_bounds({ 76, 70, 100, 30 });
-    properties->on_click = [this] { navigate("ethernet"); };
-    // Sound.
-    char playing[64] = {};
-    if (sound_.ok) {
-        if (sound_.reply.streams) {
-            append_u64(playing, sizeof(playing), sound_.reply.streams);
-            append(playing, sizeof(playing), sound_.reply.streams == 1 ? " stream playing" : " streams playing");
-        } else {
-            copy(playing, sizeof(playing), sound_.reply.master_mute ? "Muted" : "Nothing playing");
-        }
-    } else {
-        copy(playing, sizeof(playing), "No sound output found");
-    }
-    StatusCard* soundCard = card_at(1, "volume-2", t.accentSoft, t.accent, sound_.ok ? sound_.label : "Sound", playing);
-    if (sound_.ok) {
-        volume_ = own(new ui::Slider(soundCard));
-        volume_->set_range(0, 100).set_value(static_cast<int>(sound_.reply.master_volume));
-        volume_->set_bounds({ 76, 70, w - 76 - 70, 30 });
-        volumeText_ = own(new ui::Label(soundCard));
-        volumeText_->set_font(&t.fontMedium());
-        volumeText_->set_align(ui::AlignRight | ui::AlignMiddle);
-        volumeText_->set_bounds({ w - 64, 70, 44, 30 });
-        char pct[8] = {};
-        append_u64(pct, sizeof(pct), sound_.reply.master_volume);
-        append(pct, sizeof(pct), "%");
-        volumeText_->set_text(pct);
-        volume_->on_change = [this](int v) {
-            set_volume(v, v > 0 && sound_.reply.master_mute ? 0 : -1);
-            char text[8] = {};
-            append_u64(text, sizeof(text), static_cast<std::uint64_t>(v));
-            append(text, sizeof(text), "%");
-            if (volumeText_) volumeText_->set_text(text);
-        };
-        volume_->on_release = [this](int) { stamp_ = page_stamp(); };
-    } else {
-        ui::Button* go = own(new ui::Button(soundCard, "Sound settings"));
-        go->set_style(ui::Button::Style::Ghost);
-        go->set_bounds({ 76, 70, 130, 30 });
-        go->on_click = [this] { navigate("sound"); };
-    }
-    // Storage.
-    FsStats fs = {};
-    if (fs_stats("/", &fs)) {
-        char free[96] = {};
-        append_bytes(free, sizeof(free), fs.freeBlocks * fs.blockSize);
-        append(free, sizeof(free), " free of ");
-        append_bytes(free, sizeof(free), fs.totalBlocks * fs.blockSize);
-        StatusCard* storage = card_at(2, "hard-drive", t.accentSoft, t.accent, "Storage", free);
-        storage->set_bar(static_cast<int>((fs.totalBlocks - fs.freeBlocks) * 1000 / fs.totalBlocks));
-    } else {
-        StatusCard* storage = card_at(2, "hard-drive", t.subtle, t.textDim, "Storage", "The live image: nothing is on a disk");
-        ui::Button* go = own(new ui::Button(storage, "Disks"));
-        go->set_style(ui::Button::Style::Ghost);
-        go->set_bounds({ 76, 70, 80, 30 });
-        go->on_click = [this] { navigate("storage"); };
-    }
-    // Date & time.
-    const Civil c = civil(unix_ns());
-    char clock[16];
-    time_text(clock, sizeof(clock), c, false);
-    char date[64];
-    date_text(date, sizeof(date), c);
-    StatusCard* time = card_at(3, "clock", t.accentSoft, t.accent, clock, date);
-    ui::Button* go = own(new ui::Button(time, "Date & time"));
-    go->set_style(ui::Button::Style::Ghost);
-    go->set_bounds({ 76, 70, 110, 30 });
-    go->on_click = [this] { navigate("datetime"); };
-    y_ = top + 2 * h + gap + 16;
+    HomeView* home = own(new HomeView(content(), this));
+    home->set_bounds({ columnX_, y_, columnWidth_, HomeView::kHeight });
+    y_ += HomeView::kHeight + 16;
 }
 
 // ---- category pages and "not available" ------------------------------------------------
@@ -1568,6 +1731,15 @@ bool save_theme_choice(const ThemeChoice& choice) {
     return write_file(theme_mode_path(path, sizeof(path)), text);
 }
 
+}  // namespace
+
+namespace {
+bool theme_is_dark() { return read_theme_choice().dark; }
+void set_theme_dark(bool dark) {
+    ThemeChoice choice = read_theme_choice();
+    choice.dark = dark;
+    save_theme_choice(choice);
+}
 }  // namespace
 
 void SettingsApp::build_colors() {

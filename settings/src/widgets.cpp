@@ -3,6 +3,7 @@
 #include "settings.hpp"
 
 #include <fcntl.h>
+#include <instantos/accounts.h>
 #include <instantos/paths.h>
 
 namespace settings {
@@ -439,6 +440,54 @@ void Swatches::mouse_move(const ui::MouseEvent& mouse) {
 
 void Swatches::mouse_up(const ui::MouseEvent& mouse) {
     if (mouse.button == ui::MouseLeft) choose(at(mouse.x, mouse.y));
+}
+
+}  // namespace settings
+
+namespace settings {
+
+namespace {
+const ui::Font& em_font(ui::Font& font, bool& tried, const char* file, float size, const ui::Font& fallback) {
+    if (!tried) {
+        tried = true;
+        char path[160] = INSTANTOS_FONTS_DIR;
+        append(path, sizeof(path), file);
+        font.load_em(path, size);
+    }
+    return font.valid() ? font : fallback;
+}
+}  // namespace
+
+const ui::Font& semi13() {
+    static ui::Font f;
+    static bool tried = false;
+    return em_font(f, tried, "Inter-SemiBold.ttf", 13.0f, ui::theme().fontTitle());
+}
+const ui::Font& heading18() {
+    static ui::Font f;
+    static bool tried = false;
+    return em_font(f, tried, "Inter-SemiBold.ttf", 18.0f, ui::theme().fontHeading());
+}
+const ui::Font& mono11() {
+    static ui::Font f;
+    static bool tried = false;
+    return em_font(f, tried, "JetBrainsMono-Regular.ttf", 11.0f, ui::theme().fontMono());
+}
+const ui::Font& mono12() {
+    static ui::Font f;
+    static bool tried = false;
+    return em_font(f, tried, "JetBrainsMono-Regular.ttf", 12.0f, ui::theme().fontMono());
+}
+
+void user_setting_key(char* out, std::size_t size, const char* key) {
+    out[0] = '\0';
+    ac_account me = {};
+    if (ac_me(&me) == 0 && me.uid != 0) {
+        append(out, size, "user.");
+        append(out, size, me.name);
+        append(out, size, ".");
+    }
+    append(out, size, key);
 }
 
 }  // namespace settings

@@ -101,6 +101,11 @@ void overlays_update(bool* dirty) {
     const std::int32_t seq = is_sequence();
     if (seq == gSeenSeq) return;
     gSeenSeq = seq;
+    // Night light and brightness as Settings or Quick settings left them.
+    const bool nightBefore = gNightLight;
+    const int brightnessBefore = gBrightness;
+    load_display_settings();
+    if (gNightLight != nightBefore || gBrightness != brightnessBefore) *dirty = true;
     char k[128];
     key(k, sizeof(k), "ids.0");
     char id[24] = {};
