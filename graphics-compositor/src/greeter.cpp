@@ -487,6 +487,58 @@ void finish_onboarding() {
     go(Step::Ready);
 }
 
+// The installer asked for the account already (Install Zandex, step 3) and
+// left it in /config/first-account: name=, display=, password=, auto= lines.
+// It becomes an administrator, root gets the same password (off the sign-in
+// screen), and the file goes, so the password is on the disk only until the
+// first start. True when the account was made.
+bool take_installer_account() {
+    constexpr const char* kPath = "/config/first-account";
+    const std::FileHandle file = std::open(kPath, O_RDONLY);
+    if (file == fail) return false;
+    char text[512] = {};
+    const std::uint64_t got = std::read(file, text, sizeof(text) - 1);
+    std::close(file);
+    std::unlink(kPath);
+    if (got == fail || got == 0) return false;
+    char name[32] = {}, display[64] = {}, password[128] = {};
+    bool autoLogin = false;
+    for (char* line = text; *line;) {
+        char* end = line;
+        while (*end && *end != '\n') ++end;
+        const bool last = *end == '\0';
+        *end = '\0';
+        if (std::strncmp(line, "name=", 5) == 0) copy(name, sizeof(name), line + 5);
+        else if (std::strncmp(line, "display=", 8) == 0) copy(display, sizeof(display), line + 8);
+        else if (std::strncmp(line, "password=", 9) == 0) copy(password, sizeof(password), line + 9);
+        else if (std::strncmp(line, "auto=", 5) == 0) autoLogin = line[5] == '1';
+        if (last) break;
+        line = end + 1;
+    }
+    bool ok = name[0] >= 'a' && name[0] <= 'z';
+    for (const char* c = name; *c; ++c) {
+        ok = ok && ((*c >= 'a' && *c <= 'z') || (*c >= '0' && *c <= '9') || *c == '-' || *c == '_');
+    }
+    if (!ok || std::strcmp(name, "root") == 0 || !display[0] || !password[0]) {
+        write_str("[greeter] the installer's account is not usable: first start asks\n");
+        std::memset(password, 0, sizeof(password));
+        std::memset(text, 0, sizeof(text));
+        return false;
+    }
+    const int uid = ac_add(name, display, password, AC_ADMIN | (autoLogin ? AC_AUTO_LOGIN : 0u));
+    if (uid >= 0 && ac_set_password(0, "", password) == 0) ac_set_flags(0, AC_HIDDEN, AC_HIDDEN);
+    std::memset(password, 0, sizeof(password));
+    std::memset(text, 0, sizeof(text));
+    if (uid < 0) {
+        write_str("[greeter] the installer's account could not be made: first start asks\n");
+        return false;
+    }
+    write_str("[greeter] made the installer's account ");
+    write_str(name);
+    write_str("\n");
+    return true;
+}
+
 void power_action(int what) {
     gPowerOpen = false;
     std::reboot(what == 0 ? std::RebootMode::Restart : std::RebootMode::PowerOff);
@@ -1281,6 +1333,10 @@ void greeter_start(bool enabled, std::uint32_t width, std::uint32_t height) {
         write_str(" (set by the test)\n");
         sign_in(account);
         return;
+    }
+    if ((st.flags & AC_NEEDS_SETUP) && take_installer_account()) {
+        read_users();
+        ac_status(&st);
     }
     if (st.flags & AC_NEEDS_SETUP) {
         write_str("[greeter] first start: make an account\n");

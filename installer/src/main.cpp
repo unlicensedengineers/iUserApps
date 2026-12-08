@@ -1,16 +1,17 @@
-// Install InstantOS (/Apps/Installer): the window the live system opens to
-// put InstantOS on the PC (the Figma section "08 · Installer" on the page
-// "Sign-in & accounts": 08a-08g). Five steps down the left: Get started,
-// Type of install (update an installed InstantOS or a clean install), Where
-// to install (any partition but the EFI system partition, Microsoft reserved,
-// the one in use and those too small; another system's is named in red and
-// its sheet says what goes), Install (instant-install's steps with a
-// progress bar) and Finish (restart). The work is /bin/instant-install's:
-// this window runs it with --progress and follows its "@" lines
-// (@step N TOTAL what, @files DONE TOTAL BYTES, @fail why, @done), keeping
-// the rest as the details.
+// Install Zandex (/Apps/Installer): the window the live system opens to put
+// Zandex on the PC (Figma "Screens · Setup & sign-in", 02-06). Full screen:
+// the theme's wallpaper and a 960 x 620 card on it, the steps down the left
+// (Language, Disk, Account, Install, Done) and the step's page on the right.
+//
+// The work is /bin/instant-install's: this window runs it with --progress and
+// follows its "@" lines (@step N TOTAL what, @files DONE TOTAL BYTES, @fail
+// why, @done), keeping the rest as the details. What Zandex can't do yet is
+// shown, greyed and said so: other languages and keyboard layouts, erasing a
+// whole disk, encryption. The account is asked for here and handed to the
+// new system (instant-install --account), whose first start makes it.
 #include <cstdint.hpp>
 #include <cstring.hpp>
+#include <fcntl.h>
 #include <instantos/accounts.h>
 #include <instantos/paths.h>
 #include <syscall.hpp>
@@ -18,7 +19,9 @@
 #include <ui/controls.hpp>
 #include <ui/dialogs.hpp>
 #include <ui/graphics.hpp>
+#include <ui/shadow.hpp>
 #include <ui/theme.hpp>
+#include <ui/wallpaper.hpp>
 #include <ui/window.hpp>
 
 namespace installer {
@@ -28,6 +31,7 @@ using ui::Rect;
 
 constexpr std::uint64_t fail = static_cast<std::uint64_t>(-1);
 constexpr const char* kInstaller = "/bin/instant-install";
+constexpr const char* kAccountFile = "/tmp/zandex-first-account";
 
 // ---- text ------------------------------------------------------------------
 
@@ -58,7 +62,7 @@ void append_u64(char* out, std::size_t size, std::uint64_t value) {
     append(out, size, text);
 }
 
-// "12.4 GB", "750 MB" (decimal units, as Windows' installer shows them).
+// "300 GB", "64 GB", "750 MB", "9.4 GB" (decimal units, as disks are sold).
 void append_bytes(char* out, std::size_t size, std::uint64_t bytes) {
     const char* unit = "MB";
     std::uint64_t scale = 1000000ULL;
@@ -68,7 +72,7 @@ void append_bytes(char* out, std::size_t size, std::uint64_t bytes) {
     }
     const std::uint64_t tenths = (bytes * 10 + scale / 2) / scale;
     append_u64(out, size, tenths / 10);
-    if (tenths < 1000) {
+    if (tenths < 100 && tenths % 10) {
         append(out, size, ".");
         append_u64(out, size, tenths % 10);
     }
@@ -90,39 +94,26 @@ long parse_long(const char*& p) {
     return value;
 }
 
-// Draws `text` wrapped to rect's width from its top; returns the height used.
-int draw_wrapped(ui::Canvas* canvas, const Rect& rect, const char* text, const ui::Font& font, Color color,
-                 int lineHeight) {
-    int y = 0;
-    const char* p = text;
-    while (*p) {
-        // The longest run of whole words that fits.
-        const char* end = p;
-        const char* lastBreak = nullptr;
-        while (*end && *end != '\n') {
-            const char* next = end;
-            while (*next && *next != ' ' && *next != '\n') ++next;
-            if (font.width(p, static_cast<std::size_t>(next - p)) > rect.width && lastBreak) break;
-            lastBreak = next;
-            end = next;
-            if (*end == ' ') ++end;
-        }
-        const char* lineEnd = lastBreak ? lastBreak : end;
-        if (canvas) {
-            char line[256];
-            std::size_t n = static_cast<std::size_t>(lineEnd - p);
-            if (n >= sizeof(line)) n = sizeof(line) - 1;
-            for (std::size_t i = 0; i < n; ++i) line[i] = p[i];
-            line[n] = 0;
-            canvas->text(rect.x, rect.y + y + font.ascent() + (lineHeight - font.line_height()) / 2, line, font, color);
-        }
-        y += lineHeight;
-        p = lineEnd;
-        while (*p == ' ') ++p;
-        if (*p == '\n') ++p;
+char lower(char c) { return c >= 'A' && c <= 'Z' ? static_cast<char>(c - 'A' + 'a') : c; }
+
+// Whether `text` contains `needle`, ignoring case.
+bool contains(const char* text, const char* needle) {
+    if (!needle[0]) return true;
+    for (; *text; ++text) {
+        std::size_t i = 0;
+        while (needle[i] && text[i] && lower(text[i]) == lower(needle[i])) ++i;
+        if (!needle[i]) return true;
     }
-    return y;
+    return false;
 }
+
+std::uint64_t sys(std::Syscall number, std::uint64_t a = 0, std::uint64_t b = 0, std::uint64_t c = 0) {
+    return _syscall_impl(static_cast<std::uint64_t>(number), a, b, c);
+}
+
+bool sys_failed(std::uint64_t result) { return result >= static_cast<std::uint64_t>(-4095); }
+
+std::uint64_t now_ns() { return sys(std::Syscall::GetUnixTimeNs); }
 
 // ---- icons -----------------------------------------------------------------
 
@@ -133,18 +124,15 @@ struct CachedIcon {
     ui::Image image;
     bool loaded;
 };
-CachedIcon gIcons[48];
+CachedIcon gIcons[64];
 int gIconCount = 0;
 
-const ui::Image* icon(const char* name, Color color, int size = 16) {
+const ui::Image* icon(const char* name, Color color, int size) {
     for (int i = 0; i < gIconCount; ++i) {
         CachedIcon& c = gIcons[i];
-        if (c.size == size && c.color.r == color.r && c.color.g == color.g && c.color.b == color.b &&
-            std::strcmp(c.name, name) == 0) {
-            return c.loaded ? &c.image : nullptr;
-        }
+        if (c.size == size && c.color == color && std::strcmp(c.name, name) == 0) return c.loaded ? &c.image : nullptr;
     }
-    if (gIconCount >= 48) return nullptr;
+    if (gIconCount >= 64) return nullptr;
     CachedIcon& c = gIcons[gIconCount++];
     copy(c.name, sizeof(c.name), name);
     c.color = color;
@@ -161,6 +149,38 @@ void draw_icon(ui::Canvas& canvas, const char* name, int x, int y, int size, Col
     if (const ui::Image* image = icon(name, color, size)) canvas.image(*image, ui::Point{ x, y });
 }
 
+// A ring of `thickness`: the part from `start` (degrees, 0 = up, clockwise)
+// over `span` in `color`, the rest in `track`. The "running" mark.
+void draw_ring(ui::Canvas& canvas, int cx, int cy, int r, int thickness, int start, int span, Color color, Color track) {
+    // The angle of (dx, dy) in degrees, 0 at the top, clockwise, to 5 degrees.
+    auto angle = [](int dx, int dy) {
+        const int ax = dx < 0 ? -dx : dx, ay = dy < 0 ? -dy : dy;
+        const int lo = ax < ay ? ax : ay, hi = ax < ay ? ay : ax;
+        int a = 0;
+        if (hi) {
+            static const int kTan[10] = { 0, 9, 18, 27, 36, 47, 58, 70, 84, 100 };   // tan(5k degrees) x 100
+            const int ratio = lo * 100 / hi;
+            while (a < 9 && kTan[a + 1] <= ratio) ++a;
+            a *= 5;
+        }
+        const int base = ax > ay ? 90 - a : a;   // from the vertical axis
+        if (dx >= 0 && dy < 0) return base;
+        if (dx >= 0) return 180 - base;
+        if (dy >= 0) return 180 + base;
+        return 360 - base;
+    };
+    const int outer = r * r, inner = (r - thickness) * (r - thickness);
+    for (int y = -r; y <= r; ++y) {
+        for (int x = -r; x <= r; ++x) {
+            const int d = x * x + y * y;
+            if (d > outer || d < inner) continue;
+            int a = angle(x, y) - start;
+            while (a < 0) a += 360;
+            canvas.blend_pixel(cx + x, cy + y, a <= span ? color : track, 255);
+        }
+    }
+}
+
 // ---- partitions --------------------------------------------------------------
 
 // GPT type GUIDs as GPT stores them.
@@ -171,21 +191,21 @@ constexpr std::uint8_t kWinRecovery[16] = {0xA4, 0xBB, 0x94, 0xDE, 0xD1, 0x06, 0
 
 enum class Kind : std::uint8_t {
     Choosable,   // can be installed onto
-    Locked,      // never: the EFI system partition, Microsoft reserved
-    Unusable,    // not now: in use, too small, not an installed InstantOS (update)
+    Locked,      // never: the EFI system partition, Microsoft reserved (not listed)
+    Unusable,    // not now: in use, too small
 };
 
 struct Part {
     std::PartitionRecord rec;
     std::PartitionDetails det;
     char dev[16];          // disk1p2
-    char name[64];         // what people call it: the label, the GPT name
+    char name[64];         // the label, the GPT name
     char fs[16];           // NTFS, ext4, FAT32 ...
-    char owner[24];        // Windows, Linux, InstantOS, Boot menu ...
-    char reason[24];       // a chip: Too small, In use, Not installed
+    char owner[24];        // Windows, Linux, Zandex, Boot menu ...
+    char reason[24];       // a chip: Too small, In use
     Kind kind;
-    bool instantos;        // InstantOS's (its type)
-    bool installed;        // an installed InstantOS (its ext4, labelled so)
+    bool ours;             // Zandex's GPT type already (instant-install needs --erase-other otherwise)
+    bool installed;        // an installed Zandex (its ext4, its type)
     bool another;          // another system's (Windows, Linux)
     std::uint64_t used;    // bytes in use, when known (mounted read-only)
 };
@@ -209,13 +229,7 @@ struct FsStats {
     std::uint32_t reserved;
 };
 
-std::uint64_t sys(std::Syscall number, std::uint64_t a = 0, std::uint64_t b = 0, std::uint64_t c = 0) {
-    return _syscall_impl(static_cast<std::uint64_t>(number), a, b, c);
-}
-
-bool sys_failed(std::uint64_t result) { return result >= static_cast<std::uint64_t>(-4095); }
-
-int read_partitions(Part* parts, int capacity, std::uint64_t need, bool updating) {
+int read_partitions(Part* parts, int capacity, std::uint64_t need) {
     static std::PartitionRecord records[64];
     const std::uint64_t n = sys(std::Syscall::PartitionList, reinterpret_cast<std::uint64_t>(records), 64);
     if (sys_failed(n)) return 0;
@@ -237,29 +251,23 @@ int read_partitions(Part* parts, int capacity, std::uint64_t need, bool updating
                                  : std::strcmp(fs, "luks") == 0      ? "LUKS"
                                  : std::strcmp(fs, "btrfs") == 0     ? "Btrfs"
                                  : std::strcmp(fs, "swap") == 0      ? "swap"
-                                                                     : "\xE2\x80\x94");
-        p.instantos = (p.rec.flags & std::PartitionInstantOS) != 0;
-        p.installed = p.instantos && std::strcmp(fs, "ext4") == 0;
+                                                                     : "");
+        const bool ours = (p.rec.flags & std::PartitionInstantOS) != 0;
+        p.ours = ours;
+        p.installed = ours && std::strcmp(fs, "ext4") == 0;
         const bool esp = (p.rec.flags & std::PartitionEsp) != 0;
         const bool reserved = same_guid(p.rec.typeGuid, kMsReserved);
         if (p.det.label[0]) copy(p.name, sizeof(p.name), p.det.label);
-        else if (p.installed || p.instantos) copy(p.name, sizeof(p.name), "Zandex");
-        else if (esp) copy(p.name, sizeof(p.name), "EFI system partition");
-        else if (reserved) copy(p.name, sizeof(p.name), "Microsoft reserved");
         else if (p.rec.name[0] && std::strcmp(p.rec.name, "Basic data partition") != 0) copy(p.name, sizeof(p.name), p.rec.name);
-        else {
-            copy(p.name, sizeof(p.name), "Partition ");
-            append_u64(p.name, sizeof(p.name), p.rec.index);
-        }
         if (esp) copy(p.owner, sizeof(p.owner), "Boot menu");
         else if (reserved || same_guid(p.rec.typeGuid, kWinRecovery)) copy(p.owner, sizeof(p.owner), "Windows");
-        else if (p.instantos) copy(p.owner, sizeof(p.owner), "Zandex");
+        else if (ours) copy(p.owner, sizeof(p.owner), "Zandex");
         else if (std::strcmp(fs, "ntfs") == 0 || std::strcmp(fs, "bitlocker") == 0) copy(p.owner, sizeof(p.owner), "Windows");
         else if (std::strcmp(fs, "ext4") == 0 || std::strcmp(fs, "btrfs") == 0 || std::strcmp(fs, "luks") == 0 ||
                  std::strcmp(fs, "swap") == 0) copy(p.owner, sizeof(p.owner), "Linux");
         else if (std::strcmp(fs, "fat32") == 0) copy(p.owner, sizeof(p.owner), "Files");
-        else copy(p.owner, sizeof(p.owner), "Unknown");
-        p.another = !p.instantos && (std::strcmp(p.owner, "Windows") == 0 || std::strcmp(p.owner, "Linux") == 0);
+        else copy(p.owner, sizeof(p.owner), "Empty");
+        p.another = !ours && (std::strcmp(p.owner, "Windows") == 0 || std::strcmp(p.owner, "Linux") == 0);
         if (p.det.mountPath[0] && (p.rec.flags & std::PartitionReadOnlyMount)) {
             FsStats st = {};
             if (!sys_failed(sys(std::Syscall::Statfs, reinterpret_cast<std::uint64_t>(p.det.mountPath), 0,
@@ -273,9 +281,7 @@ int read_partitions(Part* parts, int capacity, std::uint64_t need, bool updating
         } else if (p.rec.flags & std::PartitionMounted) {
             p.kind = Kind::Unusable;
             copy(p.reason, sizeof(p.reason), "In use");
-        } else if (updating && !p.installed) {
-            p.kind = Kind::Unusable;
-        } else if (!updating && need && p.rec.lengthByte < need) {
+        } else if (need && p.rec.lengthByte < need && !p.installed) {
             p.kind = Kind::Unusable;
             copy(p.reason, sizeof(p.reason), "Too small");
         }
@@ -283,631 +289,65 @@ int read_partitions(Part* parts, int capacity, std::uint64_t need, bool updating
     return count;
 }
 
-// ---- controls ---------------------------------------------------------------
+// "Disk 1 · Partition 3 · 64 GB" (people count disks from 1).
+void part_title(const Part& p, char* out, std::size_t size) {
+    copy(out, size, "Disk ");
+    append_u64(out, size, p.rec.disk + 1);
+    append(out, size, " \xC2\xB7 Partition ");
+    append_u64(out, size, p.rec.index);
+    append(out, size, " \xC2\xB7 ");
+    append_bytes(out, size, p.rec.lengthByte);
+}
 
-// Text that wraps.
-class Paragraph : public ui::Control {
-public:
-    using ui::Control::Control;
-    Paragraph& set(const char* text, const ui::Font* font, ui::ThemeColor color, int lineHeight) {
-        copy(text_, sizeof(text_), text);
-        font_ = font;
-        color_ = color;
-        lineHeight_ = lineHeight;
-        invalidate();
-        return *this;
+// "NTFS · Windows · 48 GB used", "Zandex is installed here", "No file system".
+void part_detail(const Part& p, char* out, std::size_t size) {
+    out[0] = 0;
+    if (p.installed) {
+        copy(out, size, "Zandex is installed here");
+        return;
     }
-    int height_for(int width) const {
-        return draw_wrapped(nullptr, { 0, 0, width, 0 }, text_, *font_, ui::theme().*color_, lineHeight_);
+    if (p.fs[0]) {
+        append(out, size, p.fs);
+        append(out, size, " \xC2\xB7 ");
     }
+    append(out, size, std::strcmp(p.owner, "Empty") == 0 ? "No file system" : p.owner);
+    if (p.name[0] && std::strcmp(p.name, p.owner) != 0) {
+        append(out, size, " \xC2\xB7 \xE2\x80\x9C");
+        append(out, size, p.name);
+        append(out, size, "\xE2\x80\x9D");
+    }
+    if (p.used) {
+        append(out, size, " \xC2\xB7 ");
+        append_bytes(out, size, p.used);
+        append(out, size, " used");
+    }
+}
 
-protected:
-    void paint(ui::Canvas& canvas) override {
-        if (font_) draw_wrapped(&canvas, { 0, 0, bounds().width, bounds().height }, text_, *font_, ui::theme().*color_, lineHeight_);
-    }
+// ---- the languages -------------------------------------------------------------
 
-private:
-    char text_[400] = {};
-    const ui::Font* font_ = nullptr;
-    ui::ThemeColor color_ = &ui::Theme::text;
-    int lineHeight_ = 20;
+struct Language {
+    const char* name;      // in itself
+    const char* english;
+    bool available;
 };
-
-// A rounded box with an icon, a title and wrapped text (08a's card), or a
-// coloured alert line (warning, danger, info).
-class Note : public ui::Control {
-public:
-    using ui::Control::Control;
-    // Theme colours (&Theme::infoSoft ...), so a change of theme reaches it;
-    // no edge: nullptr.
-    void set(const char* iconName, const char* title, const char* body, ui::ThemeColor fill, ui::ThemeColor edge,
-             ui::ThemeColor ink, ui::ThemeColor iconInk, bool strong) {
-        copy(icon_, sizeof(icon_), iconName);
-        copy(title_, sizeof(title_), title ? title : "");
-        copy(body_, sizeof(body_), body ? body : "");
-        fill_ = fill;
-        edge_ = edge;
-        ink_ = ink;
-        iconInk_ = iconInk;
-        strong_ = strong;
-        invalidate();
-    }
-    int height_for(int width) const {
-        const ui::Theme& t = ui::theme();
-        int h = 0;
-        if (title_[0]) h += 22;
-        if (body_[0]) h += draw_wrapped(nullptr, { 0, 0, width - 56, 0 }, body_, title_[0] ? t.fontSmall() : t.fontMedium(), t.*ink_, 18);
-        return h + (title_[0] ? 30 : 22);
-    }
-
-protected:
-    void paint(ui::Canvas& canvas) override {
-        const ui::Theme& t = ui::theme();
-        const Rect r = { 0, 0, bounds().width, bounds().height };
-        canvas.fill_rounded(r, title_[0] ? t.cardRadius : t.radius, t.*fill_);
-        if (edge_) canvas.frame(r, t.*edge_, 1, title_[0] ? t.cardRadius : t.radius);
-        const int top = title_[0] ? 16 : 11;
-        draw_icon(canvas, icon_, title_[0] ? 16 : 12, top, title_[0] ? 20 : 18, t.*iconInk_);
-        const int x = title_[0] ? 48 : 40;
-        int y = top;
-        if (title_[0]) {
-            canvas.text({ x, y, r.width - x - 16, 20 }, title_, t.fontMedium(), t.text);
-            y += 22;
-        }
-        draw_wrapped(&canvas, { x, y, r.width - x - 16, r.height - y }, body_,
-                     title_[0] ? t.fontSmall() : (strong_ ? t.fontMedium() : t.font()), t.*ink_, 18);
-    }
-
-private:
-    char icon_[24] = {};
-    char title_[96] = {};
-    char body_[300] = {};
-    ui::ThemeColor fill_ = &ui::Theme::canvas, edge_ = nullptr, ink_ = &ui::Theme::text, iconInk_ = &ui::Theme::text;
-    bool strong_ = false;
+constexpr Language kLanguages[] = {
+    { "English", "English (United States)", true },
+    { "Nederlands", "Dutch", false },
+    { "Deutsch", "German", false },
+    { "Fran\xC3\xA7" "ais", "French", false },
+    { "Espa\xC3\xB1ol", "Spanish", false },
 };
-
-// The steps down the left.
-class StepRail : public ui::Control {
-public:
-    using ui::Control::Control;
-    void set_step(int step) {
-        step_ = step;
-        invalidate();
-    }
-    void set_footer(const char* text) {
-        copy(footer_, sizeof(footer_), text);
-        invalidate();
-    }
-
-protected:
-    void paint(ui::Canvas& canvas) override {
-        static const char* kSteps[] = { "Get started", "Type of install", "Where to install", "Install", "Finish" };
-        const ui::Theme& t = ui::theme();
-        const Rect r = { 0, 0, bounds().width, bounds().height };
-        canvas.fill(r, t.canvas);
-        canvas.fill({ r.width - 1, 0, 1, r.height }, t.divider);
-        canvas.text({ 24, 22, r.width - 48, 16 }, "Steps", t.fontLabel(), t.textDim);
-        for (int i = 0; i < 5; ++i) {
-            const Rect row = { 12, 52 + i * 44, r.width - 24, 36 };
-            const bool current = i == step_;
-            if (current) {
-                canvas.fill_rounded(row, t.rowRadius, t.selection);
-            }
-            const ui::Point centre = { row.x + 24, row.y + 18 };
-            if (i < step_) {
-                canvas.fill_circle(centre, 12, t.success);
-                draw_icon(canvas, "check", centre.x - 7, centre.y - 7, 14, t.accentText);
-            } else if (current) {
-                canvas.fill_circle(centre, 12, t.accent);
-            } else {
-                canvas.fill_circle(centre, 12, t.borderControl);
-                canvas.fill_circle(centre, 11, t.canvas);
-            }
-            if (i >= step_) {
-                char number[2] = { static_cast<char>('1' + i), 0 };
-                canvas.text({ centre.x - 12, centre.y - 12, 24, 24 }, number, t.fontSmallMedium(),
-                            current ? t.accentText : t.textDim, ui::AlignCenter | ui::AlignMiddle);
-            }
-            canvas.text({ row.x + 46, row.y, row.width - 50, row.height }, kSteps[i],
-                        current ? t.fontMedium() : t.font(), current ? t.text : (i < step_ ? t.text : t.textDim));
-        }
-        canvas.text({ 24, r.height - 36, r.width - 32, 18 }, footer_, t.fontSmall(), t.textDim);
-    }
-
-private:
-    int step_ = 0;
-    char footer_[64] = {};
-};
-
-// "Update InstantOS" / "Clean install": a big radio choice.
-class OptionCard : public ui::Control {
-public:
-    using ui::Control::Control;
-    void set(const char* iconName, const char* title, const char* body, const char* meta) {
-        copy(icon_, sizeof(icon_), iconName);
-        copy(title_, sizeof(title_), title);
-        copy(body_, sizeof(body_), body);
-        copy(meta_, sizeof(meta_), meta ? meta : "");
-        invalidate();
-    }
-    void set_selected(bool selected) {
-        selected_ = selected;
-        invalidate();
-    }
-    bool selected() const { return selected_; }
-    int height_for(int width) const {
-        const ui::Theme& t = ui::theme();
-        int h = 20 + 22 + draw_wrapped(nullptr, { 0, 0, width - 140, 0 }, body_, t.font(), t.textDim, 19);
-        if (meta_[0]) h += 26;
-        return h + 20;
-    }
-    ui::Callback<void()> on_choose;
-
-protected:
-    void paint(ui::Canvas& canvas) override {
-        const ui::Theme& t = ui::theme();
-        const Rect r = { 0, 0, bounds().width, bounds().height };
-        const bool on = selected_ && enabled();
-        canvas.fill_rounded(r, t.cardRadius, on ? t.accentSoft : (hovered() && enabled() ? t.canvas : t.window));
-        canvas.frame(r, on ? t.accent : t.border, on ? 2 : 1, t.cardRadius);
-        const Color ink = enabled() ? t.text : t.textDisabled;
-        canvas.fill_rounded({ 20, 20, 40, 40 }, 10, on ? t.accent : (enabled() ? t.accentSoft : t.subtle));
-        draw_icon(canvas, icon_, 30, 30, 20, on ? t.accentText : (enabled() ? t.accent : t.textDisabled));
-        canvas.text({ 76, 20, r.width - 140, 20 }, title_, t.fontTitle(), ink);
-        int y = 44 + draw_wrapped(&canvas, { 76, 44, r.width - 140, r.height }, body_, t.font(),
-                                  enabled() ? t.textDim : t.textDisabled, 19);
-        if (meta_[0]) {
-            draw_icon(canvas, "hard-drive", 76, y + 8, 14, enabled() ? t.accent : t.textDisabled);
-            canvas.text({ 96, y + 6, r.width - 160, 18 }, meta_, t.fontSmallMedium(),
-                        enabled() ? t.accent : t.textDisabled);
-        }
-        const ui::Point radio = { r.width - 30, 32 };
-        canvas.fill_circle(radio, 10, on ? t.accent : (enabled() ? t.borderControl : t.border));
-        canvas.fill_circle(radio, on ? 8 : 9, on ? t.window : t.window);
-        if (on) canvas.fill_circle(radio, 5, t.accent);
-    }
-    void mouse_down(const ui::MouseEvent&) override {
-        if (enabled() && on_choose) on_choose();
-    }
-    bool key_down(const ui::KeyEvent& key) override {
-        if (key.key == std::KeySpace && enabled() && on_choose) {
-            on_choose();
-            return true;
-        }
-        return false;
-    }
-    void mouse_enter() override { invalidate(); }
-    void mouse_leave() override { invalidate(); }
-    void focus_changed(bool) override { invalidate(); }
-    bool focusable() const override { return enabled(); }
-    Rect focus_ring(int* radius) const override {
-        *radius = ui::theme().cardRadius + 2;
-        return { -2, -2, bounds().width + 4, bounds().height + 4 };
-    }
-
-private:
-    char icon_[24] = {};
-    char title_[48] = {};
-    char body_[200] = {};
-    char meta_[96] = {};
-    bool selected_ = false;
-};
-
-// The partitions, by disk (08c): Name, File system, Size, Used by.
-class PartitionTable : public ui::Control {
-public:
-    using ui::Control::Control;
-    void set(Part* parts, int count) {
-        parts_ = parts;
-        count_ = count;
-        if (selected_ >= count_ || (selected_ >= 0 && parts_[selected_].kind != Kind::Choosable)) selected_ = -1;
-        if (selected_ < 0) {
-            // The first InstantOS partition that can be chosen, else none.
-            for (int i = 0; i < count_; ++i) {
-                if (parts_[i].kind == Kind::Choosable && parts_[i].instantos) {
-                    selected_ = i;
-                    break;
-                }
-            }
-        }
-        invalidate();
-    }
-    int selected() const { return selected_; }
-    int height_needed() const {
-        int h = 33;
-        int lastDisk = -1;
-        for (int i = 0; i < count_; ++i) {
-            if (static_cast<int>(parts_[i].rec.disk) != lastDisk) {
-                h += 28;
-                lastDisk = static_cast<int>(parts_[i].rec.disk);
-            }
-            h += 36;
-        }
-        return h + 6;
-    }
-    ui::Callback<void()> on_change;
-
-protected:
-    void paint(ui::Canvas& canvas) override {
-        const ui::Theme& t = ui::theme();
-        const Rect r = { 0, 0, bounds().width, bounds().height };
-        canvas.fill_rounded(r, t.cardRadius, t.window);
-        canvas.fill_top_rounded({ 0, 0, r.width, 32 }, t.cardRadius, t.canvas);
-        const int cFs = r.width * 46 / 100, cSize = r.width * 78 / 100, cBy = r.width * 82 / 100;
-        canvas.text({ 40, 0, 200, 32 }, "Name", t.fontSmallMedium(), t.textDim);
-        canvas.text({ cFs, 0, 100, 32 }, "File system", t.fontSmallMedium(), t.textDim);
-        canvas.text({ cSize - 80, 0, 80, 32 }, "Size", t.fontSmallMedium(), t.textDim, ui::AlignRight | ui::AlignMiddle);
-        canvas.text({ cBy, 0, r.width - cBy, 32 }, "Used by", t.fontSmallMedium(), t.textDim);
-        canvas.fill({ 0, 32, r.width, 1 }, t.divider);
-        int y = 33;
-        int lastDisk = -1;
-        for (int i = 0; i < count_; ++i) {
-            const Part& p = parts_[i];
-            if (static_cast<int>(p.rec.disk) != lastDisk) {
-                lastDisk = static_cast<int>(p.rec.disk);
-                std::uint64_t diskBytes = 0;
-                for (int k = 0; k < count_; ++k) {
-                    if (parts_[k].rec.disk == p.rec.disk) {
-                        const std::uint64_t end = parts_[k].rec.startByte + parts_[k].rec.lengthByte;
-                        if (end > diskBytes) diskBytes = end;
-                    }
-                }
-                char label[64] = "Disk ";
-                append_u64(label, sizeof(label), p.rec.disk);
-                append(label, sizeof(label), " \xC2\xB7 ");
-                append_bytes(label, sizeof(label), diskBytes);
-                draw_icon(canvas, "hard-drive", 16, y + 7, 14, t.textDim);
-                canvas.text({ 40, y, r.width - 48, 28 }, label, t.fontLabel(), t.textDim);
-                y += 28;
-            }
-            const Rect row = { 8, y, r.width - 16, 34 };
-            rows_[i] = row;
-            const bool sel = i == selected_;
-            if (sel) {
-                canvas.fill_rounded(row, t.rowRadius, t.accentSoft);
-                canvas.fill_rounded({ row.x, row.y + 9, 3, 16 }, 1, focused() ? t.accent : t.textDim);
-            } else if (i == hover_ && p.kind == Kind::Choosable) {
-                canvas.fill_rounded(row, t.rowRadius, t.controlHover);
-            }
-            const Color ink = p.kind == Kind::Choosable ? t.text : t.textDim;
-            const ui::Font& nameFont = sel ? t.fontMedium() : t.font();
-            const int nameWidth = nameFont.width(p.name);
-            canvas.text({ 40, y, cFs - 48, 34 }, p.name, nameFont, ink);
-            if (40 + nameWidth + 8 < cFs - 8) canvas.text({ 40 + nameWidth + 8, y + 1, cFs - nameWidth - 56, 34 }, p.dev, t.fontSmall(), t.textDim);
-            canvas.text({ cFs, y, cSize - cFs - 90, 34 }, p.fs, t.font(), ink);
-            char size[24] = {};
-            append_bytes(size, sizeof(size), p.rec.lengthByte);
-            canvas.text({ cSize - 90, y, 90, 34 }, size, t.font(), ink, ui::AlignRight | ui::AlignMiddle);
-            const int chipX = cBy - 8;
-            if (p.kind == Kind::Locked) {
-                draw_icon(canvas, "lock", chipX, y + 10, 14, t.textDim);
-                canvas.text({ chipX + 20, y, r.width - chipX - 24, 34 }, p.owner, t.font(), t.textDim);
-            } else if (p.reason[0]) {
-                const int w = t.fontSmallMedium().width(p.reason) + 16;
-                canvas.fill_rounded({ chipX, y + 7, w, 20 }, 6, t.warningSoft);
-                canvas.text({ chipX, y + 7, w, 20 }, p.reason, t.fontSmallMedium(), t.warning, ui::AlignCenter | ui::AlignMiddle);
-            } else if (p.instantos) {
-                const int w = t.fontSmallMedium().width(p.owner) + 16;
-                canvas.fill_rounded({ chipX, y + 7, w, 20 }, 6, t.successSoft);
-                canvas.text({ chipX, y + 7, w, 20 }, p.owner, t.fontSmallMedium(), t.success, ui::AlignCenter | ui::AlignMiddle);
-            } else {
-                canvas.text({ chipX + 4, y, r.width - chipX - 8, 34 }, p.owner, t.font(), ink);
-            }
-            y += 36;
-        }
-        canvas.frame(r, t.border, 1, t.cardRadius);
-    }
-    void mouse_down(const ui::MouseEvent& mouse) override {
-        for (int i = 0; i < count_; ++i) {
-            if (rows_[i].contains(mouse.x, mouse.y) && parts_[i].kind == Kind::Choosable) choose(i);
-        }
-    }
-    void mouse_move(const ui::MouseEvent& mouse) override {
-        int over = -1;
-        for (int i = 0; i < count_; ++i) {
-            if (rows_[i].contains(mouse.x, mouse.y)) over = i;
-        }
-        if (over != hover_) {
-            hover_ = over;
-            invalidate();
-        }
-    }
-    void mouse_leave() override {
-        hover_ = -1;
-        invalidate();
-    }
-    bool key_down(const ui::KeyEvent& key) override {
-        const int step = key.key == std::KeyDown ? 1 : key.key == std::KeyUp ? -1 : 0;
-        if (!step) return false;
-        for (int i = selected_ + step; i >= 0 && i < count_; i += step) {
-            if (parts_[i].kind == Kind::Choosable) {
-                choose(i);
-                break;
-            }
-        }
-        return true;
-    }
-    void focus_changed(bool) override { invalidate(); }
-    bool focusable() const override { return true; }
-    Rect focus_ring(int* radius) const override {
-        *radius = ui::theme().cardRadius + 2;
-        return { -2, -2, bounds().width + 4, bounds().height + 4 };
-    }
-
-private:
-    void choose(int i) {
-        if (selected_ == i) return;
-        selected_ = i;
-        invalidate();
-        if (on_change) on_change();
-    }
-
-    Part* parts_ = nullptr;
-    int count_ = 0;
-    int selected_ = -1;
-    int hover_ = -1;
-    Rect rows_[64] = {};
-};
-
-// instant-install's steps (08e): done (a check), running (a spinner), to come.
-class StepList : public ui::Control {
-public:
-    using ui::Control::Control;
-    void begin(const char* const* names, int count) {
-        count_ = count;
-        for (int i = 0; i < count && i < 8; ++i) {
-            copy(names_[i], sizeof(names_[i]), names[i]);
-            notes_[i][0] = 0;
-        }
-        current_ = -1;
-        failed_ = false;
-        invalidate();
-    }
-    void set_current(int index) {
-        current_ = index;
-        invalidate();
-    }
-    void set_note(int index, const char* note) {
-        if (index >= 0 && index < count_) copy(notes_[index], sizeof(notes_[index]), note);
-        invalidate();
-    }
-    void set_failed() {
-        failed_ = true;
-        invalidate();
-    }
-    void finish() {
-        current_ = count_;
-        invalidate();
-    }
-    void tick() {
-        angle_ = (angle_ + 1) % 12;
-        if (current_ >= 0 && current_ < count_) invalidate({ 0, current_ * 40, 48, 40 });
-    }
-    int height_needed() const { return count_ * 40; }
-
-protected:
-    void paint(ui::Canvas& canvas) override {
-        const ui::Theme& t = ui::theme();
-        const Rect r = { 0, 0, bounds().width, bounds().height };
-        canvas.fill_rounded(r, t.cardRadius, t.window);
-        for (int i = 0; i < count_; ++i) {
-            const int y = i * 40;
-            if (i > 0) canvas.fill({ 16, y, r.width - 32, 1 }, t.divider);
-            const ui::Point c = { 26, y + 20 };
-            const bool done = i < current_;
-            const bool now = i == current_;
-            if (done) {
-                canvas.fill_circle(c, 10, t.success);
-                draw_icon(canvas, "check", c.x - 6, c.y - 6, 12, t.accentText);
-            } else if (now && failed_) {
-                canvas.fill_circle(c, 10, t.danger);
-                draw_icon(canvas, "close", c.x - 6, c.y - 6, 12, t.accentText);
-            } else if (now) {
-                // A spinner: twelve dots, the brightest turning.
-                for (int k = 0; k < 12; ++k) {
-                    static const int dx[12] = { 0, 4, 7, 8, 7, 4, 0, -4, -7, -8, -7, -4 };
-                    static const int dy[12] = { -8, -7, -4, 0, 4, 7, 8, 7, 4, 0, -4, -7 };
-                    const int age = (angle_ - k + 12) % 12;
-                    Color dot = t.accent;
-                    dot.a = static_cast<std::uint8_t>(age < 4 ? 255 - age * 50 : 50);
-                    canvas.fill_circle({ c.x + dx[k], c.y + dy[k] }, 2, dot);
-                }
-            } else {
-                canvas.fill_circle(c, 10, t.borderControl);
-                canvas.fill_circle(c, 9, t.window);
-            }
-            canvas.text({ 48, y, r.width - 220, 40 }, names_[i], now ? t.fontMedium() : t.font(),
-                        i <= current_ ? t.text : t.textDim);
-            if (notes_[i][0]) {
-                canvas.text({ r.width - 236, y, 220, 40 }, notes_[i], t.fontSmall(), t.textDim, ui::AlignRight | ui::AlignMiddle);
-            }
-        }
-        canvas.frame(r, t.border, 1, t.cardRadius);
-    }
-
-private:
-    char names_[8][64] = {};
-    char notes_[8][64] = {};
-    int count_ = 0;
-    int current_ = -1;
-    int angle_ = 0;
-    bool failed_ = false;
-};
-
-class ProgressBar : public ui::Control {
-public:
-    using ui::Control::Control;
-    void set_value(int permille) {
-        value_ = permille < 0 ? 0 : permille > 1000 ? 1000 : permille;
-        invalidate();
-    }
-
-protected:
-    void paint(ui::Canvas& canvas) override {
-        const ui::Theme& t = ui::theme();
-        const Rect r = { 0, 0, bounds().width, bounds().height };
-        canvas.fill_rounded(r, r.height / 2, t.subtle);
-        const int w = r.width * value_ / 1000;
-        if (w > 0) canvas.fill_rounded({ 0, 0, w < r.height ? r.height : w, r.height }, r.height / 2, t.accent);
-    }
-
-private:
-    int value_ = 0;
-};
-
-// instant-install's own lines (the details), the last ones that fit.
-class LogView : public ui::Control {
-public:
-    using ui::Control::Control;
-    void add(const char* line) {
-        if (count_ == kLines) {
-            for (int i = 1; i < kLines; ++i) copy(lines_[i - 1], sizeof(lines_[0]), lines_[i]);
-            --count_;
-        }
-        copy(lines_[count_++], sizeof(lines_[0]), line);
-        invalidate();
-    }
-    void clear() {
-        count_ = 0;
-        invalidate();
-    }
-    // Everything, one line each (for the clipboard).
-    void text(char* out, std::size_t size) const {
-        out[0] = 0;
-        for (int i = 0; i < count_; ++i) {
-            append(out, size, lines_[i]);
-            append(out, size, "\n");
-        }
-    }
-
-protected:
-    void paint(ui::Canvas& canvas) override {
-        const ui::Theme& t = ui::theme();
-        const Rect r = { 0, 0, bounds().width, bounds().height };
-        canvas.fill_rounded(r, t.cardRadius, t.canvas);
-        canvas.frame(r, t.border, 1, t.cardRadius);
-        const int lineHeight = 20;
-        const int fit = (r.height - 20) / lineHeight;
-        const int first = count_ > fit ? count_ - fit : 0;
-        for (int i = first; i < count_; ++i) {
-            const bool bad = starts_with(lines_[i], "instant-install:");
-            canvas.text({ 14, 10 + (i - first) * lineHeight, r.width - 28, lineHeight }, lines_[i], t.fontMono(),
-                        bad ? t.danger : t.textDim);
-        }
-    }
-
-private:
-    static constexpr int kLines = 120;
-    char lines_[kLines][160] = {};
-    int count_ = 0;
-};
-
-// The question before erasing (08d): what goes, and whether InstantOS starts first.
-class EraseSheet : public ui::Sheet {
-public:
-    explicit EraseSheet(ui::Window* window)
-        : ui::Sheet(window), title_(this), body_(this), target_(this), first_(this, "Start Zandex first when the PC turns on"),
-          firstNote_(this), cancel_(this, "Cancel"), erase_(this, "Erase and install") {
-        const ui::Theme& t = ui::theme();
-        title_.set_font(&t.fontTitle());
-        firstNote_.set_font(&t.fontSmall()).set_color(&ui::Theme::textDim).set_text("Your other systems stay in the boot menu.");
-        erase_.set_style(ui::Button::Style::Danger);
-        cancel_.on_click = [this] { close_sheet(); };
-        erase_.on_click = [this] {
-            close_sheet();
-            if (on_erase) on_erase(first_.checked());
-        };
-        first_.set_checked(true);
-        set_visible(false);
-    }
-    void show(const Part& p) {
-        const ui::Theme& t = ui::theme();
-        char title[96] = "Erase ";
-        append(title, sizeof(title), p.name);
-        append(title, sizeof(title), " (");
-        append(title, sizeof(title), p.dev);
-        append(title, sizeof(title), ")?");
-        title_.set_text(title);
-        char body[240] = {};
-        append_bytes(body, sizeof(body), p.rec.lengthByte);
-        append(body, sizeof(body), " \xC2\xB7 ");
-        append(body, sizeof(body), p.fs);
-        if (p.used) {
-            append(body, sizeof(body), " \xC2\xB7 ");
-            append_bytes(body, sizeof(body), p.used);
-            append(body, sizeof(body), " used");
-        }
-        append(body, sizeof(body), ". ");
-        if (p.another) {
-            append(body, sizeof(body), p.owner);
-            append(body, sizeof(body), " on it goes, and its files can\xE2\x80\x99t be brought back. Every other partition stays as it is.");
-        } else {
-            append(body, sizeof(body), "Its files can\xE2\x80\x99t be brought back. Every other partition stays as it is.");
-        }
-        body_.set(body, &t.font(), &ui::Theme::textDim, 19);
-        char target[64] = "Disk ";
-        append_u64(target, sizeof(target), p.rec.disk);
-        append(target, sizeof(target), " \xC2\xB7 partition ");
-        append_u64(target, sizeof(target), p.rec.index);
-        copy(targetText_, sizeof(targetText_), target);
-        char erase[48] = "Erase ";
-        append(erase, sizeof(erase), p.another ? p.owner : "");
-        append(erase, sizeof(erase), p.another ? " and install" : "and install");
-        erase_.set_text(erase);
-        bring_to_front();
-        open_sheet({ 448, 300 });
-        // Enter does not erase: only the button itself does.
-        window()->set_default_button(nullptr);
-        window()->set_cancel_button(&cancel_);
-        cancel_.focus();
-    }
-
-    ui::Callback<void(bool)> on_erase;
-
-protected:
-    void place() override {
-        const ui::Theme& t = ui::theme();
-        const Rect c = card();
-        title_.set_bounds({ c.x + 80, c.y + 24, c.width - 104, 22 });
-        const int bodyHeight = body_.height_for(c.width - 104);
-        body_.set_bounds({ c.x + 80, c.y + 52, c.width - 104, bodyHeight });
-        int y = c.y + 52 + bodyHeight + 12;
-        target_.set_bounds({ c.x + 80, y, c.width - 104, 32 });
-        y += 44;
-        first_.set_bounds({ c.x + 80, y, c.width - 104, 24 });
-        firstNote_.set_bounds({ c.x + 110, y + 26, c.width - 134, 16 });
-        const int eraseWidth = t.fontMedium().width(erase_.text()) + 40;
-        erase_.set_bounds({ c.right() - 24 - eraseWidth, c.bottom() - 56, eraseWidth, 40 });
-        cancel_.set_bounds({ c.right() - 24 - eraseWidth - 8 - 100, c.bottom() - 56, 100, 40 });
-    }
-    void paint(ui::Canvas& canvas) override {
-        ui::Sheet::paint(canvas);
-        const ui::Theme& t = ui::theme();
-        const Rect c = card();
-        canvas.fill_rounded({ c.x + 24, c.y + 24, 40, 40 }, 10, t.dangerSoft);
-        draw_icon(canvas, "alert", c.x + 34, c.y + 34, 20, t.danger);
-        canvas.fill({ c.x, c.bottom() - 72, c.width, 1 }, t.divider);
-        const Rect box = target_.bounds();
-        canvas.fill_rounded(box, t.radius, t.canvas);
-        canvas.frame(box, t.border, 1, t.radius);
-        draw_icon(canvas, "hard-drive", box.x + 10, box.y + 8, 16, t.textDim);
-        canvas.text({ box.x + 34, box.y, box.width - 40, box.height }, targetText_, t.fontSmallMedium(), t.text);
-    }
-
-private:
-    ui::Label title_;
-    Paragraph body_;
-    ui::Control target_;
-    ui::CheckBox first_;
-    ui::Label firstNote_;
-    ui::Button cancel_;
-    ui::Button erase_;
-    char targetText_[64] = {};
-};
+constexpr int kLanguageCount = sizeof(kLanguages) / sizeof(kLanguages[0]);
 
 // ---- the window ----------------------------------------------------------------
 
-enum class Page : std::uint8_t { Welcome, Type, Where, Installing, Done, Failed };
+enum class Page : std::uint8_t { Language, Disk, Account, Installing, Done, Failed };
+
+constexpr int kCardW = 960, kCardH = 620, kSide = 240, kPad = 40;
+constexpr int kContentX = kSide + kPad, kContentW = kCardW - kSide - 2 * kPad;   // 280, 640
+constexpr int kFooterY = 555;
+constexpr int kRowH = 59;
+constexpr int kDiskRows = 2;   // partitions shown at once, as the design (the list scrolls)
 
 class InstallerApp : public ui::Window {
 public:
@@ -919,68 +359,94 @@ protected:
     void on_paint(ui::Canvas& canvas, const Rect& dirty) override;
     void on_timer(int id) override;
     void on_readable(std::Handle handle) override;
+    void on_mouse_down(const ui::MouseEvent& mouse) override;
+    void on_mouse_move(const ui::MouseEvent& mouse) override;
+    void on_wheel(const ui::MouseEvent& mouse, int delta) override;
+    void on_theme_changed() override;
     bool on_close() override;
 
 private:
+    // Painting
+    void paint_side(ui::Canvas& c);
+    void paint_language(ui::Canvas& c);
+    void paint_disk(ui::Canvas& c);
+    void paint_account(ui::Canvas& c);
+    void paint_installing(ui::Canvas& c);
+    void paint_done(ui::Canvas& c, bool ok);
+    void paint_head(ui::Canvas& c, int step, const char* title, const char* subtitle);
+    Rect at(int x, int y, int w, int h) const { return { card_.x + x, card_.y + y, w, h }; }
+
+    // Flow
     void show(Page page);
-    void layout_page();
-    void refresh_partitions();
-    void update_where();
+    void layout();
     void next();
     void back();
-    void start_install(bool bootFirst);
+    void refresh_partitions();
+    void choose_partition(int index);
+    void update_disk_options();
+    bool account_ready(bool say);
+    int strength() const;
+    void start_install();
     bool run_installer(const char* const* argv);
     void line(const char* text);
     void finished(int status);
     int percent() const;
 
-    ui::Font heading_;
-    ui::Font big_;
-    StepRail rail_{ this };
-    ui::Label title_{ this };
-    Paragraph subtitle_{ this };
-    // Welcome
-    ui::Label languageLabel_{ this };
-    ui::Select language_{ this };
-    ui::Label keyboardLabel_{ this };
-    ui::Select keyboard_{ this };
-    ui::Label languageNote_{ this };
-    Note needs_{ this };
-    // Type
-    OptionCard update_{ this };
-    OptionCard clean_{ this };
-    // Where
-    PartitionTable table_{ this };
-    Note alert_{ this };
-    // Installing
-    ui::Label percent_{ this };
-    ui::Label eta_{ this };
-    ProgressBar bar_{ this };
-    StepList steps_{ this };
-    LogView log_{ this };
-    // Done / Failed
-    ui::Control badge_{ this };
-    ui::Label summary_{ this };
-    // The footer
+    // Lists
+    int visible_language(int row) const;
+    int language_rows() const;
+    int disk_at(int y) const;   // the partition under card-relative y, or -1
+
+    ui::Font title_;      // Inter Semi Bold 24
+    ui::Font logo_;       // Inter Medium 18
+    ui::Font initials_;   // Inter Semi Bold 20
+    ui::Font mono_;       // JetBrains Mono 11
+    ui::Image wall_;
+    int wallW_ = 0, wallH_ = 0;
+    bool wallDark_ = false;
+    Rect card_ = {};
+
+    // Language
+    ui::TextBox search_{ this };
+    // Disk
+    ui::RadioButton optA_{ this };
+    ui::RadioButton optB_{ this };
+    ui::CheckBox bootFirst_{ this, "Start Zandex first when the PC turns on" };
+    ui::CheckBox encrypt_{ this, "Encrypt the disk (not available yet)" };
+    // Account
+    ui::TextBox name_{ this };
+    ui::TextBox host_{ this };
+    ui::TextBox password_{ this };
+    ui::TextBox confirm_{ this };
+    ui::CheckBox autoLogin_{ this, "Sign in automatically" };
+    // Footer
     ui::Button left_{ this };
     ui::Button back_{ this, "Back" };
-    ui::Button next_{ this, "Next" };
-    ui::Label footerNote_{ this };
-    EraseSheet erase_{ this };
+    ui::Button next_{ this, "Continue" };
     ui::MessageSheet message_{ this };   // last: drawn over the rest
 
-    Page page_ = Page::Welcome;
+    Page page_ = Page::Language;
+    int hoverRow_ = -1;
+
     Part parts_[64] = {};
     int partCount_ = 0;
-    int installedIndex_ = -1;   // the installed InstantOS found (update)
+    int listed_[64] = {};   // the partitions listed (not Locked), in order
+    int listedCount_ = 0;
+    int selected_ = -1;     // index into parts_
+    int recommended_ = -1;
+    int diskScroll_ = 0;
     bool updating_ = false;
     std::uint64_t need_ = 0;
     bool needKnown_ = false;
+    bool live_ = false;
     bool showDetails_ = false;
+    char userName_[32] = {};
+    char error_[160] = {};
 
+    // The run of instant-install
     std::uint64_t pid_ = 0;
     std::Handle out_ = 0;
-    bool needRun_ = false;       // the child is `--need`
+    bool needRun_ = false;
     char pending_[512] = {};
     std::size_t pendingLength_ = 0;
     int step_ = 0;
@@ -989,94 +455,386 @@ private:
     long filesTotal_ = 0;
     long long bytes_ = 0;
     std::uint64_t startedNs_ = 0;
+    std::uint64_t tookS_ = 0;
     char failure_[300] = {};
-    char target_[64] = {};
+    char log_[64][120] = {};
+    int logCount_ = 0;
     int spinnerTimer_ = 0;
-    int countdownTimer_ = 0;
-    int countdown_ = 0;
+    int spin_ = 0;
 };
 
-std::uint64_t now_ns() { return sys(std::Syscall::GetUnixTimeNs); }
+// ---- setup ------------------------------------------------------------------------
 
 void InstallerApp::on_create() {
-    const ui::Theme& t = ui::theme();
-    heading_.load(INSTANTOS_FONTS_DIR "Inter-SemiBold.ttf", 28);
-    big_.load(INSTANTOS_FONTS_DIR "Inter-SemiBold.ttf", 20);
-    title_.set_font(&heading_);
-    percent_.set_font(&big_);
-    eta_.set_color(&ui::Theme::textDim);
-    languageLabel_.set_font(&t.fontSmallMedium()).set_text("Language");
-    keyboardLabel_.set_font(&t.fontSmallMedium()).set_text("Keyboard layout");
-    language_.add("English (United States)").set_selected(0);
-    keyboard_.add("US").set_selected(0);
-    languageNote_.set_font(&t.fontSmall()).set_color(&ui::Theme::textDim)
-        .set_text("More languages and layouts come later. You can change both in Settings.");
-    needs_.set("hard-drive", "Pick any partition for it",
-               "It\xE2\x80\x99s erased and made into Zandex\xE2\x80\x99s. The other partitions, and the systems on them, stay as they are.",
-               &ui::Theme::canvas, &ui::Theme::border, &ui::Theme::textDim, &ui::Theme::accent, false);
-    update_.set("reload", "Update Zandex",
-                "Replaces the system\xE2\x80\x99s files and keeps everything else: your files, accounts, settings and apps.", nullptr);
-    clean_.set("download", "Clean install",
-               "Erases a partition and puts a new Zandex on it. Choose this for a first install or to start over.", nullptr);
-    update_.on_choose = [this] {
-        updating_ = true;
-        update_.set_selected(true);
-        clean_.set_selected(false);
+    title_.load(INSTANTOS_FONTS_DIR "Inter-SemiBold.ttf", 24);
+    logo_.load(INSTANTOS_FONTS_DIR "Inter-Medium.ttf", 18);
+    initials_.load(INSTANTOS_FONTS_DIR "Inter-SemiBold.ttf", 20);
+    mono_.load(INSTANTOS_FONTS_DIR "JetBrainsMono-Regular.ttf", 11);
+
+    search_.set_placeholder("Search languages");
+    if (const ui::Image* s = icon("search", ui::theme().textDim, 16)) search_.set_icon(s);
+    search_.on_change = [this](const char*) { invalidate(); };
+
+    optA_.on_change = [this](bool on) {
+        if (!on) return;
+        optB_.set_checked(false);
+        update_disk_options();
     };
-    clean_.on_choose = [this] {
-        updating_ = false;
-        update_.set_selected(false);
-        clean_.set_selected(true);
+    optB_.on_change = [this](bool on) {
+        if (!on) return;
+        optA_.set_checked(false);
+        update_disk_options();
     };
-    table_.on_change = [this] { update_where(); };
-    footerNote_.set_font(&t.fontSmall()).set_color(&ui::Theme::textDim);
+    bootFirst_.set_checked(true);
+    encrypt_.set_enabled(false);
+
+    name_.set_placeholder("Your full name");
+    host_.set_text("zandex-pc");
+    password_.set_password(true);
+    confirm_.set_password(true);
+    name_.on_change = [this](const char*) {
+        // The user name: the first word of the name, lower case, from a letter on.
+        std::size_t n = 0;
+        const char* text = name_.text();
+        while (*text == ' ') ++text;
+        for (; *text && *text != ' ' && n + 1 < sizeof(userName_); ++text) {
+            const char c = lower(*text);
+            if ((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '-' || c == '_') {
+                if (n == 0 && !(c >= 'a' && c <= 'z')) continue;
+                userName_[n++] = c;
+            }
+        }
+        userName_[n] = 0;
+        error_[0] = 0;
+        account_ready(false);
+        invalidate();
+    };
+    host_.on_change = [this](const char*) { account_ready(false); invalidate(); };
+    password_.on_change = [this](const char*) { error_[0] = 0; account_ready(false); invalidate(); };
+    confirm_.on_change = [this](const char*) { error_[0] = 0; account_ready(false); invalidate(); };
+
     next_.set_style(ui::Button::Style::Primary);
     left_.set_style(ui::Button::Style::Ghost);
     back_.on_click = [this] { back(); };
     next_.on_click = [this] { next(); };
     left_.on_click = [this] {
         switch (page_) {
-            case Page::Welcome: close(); break;
-            case Page::Where: refresh_partitions(); break;
+            case Page::Language:
+            case Page::Done: close(); break;
             case Page::Installing:
                 showDetails_ = !showDetails_;
                 left_.set_text(showDetails_ ? "Hide details" : "Show details");
-                layout_page();
+                invalidate();
                 break;
             case Page::Failed: {
-                static char text[120 * 162];
-                log_.text(text, sizeof(text));
+                static char text[64 * 122 + 320];
+                text[0] = 0;
+                for (int i = 0; i < logCount_; ++i) {
+                    append(text, sizeof(text), log_[i]);
+                    append(text, sizeof(text), "\n");
+                }
+                append(text, sizeof(text), failure_);
                 ui::clipboard_set(text, std::strlen(text));
                 break;
             }
             default: break;
         }
     };
-    erase_.on_erase = [this](bool first) { start_install(first); };
-    message_.on_choice = [](int) {};
+    message_.on_choice = [this](int choice) {
+        if (choice == 0 && page_ == Page::Account) start_install();
+    };
 
     ac_status_info status = {};
-    const bool live = ac_status(&status) == 0 && (status.flags & AC_LIVE);
-    char footer[64] = {};
-    append(footer, sizeof(footer), live ? "Live image \xC2\xB7 built " : "Zandex \xC2\xB7 built ");
-    // __DATE__ is "Dec  1 2026".
-    const char* date = __DATE__;
-    char day[3] = { date[4] == ' ' ? date[5] : date[4], date[4] == ' ' ? static_cast<char>(0) : date[5], static_cast<char>(0) };
-    append(footer, sizeof(footer), day);
-    append(footer, sizeof(footer), " ");
-    char month[4] = { date[0], date[1], date[2], 0 };
-    append(footer, sizeof(footer), month);
-    append(footer, sizeof(footer), " ");
-    append(footer, sizeof(footer), date + 7);
-    rail_.set_footer(footer);
+    live_ = ac_status(&status) == 0 && (status.flags & AC_LIVE);
 
     // What an install takes, asked once (the partitions too small say so).
     const char* const argv[] = { kInstaller, "--need", nullptr };
     needRun_ = true;
     if (!run_installer(argv)) needRun_ = false;
-    spinnerTimer_ = set_timer(90);
-    show(Page::Welcome);
+    spinnerTimer_ = set_timer(100);
+    set_fullscreen(true);
+    refresh_partitions();
+    show(Page::Language);
 }
+
+void InstallerApp::on_theme_changed() {
+    wallW_ = 0;   // the wallpaper follows the mode
+    for (int i = 0; i < gIconCount; ++i) gIcons[i].image.reset();
+    gIconCount = 0;
+    if (const ui::Image* s = icon("search", ui::theme().textDim, 16)) search_.set_icon(s);
+    show(page_);
+}
+
+void InstallerApp::on_size(ui::Size) { layout(); }
+
+// ---- the flow -------------------------------------------------------------------------
+
+void InstallerApp::show(Page page) {
+    page_ = page;
+    hoverRow_ = -1;
+    const bool language = page == Page::Language, disk = page == Page::Disk, account = page == Page::Account;
+    search_.set_visible(language);
+    optA_.set_visible(disk);
+    optB_.set_visible(disk);
+    bootFirst_.set_visible(disk && !updating_);
+    encrypt_.set_visible(disk);
+    name_.set_visible(account);
+    host_.set_visible(account);
+    password_.set_visible(account);
+    confirm_.set_visible(account);
+    autoLogin_.set_visible(account);
+    back_.set_visible(disk || account || page == Page::Failed);
+    left_.set_visible(language || page == Page::Installing || page == Page::Done || page == Page::Failed);
+    next_.set_visible(true);
+    next_.set_enabled(true);
+    next_.set_icon(nullptr);
+    left_.set_icon(nullptr);
+    const ui::Theme& t = ui::theme();
+    back_.set_icon(icon("arrow-left", t.text, 16));
+    switch (page) {
+        case Page::Language:
+            left_.set_text("Try without installing");
+            next_.set_text("Continue");
+            next_.set_icon(icon("arrow-right", t.accentText, 16));
+            break;
+        case Page::Disk:
+            next_.set_icon(icon("arrow-right", t.accentText, 16));
+            update_disk_options();
+            break;
+        case Page::Account:
+            next_.set_text("Install Zandex");
+            next_.set_icon(icon("arrow-right", t.accentText, 16));
+            account_ready(false);
+            name_.focus();
+            break;
+        case Page::Installing:
+            showDetails_ = false;
+            left_.set_text("Show details");
+            left_.set_icon(icon("terminal", t.text, 16));
+            next_.set_text("Continue");
+            next_.set_enabled(false);
+            break;
+        case Page::Done:
+            left_.set_text("Keep trying the live session");
+            next_.set_text("Restart now");
+            next_.set_icon(icon("reload", t.accentText, 16));
+            break;
+        case Page::Failed:
+            left_.set_text("Copy details");
+            back_.set_text("Close");
+            back_.set_icon(nullptr);
+            next_.set_text("Try again");
+            break;
+    }
+    if (page != Page::Failed) back_.set_text("Back");
+    if (page != Page::Disk && page != Page::Account) set_default_button(next_.enabled() ? &next_ : nullptr);
+    layout();
+    invalidate();
+}
+
+void InstallerApp::layout() {
+    const ui::Size size = client_size();
+    card_ = { (size.width - kCardW) / 2, (size.height - kCardH) / 2, kCardW, kCardH };
+    if (card_.x < 0) card_.x = 0;
+    if (card_.y < 0) card_.y = 0;
+    search_.set_bounds(at(kContentX, 136, kContentW, 32));
+    // The disk page: the options under the list and the bar.
+    const int optY = 136 + kDiskRows * kRowH + 2 + 20 + 22 + 28 + 21;
+    optA_.set_bounds(at(kContentX, optY, kContentW, 22));
+    optB_.set_bounds(at(kContentX, optY + 46, kContentW, 22));
+    bootFirst_.set_bounds(at(kContentX, optY + 98, kContentW, 22));
+    encrypt_.set_bounds(at(kContentX, optY + (updating_ ? 98 : 128), kContentW, 22));
+    // The account page.
+    const int fx = kContentX + 88, fw = kContentW - 88;
+    name_.set_bounds(at(fx, 158, fw, 32));
+    host_.set_bounds(at(fx, 226, fw, 32));
+    const int half = (fw - 12) / 2;
+    password_.set_bounds(at(fx, 316, half, 32));
+    confirm_.set_bounds(at(fx + half + 12, 316, fw - half - 12, 32));
+    autoLogin_.set_bounds(at(fx, 384, fw, 22));
+    // The footer.
+    const ui::Font& f = ui::theme().fontMedium();
+    const int nextW = f.width(next_.text()) + 52;
+    next_.set_bounds(at(kContentX + kContentW - nextW, kFooterY + 17, nextW, 32));
+    const int backW = f.width(back_.text()) + (page_ == Page::Failed ? 28 : 52);
+    back_.set_bounds(at(kContentX, kFooterY + 17, backW, 32));
+    const int leftW = f.width(left_.text()) + (page_ == Page::Installing ? 52 : 26);
+    left_.set_bounds(at(back_.visible() ? kContentX + backW + 12 : kContentX, kFooterY + 17, leftW, 32));
+    invalidate();
+}
+
+void InstallerApp::next() {
+    switch (page_) {
+        case Page::Language:
+            refresh_partitions();
+            show(Page::Disk);
+            break;
+        case Page::Disk:
+            if (selected_ < 0) return;
+            if (updating_) start_install();
+            else show(Page::Account);
+            break;
+        case Page::Account: {
+            if (!account_ready(true)) return;
+            const Part& p = parts_[selected_];
+            if (p.another) {
+                char title[120] = "Erase ";
+                append(title, sizeof(title), p.owner);
+                append(title, sizeof(title), " on Disk ");
+                append_u64(title, sizeof(title), p.rec.disk + 1);
+                append(title, sizeof(title), "?");
+                char body[240] = "Partition ";
+                append_u64(body, sizeof(body), p.rec.index);
+                append(body, sizeof(body), " holds ");
+                append(body, sizeof(body), p.owner);
+                if (p.used) {
+                    append(body, sizeof(body), " and ");
+                    append_bytes(body, sizeof(body), p.used);
+                    append(body, sizeof(body), " of files");
+                }
+                append(body, sizeof(body), ". Installing Zandex there removes them, and they can\xE2\x80\x99t be brought back. "
+                                           "The other partitions stay as they are.");
+                message_.show(title, body, "Erase and install", "Cancel");
+            } else {
+                start_install();
+            }
+            break;
+        }
+        case Page::Done:
+            sys(std::Syscall::Reboot, static_cast<std::uint64_t>(std::RebootMode::Restart));
+            break;
+        case Page::Failed:
+            refresh_partitions();
+            show(Page::Disk);
+            break;
+        default: break;
+    }
+}
+
+void InstallerApp::back() {
+    switch (page_) {
+        case Page::Disk: show(Page::Language); break;
+        case Page::Account: show(Page::Disk); break;
+        case Page::Failed: close(); break;
+        default: break;
+    }
+}
+
+bool InstallerApp::on_close() {
+    if (pid_ && !needRun_) {
+        message_.show("Zandex is being installed",
+                      "Closing now would leave the partition half written. Wait until it\xE2\x80\x99s done.", "OK");
+        return false;
+    }
+    std::unlink(kAccountFile);
+    return true;
+}
+
+// ---- the disk page ------------------------------------------------------------------------
+
+void InstallerApp::refresh_partitions() {
+    const long was = selected_ >= 0 ? static_cast<long>(parts_[selected_].rec.disk) * 1000 + parts_[selected_].rec.index : -1;
+    partCount_ = read_partitions(parts_, 64, needKnown_ ? need_ : 0);
+    listedCount_ = 0;
+    selected_ = -1;
+    recommended_ = -1;
+    std::uint64_t best = 0;
+    for (int i = 0; i < partCount_; ++i) {
+        const Part& p = parts_[i];
+        if (p.kind == Kind::Locked) continue;
+        listed_[listedCount_++] = i;
+        if (p.kind != Kind::Choosable) continue;
+        if (static_cast<long>(p.rec.disk) * 1000 + p.rec.index == was) selected_ = i;
+        // Recommended: an installed Zandex, else the biggest that isn't another system's.
+        const std::uint64_t score = p.installed ? ~0ULL : (p.another ? 0 : p.rec.lengthByte);
+        if (score > best) {
+            best = score;
+            recommended_ = i;
+        }
+    }
+    if (selected_ < 0) selected_ = recommended_;
+    diskScroll_ = 0;
+    choose_partition(selected_);
+}
+
+void InstallerApp::choose_partition(int index) {
+    if (index >= 0 && parts_[index].kind != Kind::Choosable) return;
+    selected_ = index;
+    const bool installed = index >= 0 && parts_[index].installed;
+    optA_.set_checked(true);
+    optB_.set_checked(false);
+    optA_.set_text(installed ? "Update Zandex" : "Install on this partition");
+    optB_.set_text(installed ? "Erase it and install fresh" : "Erase the whole disk");
+    update_disk_options();
+}
+
+void InstallerApp::update_disk_options() {
+    const bool installed = selected_ >= 0 && parts_[selected_].installed;
+    updating_ = installed && optA_.checked();
+    optA_.set_enabled(selected_ >= 0);
+    optB_.set_enabled(selected_ >= 0 && installed);   // erasing a whole disk: not yet
+    bootFirst_.set_visible(page_ == Page::Disk && !updating_);
+    if (page_ == Page::Disk) {
+        next_.set_text(updating_ ? "Update Zandex" : "Continue");
+        next_.set_enabled(selected_ >= 0);
+        set_default_button(next_.enabled() ? &next_ : nullptr);
+        layout();
+    }
+    invalidate();
+}
+
+int InstallerApp::disk_at(int y) const {
+    if (y < 136 || y >= 136 + kDiskRows * kRowH) return -1;
+    const int row = (y - 136) / kRowH + diskScroll_;
+    return row < listedCount_ ? listed_[row] : -1;
+}
+
+// ---- the account page ---------------------------------------------------------------------
+
+int InstallerApp::strength() const {
+    const char* p = password_.text();
+    const std::size_t n = std::strlen(p);
+    if (n == 0) return -1;
+    bool upper = false, lowerCase = false, digit = false, other = false;
+    for (const char* c = p; *c; ++c) {
+        if (*c >= 'A' && *c <= 'Z') upper = true;
+        else if (*c >= 'a' && *c <= 'z') lowerCase = true;
+        else if (*c >= '0' && *c <= '9') digit = true;
+        else other = true;
+    }
+    int score = n >= 8 ? 1 : 0;
+    if (n >= 12) ++score;
+    if (upper && lowerCase) ++score;
+    if (digit || other) ++score;
+    return n < 6 ? 0 : (score < 1 ? 1 : score);
+}
+
+bool InstallerApp::account_ready(bool say) {
+    const char* problem = nullptr;
+    if (!name_.text()[0]) problem = "Type your name.";
+    else if (!userName_[0]) problem = "Your name needs a letter (a-z) to make a user name from.";
+    else if (std::strcmp(userName_, "root") == 0 || std::strcmp(userName_, "live") == 0) problem = "Choose another name.";
+    else if (!host_.text()[0]) problem = "Give the computer a name.";
+    else if (!password_.text()[0]) problem = "Choose a password.";
+    else if (std::strcmp(password_.text(), confirm_.text()) != 0) problem = "The passwords don\xE2\x80\x99t match.";
+    else {
+        for (const char* c = password_.text(); *c; ++c) {
+            if (*c == '\n' || *c == '\r') problem = "A password can\xE2\x80\x99t have line breaks.";
+        }
+        for (const char* c = name_.text(); *c; ++c) {
+            if (*c == '\n' || *c == '\r') problem = "A name can\xE2\x80\x99t have line breaks.";
+        }
+    }
+    if (say) copy(error_, sizeof(error_), problem ? problem : "");
+    if (page_ == Page::Account) {
+        next_.set_enabled(problem == nullptr);
+        set_default_button(next_.enabled() ? &next_ : nullptr);
+    }
+    if (say) invalidate();
+    return problem == nullptr;
+}
+
+// ---- running instant-install ------------------------------------------------------------
 
 bool InstallerApp::run_installer(const char* const* argv) {
     std::Handle pipe[2] = {};
@@ -1160,12 +918,9 @@ void InstallerApp::line(const char* text) {
     }
     if (starts_with(text, "@step ")) {
         const char* p = text + 6;
-        const int n = static_cast<int>(parse_long(p));
+        step_ = static_cast<int>(parse_long(p));
         stepCount_ = static_cast<int>(parse_long(p));
-        step_ = n;
-        steps_.set_current(n - 1);
-        if (step_ > 1) steps_.set_note(step_ - 2, step_ == 2 ? target_ : "");
-        layout_page();
+        invalidate();
         return;
     }
     if (starts_with(text, "@files ")) {
@@ -1173,14 +928,7 @@ void InstallerApp::line(const char* text) {
         files_ = parse_long(p);
         filesTotal_ = parse_long(p);
         bytes_ = parse_long(p);
-        char note[64] = {};
-        append_u64(note, sizeof(note), static_cast<std::uint64_t>(files_));
-        append(note, sizeof(note), " of ");
-        append_u64(note, sizeof(note), static_cast<std::uint64_t>(filesTotal_));
-        append(note, sizeof(note), " files \xC2\xB7 ");
-        append_bytes(note, sizeof(note), static_cast<std::uint64_t>(bytes_));
-        steps_.set_note(step_ - 1, note);
-        layout_page();
+        invalidate();
         return;
     }
     if (starts_with(text, "@fail ")) {
@@ -1188,21 +936,27 @@ void InstallerApp::line(const char* text) {
         return;
     }
     if (starts_with(text, "@done")) return;
-    log_.add(text);
+    if (logCount_ == 64) {
+        for (int i = 1; i < 64; ++i) copy(log_[i - 1], sizeof(log_[0]), log_[i]);
+        --logCount_;
+    }
+    copy(log_[logCount_++], sizeof(log_[0]), text);
+    if (showDetails_) invalidate();
 }
 
 void InstallerApp::finished(int status) {
     if (needRun_) {
         needRun_ = false;
-        if (page_ == Page::Where) refresh_partitions();
+        if (page_ == Page::Disk || page_ == Page::Language) refresh_partitions();
         return;
     }
+    std::unlink(kAccountFile);
+    tookS_ = (now_ns() - startedNs_) / 1000000000ULL;
     const bool ok = (status & 0x7F) == 0 && ((status >> 8) & 0xFF) == 0;
     if (ok) {
-        steps_.finish();
+        step_ = stepCount_ + 1;
         show(Page::Done);
     } else {
-        steps_.set_failed();
         if (!failure_[0]) copy(failure_, sizeof(failure_), "instant-install stopped without saying why.");
         show(Page::Failed);
     }
@@ -1221,9 +975,8 @@ int InstallerApp::percent() const {
     return total > 100 ? 100 : total;
 }
 
-void InstallerApp::start_install(bool bootFirst) {
-    const int i = table_.selected();
-    if (i < 0) return;
+void InstallerApp::start_install() {
+    if (selected_ < 0) return;
     if (pid_ && needRun_) {
         // Still measuring (a quick user): its answer is not needed now.
         unwatch(out_);
@@ -1233,11 +986,12 @@ void InstallerApp::start_install(bool bootFirst) {
         pid_ = 0;
         needRun_ = false;
     }
-    const Part& p = parts_[i];
-    copy(target_, sizeof(target_), p.dev);
+    const Part& p = parts_[selected_];
     static char dev[16];
     copy(dev, sizeof(dev), p.dev);
-    const char* argv[8];
+    static char host[64];
+    copy(host, sizeof(host), host_.text());
+    const char* argv[16];
     int n = 0;
     argv[n++] = kInstaller;
     argv[n++] = "--yes";
@@ -1245,448 +999,639 @@ void InstallerApp::start_install(bool bootFirst) {
     if (updating_) {
         argv[n++] = "--update";
     } else {
-        if (!p.instantos) argv[n++] = "--erase-other";
-        if (bootFirst) argv[n++] = "--boot-first";
+        // Any partition not Zandex's yet (an empty one too): the user saw
+        // what goes on the Disk step, and another system's was asked again.
+        if (!p.ours) argv[n++] = "--erase-other";
+        if (bootFirst_.checked()) argv[n++] = "--boot-first";
+        // The account, for the new system's first start (0600, removed when done).
+        std::unlink(kAccountFile);
+        const std::FileHandle f = std::open(kAccountFile, O_WRONLY | O_CREAT | O_TRUNC, 0600);
+        if (f == fail) {
+            copy(failure_, sizeof(failure_), "The account could not be written down for the new system (/tmp).");
+            show(Page::Failed);
+            return;
+        }
+        char text[400] = "name=";
+        append(text, sizeof(text), userName_);
+        append(text, sizeof(text), "\ndisplay=");
+        append(text, sizeof(text), name_.text());
+        append(text, sizeof(text), "\npassword=");
+        append(text, sizeof(text), password_.text());
+        append(text, sizeof(text), autoLogin_.checked() ? "\nauto=1\n" : "\nauto=0\n");
+        std::write(f, text, std::strlen(text));
+        std::close(f);
+        for (char& c : text) c = 0;
+        argv[n++] = "--account";
+        argv[n++] = kAccountFile;
+        argv[n++] = "--hostname";
+        argv[n++] = host;
     }
     argv[n++] = dev;
     argv[n] = nullptr;
-    static const char* kInstallSteps[] = { "Erasing the partition", "Making the file system", "Copying the system",
-                                           "Unpacking the toolchain and the browser", "Adding Zandex to the boot menu",
-                                           "Finishing up" };
-    static const char* kUpdateSteps[] = { "Opening Zandex", "Replacing the system\xE2\x80\x99s files",
-                                          "Updating the toolchain and the browser", "Adding Zandex to the boot menu",
-                                          "Finishing up" };
-    steps_.begin(updating_ ? kUpdateSteps : kInstallSteps, updating_ ? 5 : 6);
     stepCount_ = updating_ ? 5 : 6;
     step_ = 0;
     files_ = filesTotal_ = 0;
     bytes_ = 0;
     failure_[0] = 0;
-    log_.clear();
+    logCount_ = 0;
     startedNs_ = now_ns();
-    showDetails_ = false;
     show(Page::Installing);
     if (!run_installer(argv)) {
+        std::unlink(kAccountFile);
         copy(failure_, sizeof(failure_), "The installer (/bin/instant-install) could not be started.");
         show(Page::Failed);
     }
 }
 
-void InstallerApp::refresh_partitions() {
-    partCount_ = read_partitions(parts_, 64, needKnown_ ? need_ : 0, updating_);
-    installedIndex_ = -1;
-    for (int i = 0; i < partCount_; ++i) {
-        if (parts_[i].installed && parts_[i].kind != Kind::Locked && !(parts_[i].rec.flags & std::PartitionMounted)) {
-            installedIndex_ = i;
-            break;
-        }
-    }
-    table_.set(parts_, partCount_);
-    update_where();
-}
-
-void InstallerApp::update_where() {
-    const ui::Theme& t = ui::theme();
-    const int i = table_.selected();
-    char text[300] = {};
-    if (i < 0) {
-        bool any = false;
-        for (int k = 0; k < partCount_; ++k) any = any || parts_[k].kind == Kind::Choosable;
-        if (updating_) copy(text, sizeof(text), "Choose the Zandex to update.");
-        else if (any) copy(text, sizeof(text), "Choose the partition to install Zandex onto.");
-        else {
-            copy(text, sizeof(text), "No partition can take Zandex. It needs ");
-            append_bytes(text, sizeof(text), need_);
-            append(text, sizeof(text), " or more; make room with Windows\xE2\x80\x99 Disk Management.");
-        }
-        alert_.set("info", nullptr, text, &ui::Theme::infoSoft, nullptr, &ui::Theme::info, &ui::Theme::info, true);
-        next_.set_enabled(false);
-    } else {
-        const Part& p = parts_[i];
-        if (updating_) {
-            copy(text, sizeof(text), "The system\xE2\x80\x99s files on ");
-            append(text, sizeof(text), p.dev);
-            append(text, sizeof(text), " are replaced. Your files, accounts and settings stay.");
-            alert_.set("info", nullptr, text, &ui::Theme::infoSoft, nullptr, &ui::Theme::info, &ui::Theme::info, true);
-        } else if (p.another) {
-            copy(text, sizeof(text), p.name);
-            append(text, sizeof(text), " (");
-            append(text, sizeof(text), p.dev);
-            append(text, sizeof(text), ") holds ");
-            append(text, sizeof(text), p.owner);
-            append(text, sizeof(text), ". Erasing it removes ");
-            append(text, sizeof(text), p.owner);
-            append(text, sizeof(text), " from this PC");
-            if (p.used) {
-                append(text, sizeof(text), ", with its ");
-                append_bytes(text, sizeof(text), p.used);
-                append(text, sizeof(text), " of files");
-            }
-            append(text, sizeof(text), ".");
-            alert_.set("alert", nullptr, text, &ui::Theme::dangerSoft, nullptr, &ui::Theme::danger, &ui::Theme::danger, true);
-        } else {
-            copy(text, sizeof(text), "Everything on ");
-            append(text, sizeof(text), p.name);
-            append(text, sizeof(text), " (");
-            append(text, sizeof(text), p.dev);
-            append(text, sizeof(text), ") will be erased");
-            if (p.used) {
-                append(text, sizeof(text), ": ");
-                append_bytes(text, sizeof(text), p.used);
-                append(text, sizeof(text), " of files");
-            }
-            append(text, sizeof(text), ".");
-            alert_.set("alert", nullptr, text, &ui::Theme::warningSoft, nullptr, &ui::Theme::warning, &ui::Theme::warning, true);
-        }
-        next_.set_enabled(true);
-    }
-    if (page_ == Page::Where) set_default_button(next_.enabled() ? &next_ : nullptr);
-    layout_page();
-}
-
-void InstallerApp::next() {
-    switch (page_) {
-        case Page::Welcome:
-            refresh_partitions();
-            if (installedIndex_ >= 0) {
-                if (!update_.selected() && !clean_.selected()) update_.on_choose();
-            } else {
-                clean_.on_choose();
-            }
-            show(Page::Type);
-            break;
-        case Page::Type:
-            refresh_partitions();
-            show(Page::Where);
-            break;
-        case Page::Where: {
-            const int i = table_.selected();
-            if (i < 0) return;
-            if (updating_) start_install(false);
-            else erase_.show(parts_[i]);
-            break;
-        }
-        case Page::Done:
-            sys(std::Syscall::Reboot, static_cast<std::uint64_t>(std::RebootMode::Restart));
-            break;
-        case Page::Failed:
-            refresh_partitions();
-            show(Page::Where);
-            break;
-        default: break;
-    }
-}
-
-void InstallerApp::back() {
-    switch (page_) {
-        case Page::Type: show(Page::Welcome); break;
-        case Page::Where: show(Page::Type); break;
-        case Page::Done:
-        case Page::Failed: close(); break;
-        default: break;
-    }
-}
-
-bool InstallerApp::on_close() {
-    if (pid_ && !needRun_) {
-        message_.show("Zandex is being installed",
-                      "Closing now would leave the partition half written. Wait until it\xE2\x80\x99s done.", "OK");
-        return false;
-    }
-    return true;
-}
-
 void InstallerApp::on_timer(int id) {
-    if (id == spinnerTimer_) {
-        if (page_ == Page::Installing) {
-            steps_.tick();
-            // The time left, from the pace so far.
-            const int p = percent();
-            percent_.set_text("");
-            char text[16] = {};
-            append_u64(text, sizeof(text), static_cast<std::uint64_t>(p));
-            append(text, sizeof(text), "%");
-            percent_.set_text(text);
-            bar_.set_value(p * 10);
-            char eta[48] = {};
-            const std::uint64_t elapsed = (now_ns() - startedNs_) / 1000000000ULL;
-            if (p >= 5 && p < 100) {
-                const std::uint64_t left = elapsed * static_cast<std::uint64_t>(100 - p) / static_cast<std::uint64_t>(p);
-                if (left < 90) copy(eta, sizeof(eta), "About a minute left");
-                else {
-                    copy(eta, sizeof(eta), "About ");
-                    append_u64(eta, sizeof(eta), (left + 30) / 60);
-                    append(eta, sizeof(eta), " minutes left");
-                }
-            } else {
-                copy(eta, sizeof(eta), "Working it out\xE2\x80\xA6");
+    if (id == spinnerTimer_ && page_ == Page::Installing) {
+        spin_ = (spin_ + 30) % 360;
+        invalidate();
+    }
+}
+
+// ---- the lists' mouse ---------------------------------------------------------------
+
+int InstallerApp::language_rows() const {
+    int n = 0;
+    for (int i = 0; i < kLanguageCount; ++i) {
+        if (contains(kLanguages[i].name, search_.text()) || contains(kLanguages[i].english, search_.text())) ++n;
+    }
+    return n;
+}
+
+int InstallerApp::visible_language(int row) const {
+    for (int i = 0; i < kLanguageCount; ++i) {
+        if (contains(kLanguages[i].name, search_.text()) || contains(kLanguages[i].english, search_.text())) {
+            if (row-- == 0) return i;
+        }
+    }
+    return -1;
+}
+
+void InstallerApp::on_mouse_down(const ui::MouseEvent& mouse) {
+    const int x = mouse.x - card_.x, y = mouse.y - card_.y;
+    if (x < kContentX || x >= kContentX + kContentW) return;
+    if (page_ == Page::Disk) {
+        const int index = disk_at(y);
+        if (index >= 0) choose_partition(index);
+    }
+}
+
+void InstallerApp::on_mouse_move(const ui::MouseEvent& mouse) {
+    const int x = mouse.x - card_.x, y = mouse.y - card_.y;
+    int row = -1;
+    if (x >= kContentX && x < kContentX + kContentW) {
+        if (page_ == Page::Language && y >= 188 && y < 188 + language_rows() * kRowH) row = (y - 188) / kRowH;
+        if (page_ == Page::Disk && disk_at(y) >= 0) row = (y - 136) / kRowH;
+    }
+    if (row != hoverRow_) {
+        hoverRow_ = row;
+        invalidate();
+    }
+}
+
+void InstallerApp::on_wheel(const ui::MouseEvent&, int delta) {
+    if (page_ != Page::Disk || listedCount_ <= kDiskRows) return;
+    diskScroll_ += delta > 0 ? -1 : 1;
+    if (diskScroll_ < 0) diskScroll_ = 0;
+    if (diskScroll_ > listedCount_ - kDiskRows) diskScroll_ = listedCount_ - kDiskRows;
+    invalidate();
+}
+
+// ---- painting -------------------------------------------------------------------------
+
+void InstallerApp::on_paint(ui::Canvas& canvas, const Rect&) {
+    const ui::Theme& t = ui::theme();
+    const ui::Size size = client_size();
+    // The wallpaper, made once per size and mode.
+    if (wallW_ != size.width || wallH_ != size.height || wallDark_ != t.dark) {
+        if (wall_.create(size.width, size.height, t.canvas)) {
+            ui::Canvas wc(reinterpret_cast<std::uint32_t*>(wall_.pixels()), size.width, size.height, size.width);
+            if (!ui::draw_mark_wallpaper(wc)) wc.clear(t.canvas);
+        }
+        wallW_ = size.width;
+        wallH_ = size.height;
+        wallDark_ = t.dark;
+    }
+    if (wall_.valid()) canvas.copy(wall_, { 0, 0, size.width, size.height }, { 0, 0 });
+    else canvas.clear(t.canvas);
+
+    ui::draw_drop_shadow(canvas, card_, 16, 48, 16, t.shadow, t.dark ? 0.5f : 0.14f);
+    canvas.fill_rounded(card_, 16, t.window);
+    // The sidebar: the card's left part in the panel colour.
+    canvas.fill_rounded({ card_.x + 1, card_.y + 1, kSide, kCardH - 2 }, 15, t.panel);
+    canvas.fill({ card_.x + 24, card_.y + 1, kSide - 23, kCardH - 2 }, t.panel);
+    canvas.fill({ card_.x + kSide, card_.y + 1, 1, kCardH - 2 }, t.divider);
+    canvas.frame(card_, t.border, 1, 16);
+    paint_side(canvas);
+    // The footer's line.
+    canvas.fill({ card_.x + kSide + 1, card_.y + kFooterY, kCardW - kSide - 2, 1 }, t.divider);
+
+    switch (page_) {
+        case Page::Language: paint_language(canvas); break;
+        case Page::Disk: paint_disk(canvas); break;
+        case Page::Account: paint_account(canvas); break;
+        case Page::Installing: paint_installing(canvas); break;
+        case Page::Done: paint_done(canvas, true); break;
+        case Page::Failed: paint_done(canvas, false); break;
+    }
+}
+
+void InstallerApp::paint_side(ui::Canvas& c) {
+    const ui::Theme& t = ui::theme();
+    draw_icon(c, "zandex-mark", card_.x + 29, card_.y + 29, 22, t.text);
+    c.text(at(62, 26, 140, 28), "Zandex", logo_, t.text, ui::AlignLeft | ui::AlignMiddle);
+
+    static const char* kSteps[5] = { "Language", "Disk", "Account", "Install", "Done" };
+    const int current = page_ == Page::Language ? 0
+                      : page_ == Page::Disk     ? 1
+                      : page_ == Page::Account  ? 2
+                      : page_ == Page::Installing || page_ == Page::Failed ? 3
+                                                : 4;
+    for (int i = 0; i < 5; ++i) {
+        const Rect row = at(20, 80 + i * 40, 199, 36);
+        // An update has no account step: it counts as done once chosen.
+        const bool done = i < current;
+        const bool active = i == current;
+        if (active) c.fill_rounded(row, 8, t.accentSoft);
+        const ui::Point dot{ row.x + 19, row.y + 18 };
+        char n[2] = { static_cast<char>('1' + i), 0 };
+        if (done) {
+            c.fill_circle(dot, 11, t.success);
+            draw_icon(c, "check", dot.x - 7, dot.y - 7, 14, t.accentText);
+        } else if (active) {
+            c.fill_circle(dot, 11, page_ == Page::Failed ? t.danger : t.accent);
+            c.text({ dot.x - 11, dot.y - 11, 22, 22 }, n, t.fontSmallMedium(), t.accentText, ui::AlignCenter | ui::AlignMiddle);
+        } else {
+            c.fill_circle(dot, 11, t.borderControl);
+            c.fill_circle(dot, 10, t.panel);
+            c.text({ dot.x - 11, dot.y - 11, 22, 22 }, n, t.fontSmall(), t.textDim, ui::AlignCenter | ui::AlignMiddle);
+        }
+        c.text({ row.x + 40, row.y, 150, 36 }, kSteps[i], active ? t.fontTitle() : t.font(), active ? t.text : done ? t.text : t.textDim,
+               ui::AlignLeft | ui::AlignMiddle);
+    }
+
+    // The version, and what has changed on this PC so far.
+#ifdef ZANDEX_VERSION
+    const char* version = "Zandex " ZANDEX_VERSION;
+#else
+    // __DATE__ is "Dec  8 2026".
+    static char version[40] = {};
+    if (!version[0]) {
+        const char* date = __DATE__;
+        copy(version, sizeof(version), "Zandex \xC2\xB7 ");
+        char day[3] = { date[4] == ' ' ? date[5] : date[4], date[4] == ' ' ? static_cast<char>(0) : date[5], 0 };
+        append(version, sizeof(version), day);
+        append(version, sizeof(version), " ");
+        char month[4] = { date[0], date[1], date[2], 0 };
+        append(version, sizeof(version), month);
+        append(version, sizeof(version), " ");
+        append(version, sizeof(version), date + 7);
+    }
+#endif
+    c.text(at(29, 543, 200, 16), version, mono_, t.textDim, ui::AlignLeft | ui::AlignMiddle);
+    const char* first = page_ == Page::Installing ? (updating_ ? "Updating Zandex" : "Installing")
+                      : page_ == Page::Done      ? "Installed. It starts"
+                      : live_                    ? "Live session \xC2\xB7 nothing is"
+                                                 : "Nothing on this PC";
+    const char* second = page_ == Page::Installing ? "keep the PC on"
+                       : page_ == Page::Done      ? "after a restart"
+                       : live_                    ? "changed yet"
+                                                  : "is changed yet";
+    c.text(at(29, 559, 200, 18), first, t.fontSmall(), t.textDim, ui::AlignLeft | ui::AlignMiddle);
+    c.text(at(29, 576, 200, 18), second, t.fontSmall(), t.textDim, ui::AlignLeft | ui::AlignMiddle);
+}
+
+void InstallerApp::paint_head(ui::Canvas& c, int step, const char* title, const char* subtitle) {
+    const ui::Theme& t = ui::theme();
+    char label[16] = "Step ";
+    append_u64(label, sizeof(label), static_cast<std::uint64_t>(step));
+    append(label, sizeof(label), " of 5");
+    c.text(at(kContentX, 35, kContentW, 18), label, t.fontSmallMedium(), t.accent, ui::AlignLeft | ui::AlignMiddle);
+    c.text(at(kContentX, 57, kContentW, 36), title, title_, t.text, ui::AlignLeft | ui::AlignMiddle, -1.0f);
+    c.text(at(kContentX, 96, kContentW, 20), subtitle, t.font(), t.textDim, ui::AlignLeft | ui::AlignMiddle);
+}
+
+void InstallerApp::paint_language(ui::Canvas& c) {
+    const ui::Theme& t = ui::theme();
+    paint_head(c, 1, "Welcome. Pick your language",
+               "You can try Zandex without installing. Nothing on this computer changes until the last step.");
+    const int rows = language_rows();
+    if (rows > 0) {
+        const Rect list = at(kContentX, 188, kContentW, rows * kRowH + 1);
+        c.fill_rounded(list, 12, t.window);
+        for (int r = 0; r < rows; ++r) {
+            const Language& l = kLanguages[visible_language(r)];
+            const Rect row = at(kContentX + 1, 188 + 1 + r * kRowH, kContentW - 2, kRowH - 1);
+            const bool chosen = l.available;   // English: the only one there is yet
+            if (chosen) {
+                if (r == 0) c.fill_top_rounded(row, 11, t.accentSoft);
+                else c.fill(row, t.accentSoft);
+            } else if (r == hoverRow_) {
+                c.fill(row, t.controlHover);
             }
-            eta_.set_text(eta);
-            ui::Rect r = percent_.bounds();
-            eta_.set_bounds({ r.x + big_.width(text) + 10, r.y + 4, 260, 22 });
+            if (r > 0) c.fill({ row.x, row.y - 1, row.width, 1 }, t.divider);
+            const Color ink = l.available ? t.text : t.textDisabled;
+            c.text({ row.x + 16, row.y + 11, 400, 20 }, l.name, t.font(), ink, ui::AlignLeft | ui::AlignMiddle);
+            c.text({ row.x + 16, row.y + 30, 400, 18 }, l.english, t.fontSmall(), l.available ? t.textDim : t.textDisabled,
+                   ui::AlignLeft | ui::AlignMiddle);
+            if (chosen) draw_icon(c, "check", row.x + row.width - 32, row.y + 21, 16, t.accent);
+            else c.text({ row.x + row.width - 216, row.y, 200, kRowH - 1 }, "Coming later", t.fontSmall(), t.textDisabled,
+                        ui::AlignRight | ui::AlignMiddle);
+        }
+        c.frame(list, t.border, 1, 12);
+    } else {
+        c.text(at(kContentX, 188, kContentW, 40), "No language matches. Zandex is in English for now.", t.font(), t.textDim,
+               ui::AlignLeft | ui::AlignMiddle);
+    }
+    // The keyboard layout: US, the only one the kernel types yet.
+    const int ky = 188 + kRowH * kLanguageCount + 21;
+    draw_icon(c, "keyboard", card_.x + kContentX, card_.y + ky + 8, 16, t.textDim);
+    c.text(at(kContentX + 28, ky, 200, 32), "Keyboard layout", t.font(), t.text, ui::AlignLeft | ui::AlignMiddle);
+    const Rect box = at(kContentX + kContentW - 220, ky, 220, 32);
+    c.fill_rounded(box, t.radius, t.subtle);
+    c.frame(box, t.border, 1, t.radius);
+    c.text({ box.x + 12, box.y, 150, 32 }, "US", t.font(), t.text, ui::AlignLeft | ui::AlignMiddle);
+    c.text({ box.x + 40, box.y, 168, 32 }, "more layouts later", t.fontSmall(), t.textDisabled, ui::AlignRight | ui::AlignMiddle);
+}
+
+void InstallerApp::paint_disk(ui::Canvas& c) {
+    const ui::Theme& t = ui::theme();
+    paint_head(c, 2, "Where should Zandex go?", "Choose a partition. We show exactly what will be erased before anything happens.");
+    if (listedCount_ == 0) {
+        const Rect box = at(kContentX, 136, kContentW, 76);
+        c.fill_rounded(box, 12, t.infoSoft);
+        draw_icon(c, "info", box.x + 16, box.y + 16, 16, t.info);
+        c.text({ box.x + 44, box.y + 10, box.width - 60, 24 }, "No disk Zandex can use was found", t.fontMedium(), t.info,
+               ui::AlignLeft | ui::AlignMiddle);
+        c.text({ box.x + 44, box.y + 34, box.width - 60, 32 },
+               "Zandex installs on a partition of a SATA disk. Make one in Windows\xE2\x80\x99 Disk Management, then come back.",
+               t.fontSmall(), t.info, ui::AlignLeft | ui::AlignMiddle);
+        return;
+    }
+    const int shown = listedCount_ < kDiskRows ? listedCount_ : kDiskRows;
+    const Rect list = at(kContentX, 136, kContentW, shown * kRowH + 1);
+    c.fill_rounded(list, 12, t.window);
+    for (int r = 0; r < shown; ++r) {
+        const int index = listed_[r + diskScroll_];
+        const Part& p = parts_[index];
+        const Rect row = at(kContentX + 1, 136 + 1 + r * kRowH, kContentW - 2, kRowH - 1);
+        const bool chosen = index == selected_;
+        const bool usable = p.kind == Kind::Choosable;
+        if (chosen) {
+            if (r == 0) c.fill_top_rounded(row, 11, t.accentSoft);
+            else c.fill(row, t.accentSoft);
+        } else if (r == hoverRow_ && usable) {
+            c.fill(row, t.controlHover);
+        }
+        if (r > 0) c.fill({ row.x, row.y - 1, row.width, 1 }, t.divider);
+        // The radio.
+        const ui::Point dot{ row.x + 24, row.y + 29 };
+        if (chosen) {
+            c.fill_circle(dot, 9, t.accent);
+            c.fill_circle(dot, 3, t.accentText);
+        } else {
+            c.fill_circle(dot, 9, usable ? t.borderControl : t.border);
+            c.fill_circle(dot, 8, t.window);
+        }
+        char title[80], detail[120];
+        part_title(p, title, sizeof(title));
+        part_detail(p, detail, sizeof(detail));
+        c.text({ row.x + 46, row.y + 11, 440, 20 }, title, t.font(), usable ? t.text : t.textDisabled, ui::AlignLeft | ui::AlignMiddle);
+        c.text({ row.x + 46, row.y + 30, 440, 18 }, detail, t.fontSmall(), usable ? t.textDim : t.textDisabled,
+               ui::AlignLeft | ui::AlignMiddle);
+        // The chip on the right.
+        const char* chip = !usable ? p.reason : index == recommended_ ? "Recommended" : nullptr;
+        if (chip && chip[0]) {
+            const bool rec = usable;
+            const int w = t.fontSmallMedium().width(chip) + 34;
+            const Rect cr{ row.x + row.width - 16 - w, row.y + 19, w, 22 };
+            if (!rec || t.dark) c.fill_rounded(cr, 6, rec ? t.accentSoft : t.subtle);
+            draw_icon(c, rec ? "arrow-right-circle" : "minus-circle", cr.x + 8, cr.y + 4, 14, rec ? t.accent : t.textDim);
+            c.text({ cr.x + 26, cr.y, w - 30, 22 }, chip, t.fontSmallMedium(), rec ? t.accent : t.textDim,
+                   ui::AlignLeft | ui::AlignMiddle);
+        }
+    }
+    c.frame(list, t.border, 1, 12);
+    if (listedCount_ > kDiskRows) {
+        char more[48] = {};
+        append_u64(more, sizeof(more), static_cast<std::uint64_t>(listedCount_));
+        append(more, sizeof(more), " partitions \xC2\xB7 scroll for more");
+        c.text(at(kContentX, 136 + shown * kRowH + 3, kContentW, 16), more, t.fontSmall(), t.textDim, ui::AlignRight | ui::AlignMiddle);
+    }
+
+    // After install: the chosen partition's disk, partition by partition, in disk order.
+    const int by = 136 + kDiskRows * kRowH + 2 + 20;
+    c.text(at(kContentX, by, kContentW, 18), "After install", t.fontSmallMedium(), t.text, ui::AlignLeft | ui::AlignMiddle);
+    const Rect bar = at(kContentX, by + 22, kContentW, 28);
+    c.fill_rounded(bar, 6, t.subtle);
+    if (selected_ >= 0) {
+        const std::uint32_t disk = parts_[selected_].rec.disk;
+        int order[64];
+        int count = 0;
+        std::uint64_t start = ~0ULL, end = 0;
+        for (int i = 0; i < partCount_; ++i) {
+            if (parts_[i].rec.disk != disk) continue;
+            // Insertion by start.
+            int at = count++;
+            while (at > 0 && parts_[order[at - 1]].rec.startByte > parts_[i].rec.startByte) {
+                order[at] = order[at - 1];
+                --at;
+            }
+            order[at] = i;
+            if (parts_[i].rec.startByte < start) start = parts_[i].rec.startByte;
+            if (parts_[i].rec.startByte + parts_[i].rec.lengthByte > end) end = parts_[i].rec.startByte + parts_[i].rec.lengthByte;
+        }
+        const std::uint64_t span = end > start ? end - start : 1;
+        int x = bar.x;
+        for (int k = 0; k < count && x < bar.right(); ++k) {
+            const Part& p = parts_[order[k]];
+            int w = static_cast<int>(static_cast<std::uint64_t>(bar.width) * p.rec.lengthByte / span);
+            if (w < 24) w = 24;
+            if (k == count - 1 || x + w > bar.right()) w = bar.right() - x;
+            const bool chosen = order[k] == selected_;
+            const bool tiny = w < 70;
+            const Color fill = chosen ? t.accent : tiny ? t.textDim : t.subtle;
+            const Rect seg{ x, bar.y, w, bar.height };
+            // Rounded where the bar is: the first segment's left, the last one's right.
+            c.fill_rounded(seg, 6, fill);
+            if (k > 0) c.fill({ seg.x, seg.y, w < 8 ? w : 8, seg.height }, fill);
+            if (k < count - 1) c.fill({ seg.right() - (w < 8 ? w : 8), seg.y, w < 8 ? w : 8, seg.height }, fill);
+            if (k > 0) c.fill({ x, bar.y, 2, bar.height }, t.window);
+            if (!tiny) {
+                char label[80];
+                copy(label, sizeof(label), chosen ? "Zandex" : (std::strcmp(p.owner, "Empty") == 0 ? "Free" : p.owner));
+                append(label, sizeof(label), " \xC2\xB7 ");
+                append_bytes(label, sizeof(label), p.rec.lengthByte);
+                if (!chosen) append(label, sizeof(label), " (kept)");
+                char fit[80];
+                t.fontSmallMedium().fit(label, w - 18, fit, sizeof(fit));
+                c.text({ x + 10, bar.y, w - 12, bar.height }, fit, t.fontSmallMedium(), chosen ? t.accentText : t.text,
+                       ui::AlignLeft | ui::AlignMiddle);
+            }
+            x += w;
+        }
+    }
+
+    // The options' second lines.
+    const bool installed = selected_ >= 0 && parts_[selected_].installed;
+    const Rect a = optA_.bounds(), b = optB_.bounds();
+    char subA[200] = {};
+    Color inkA = t.textDim;
+    if (installed) {
+        copy(subA, sizeof(subA), "Replaces the system\xE2\x80\x99s files. Your files, accounts, settings and apps stay.");
+    } else if (selected_ >= 0 && parts_[selected_].another) {
+        const Part& p = parts_[selected_];
+        copy(subA, sizeof(subA), "Removes ");
+        append(subA, sizeof(subA), p.owner);
+        if (p.used) {
+            append(subA, sizeof(subA), " and its ");
+            append_bytes(subA, sizeof(subA), p.used);
+            append(subA, sizeof(subA), " of files");
+        }
+        append(subA, sizeof(subA), " from this PC. The other partitions stay as they are.");
+        inkA = t.danger;
+    } else {
+        copy(subA, sizeof(subA), "Erases this partition. The other partitions, and the systems on them, stay as they are.");
+    }
+    c.text({ a.x + 28, a.bottom(), kContentW - 28, 18 }, subA, t.fontSmall(), inkA, ui::AlignLeft | ui::AlignMiddle);
+    c.text({ b.x + 28, b.bottom(), kContentW - 28, 18 },
+           installed ? "Removes every file on it, then installs a new Zandex"
+                     : "Not available yet: Zandex can\xE2\x80\x99t partition a disk. Make a partition first.",
+           t.fontSmall(), installed ? t.danger : t.textDisabled, ui::AlignLeft | ui::AlignMiddle);
+}
+
+void InstallerApp::paint_account(ui::Canvas& c) {
+    const ui::Theme& t = ui::theme();
+    paint_head(c, 3, "Create your account", "This is the administrator. You can add other people later in Settings.");
+    // The avatar: the name's initials.
+    const ui::Point center{ card_.x + kContentX + 36, card_.y + 136 + 36 };
+    c.fill_circle(center, 36, t.accentSoft);
+    char initials[8] = {};
+    {
+        int n = 0;
+        bool start = true;
+        for (const char* p = name_.text(); *p && n < 2; ++p) {
+            if (*p == ' ') {
+                start = true;
+            } else if (start) {
+                initials[n++] = (*p >= 'a' && *p <= 'z') ? static_cast<char>(*p - 'a' + 'A') : *p;
+                start = false;
+            }
+        }
+        if (n == 0) initials[0] = '?';
+    }
+    c.text({ center.x - 36, center.y - 36, 72, 72 }, initials, initials_, t.accent, ui::AlignCenter | ui::AlignMiddle);
+
+    const int fx = kContentX + 88, fw = kContentW - 88;
+    const int half = (fw - 12) / 2;
+    c.text(at(fx, 136, fw, 18), "Your name", t.fontSmallMedium(), t.text, ui::AlignLeft | ui::AlignMiddle);
+    c.text(at(fx, 204, fw, 18), "Computer name", t.fontSmallMedium(), t.text, ui::AlignLeft | ui::AlignMiddle);
+    c.text(at(fx, 262, fw, 18), "Other devices see this name on the network", t.fontSmall(), t.textDim, ui::AlignLeft | ui::AlignMiddle);
+    c.text(at(fx, 294, half, 18), "Password", t.fontSmallMedium(), t.text, ui::AlignLeft | ui::AlignMiddle);
+    c.text(at(fx + half + 12, 294, half, 18), "Confirm password", t.fontSmallMedium(), t.text, ui::AlignLeft | ui::AlignMiddle);
+    // How strong the password is: four segments and a word.
+    const int s = strength();
+    static const char* kWords[5] = { "Too short", "Weak", "Fair", "Good", "Strong" };
+    const Color tone = s <= 1 ? t.danger : s == 2 ? t.warning : t.success;
+    const int segW = (fw - 72 - 3 * 8) / 4;
+    for (int i = 0; i < 4; ++i) {
+        const bool lit = s >= 0 && i < (s == 0 ? 1 : s);
+        c.fill_rounded(at(fx + i * (segW + 8), 362, segW, 3), 1, lit ? tone : t.subtle);
+    }
+    if (s >= 0) c.text(at(fx + fw - 72, 354, 72, 18), kWords[s], t.fontSmallMedium(), tone, ui::AlignRight | ui::AlignMiddle);
+    // Who they'll be, and what root gets.
+    char who[200] = {};
+    if (userName_[0]) {
+        copy(who, sizeof(who), "You sign in as ");
+        append(who, sizeof(who), userName_);
+        append(who, sizeof(who), "; your files go in /Users/");
+        append(who, sizeof(who), userName_);
+        append(who, sizeof(who), ". root gets the same password.");
+    }
+    c.text(at(fx, 418, fw, 18), who, t.fontSmall(), t.textDim, ui::AlignLeft | ui::AlignMiddle);
+    if (error_[0]) c.text(at(fx, 444, fw, 18), error_, t.fontSmall(), t.danger, ui::AlignLeft | ui::AlignMiddle);
+}
+
+void InstallerApp::paint_installing(ui::Canvas& c) {
+    const ui::Theme& t = ui::theme();
+    const int p = percent();
+    char sub[160] = {};
+    const std::uint64_t elapsed = (now_ns() - startedNs_) / 1000000000ULL;
+    std::uint64_t left = 0;
+    if (p >= 5 && p < 100) left = elapsed * static_cast<std::uint64_t>(100 - p) / static_cast<std::uint64_t>(p);
+    if (left > 0) {
+        if (left < 90) {
+            copy(sub, sizeof(sub), "About a minute left");
+        } else {
+            copy(sub, sizeof(sub), "About ");
+            append_u64(sub, sizeof(sub), (left + 30) / 60);
+            append(sub, sizeof(sub), " minutes left");
+        }
+        append(sub, sizeof(sub), ". You can keep using the live session meanwhile.");
+    } else {
+        copy(sub, sizeof(sub), "Working out how long it takes. You can keep using the live session meanwhile.");
+    }
+    paint_head(c, 4, updating_ ? "Updating Zandex" : "Installing Zandex", sub);
+
+    const Rect bar = at(kContentX, 136, kContentW, 8);
+    c.fill_rounded(bar, 4, t.subtle);
+    if (p > 0) {
+        const int w = bar.width * p / 100;
+        c.fill_rounded({ bar.x, bar.y, w > 8 ? w : 8, bar.height }, 4, t.accent);
+    }
+    static const char* kInstall[6] = { "Erase the partition", "Make the file system", "Copy system files",
+                                       "Unpack the toolchain and the browser", "Set up the start-up menu", "Prepare your account" };
+    static const char* kUpdate[5] = { "Open Zandex", "Replace the system\xE2\x80\x99s files", "Update the toolchain and the browser",
+                                      "Set up the start-up menu", "Finish" };
+    const char* const* steps = stepCount_ == 5 ? kUpdate : kInstall;
+    char pct[16] = {};
+    append_u64(pct, sizeof(pct), static_cast<std::uint64_t>(p));
+    append(pct, sizeof(pct), "%");
+    c.text(at(kContentX, 150, 60, 20), pct, t.fontSmallMedium(), t.text, ui::AlignLeft | ui::AlignMiddle);
+    char what[96] = " \xC2\xB7 ";
+    if (step_ >= 1 && step_ <= stepCount_) {
+        append(what, sizeof(what), steps[step_ - 1]);
+        what[3] = lower(what[3]);
+    } else {
+        append(what, sizeof(what), "starting");
+    }
+    c.text(at(kContentX + t.fontSmallMedium().width(pct), 150, 400, 20), what, t.fontSmall(), t.textDim, ui::AlignLeft | ui::AlignMiddle);
+    if (left > 0) {
+        char l[24] = {};
+        append_u64(l, sizeof(l), left < 60 ? 1 : (left + 30) / 60);
+        append(l, sizeof(l), " min left");
+        c.text(at(kContentX, 150, kContentW, 20), l, t.fontSmall(), t.textDim, ui::AlignRight | ui::AlignMiddle);
+    }
+
+    if (showDetails_) {
+        const Rect box = at(kContentX, 188, kContentW, 340);
+        c.fill_rounded(box, 12, t.subtle);
+        const int lines = 340 / 16 - 1;
+        const int first = logCount_ > lines ? logCount_ - lines : 0;
+        for (int i = first; i < logCount_; ++i) {
+            c.text({ box.x + 14, box.y + 10 + (i - first) * 16, box.width - 28, 16 }, log_[i], mono_, t.textDim,
+                   ui::AlignLeft | ui::AlignMiddle);
+        }
+        if (logCount_ == 0) {
+            c.text({ box.x + 14, box.y + 10, box.width - 28, 16 }, "Nothing yet.", mono_, t.textDim, ui::AlignLeft | ui::AlignMiddle);
         }
         return;
     }
-    if (id == countdownTimer_) {
-        if (--countdown_ <= 0) {
-            kill_timer(countdownTimer_);
-            countdownTimer_ = 0;
-            sys(std::Syscall::Reboot, static_cast<std::uint64_t>(std::RebootMode::Restart));
-            return;
+    const Rect list = at(kContentX, 188, kContentW, stepCount_ * 41 + 1);
+    for (int i = 0; i < stepCount_; ++i) {
+        const Rect row = at(kContentX, 188 + i * 41, kContentW, 41);
+        if (i > 0) c.fill({ row.x + 1, row.y, row.width - 2, 1 }, t.divider);
+        const int n = i + 1;
+        const bool done = n < step_, running = n == step_;
+        const int cy = row.y + 21;
+        if (done) draw_icon(c, "circle-check", row.x + 16, cy - 8, 16, t.success);
+        else if (running) draw_ring(c, row.x + 24, cy, 8, 2, spin_, 180, t.accent, t.subtle);
+        else draw_icon(c, "minus-circle", row.x + 16, cy - 8, 16, t.textDisabled);
+        const char* label = steps[i];
+        char own[96];
+        if (stepCount_ == 6 && i == 5 && name_.text()[0]) {
+            copy(own, sizeof(own), "Prepare the account for ");
+            append(own, sizeof(own), name_.text());
+            label = own;
         }
-        char text[48] = "Restarting in ";
-        append_u64(text, sizeof(text), static_cast<std::uint64_t>(countdown_));
-        append(text, sizeof(text), countdown_ == 1 ? " second" : " seconds");
-        footerNote_.set_text(text);
+        c.text({ row.x + 44, row.y, 400, row.height }, label, t.font(), done || running ? t.text : t.textDim,
+               ui::AlignLeft | ui::AlignMiddle);
+        const char* state = done ? "done" : running ? "running" : "";
+        c.text({ row.x, row.y, row.width - 17, row.height }, state, t.font(), t.text, ui::AlignRight | ui::AlignMiddle);
+        if (running && i == (stepCount_ == 5 ? 1 : 2) && filesTotal_ > 0) {
+            char note[64] = {};
+            append_u64(note, sizeof(note), static_cast<std::uint64_t>(files_));
+            append(note, sizeof(note), " of ");
+            append_u64(note, sizeof(note), static_cast<std::uint64_t>(filesTotal_));
+            append(note, sizeof(note), " files \xC2\xB7 ");
+            append_bytes(note, sizeof(note), static_cast<std::uint64_t>(bytes_));
+            c.text({ row.x, row.y, row.width - 90, row.height }, note, t.fontSmall(), t.textDim, ui::AlignRight | ui::AlignMiddle);
+        }
     }
+    c.frame(list, t.border, 1, 12);
+    const Rect tip = at(kContentX, 188 + stepCount_ * 41 + 21, kContentW, 44);
+    c.fill_rounded(tip, 8, t.infoSoft);
+    draw_icon(c, "info", tip.x + 12, tip.y + 14, 16, t.info);
+    c.text({ tip.x + 38, tip.y, tip.width - 50, tip.height }, "Tip: press Super to open the launcher, then just start typing.",
+           t.font(), t.info, ui::AlignLeft | ui::AlignMiddle);
 }
 
-void InstallerApp::show(Page page) {
+void InstallerApp::paint_done(ui::Canvas& c, bool ok) {
     const ui::Theme& t = ui::theme();
-    page_ = page;
-    const bool welcome = page == Page::Welcome, type = page == Page::Type, where = page == Page::Where;
-    const bool installing = page == Page::Installing, done = page == Page::Done, failed = page == Page::Failed;
-    languageLabel_.set_visible(welcome);
-    language_.set_visible(welcome);
-    keyboardLabel_.set_visible(welcome);
-    keyboard_.set_visible(welcome);
-    languageNote_.set_visible(welcome);
-    needs_.set_visible(welcome);
-    update_.set_visible(type);
-    clean_.set_visible(type);
-    table_.set_visible(where);
-    alert_.set_visible(where);
-    percent_.set_visible(installing);
-    eta_.set_visible(installing);
-    bar_.set_visible(installing);
-    steps_.set_visible(installing);
-    log_.set_visible(failed);
-    badge_.set_visible(done || failed);
-    summary_.set_visible(done);
-    footerNote_.set_visible(done);
-    back_.set_visible(type || where || done || failed);
-    next_.set_visible(!installing || true);
-    next_.set_enabled(!installing);
-    left_.set_visible(welcome || where || installing || failed);
-    if (countdownTimer_ && !done) {
-        kill_timer(countdownTimer_);
-        countdownTimer_ = 0;
+    if (ok) {
+        paint_head(c, 5, updating_ ? "Zandex is updated" : "Zandex is installed",
+                   live_ ? "Restart and remove the USB stick when the screen goes dark." : "It starts the next time this PC does.");
+    } else {
+        paint_head(c, 4, "The install didn\xE2\x80\x99t finish",
+                   "Nothing outside the chosen partition was changed. Copy the details for a bug report, or try again.");
     }
-    switch (page) {
-        case Page::Welcome:
-            rail_.set_step(0);
-            title_.set_text("Install Zandex");
-            subtitle_.set("Put Zandex on this PC to keep your files, accounts and settings between restarts. It takes about five minutes.",
-                          &t.font(), &ui::Theme::textDim, 22);
-            left_.set_text("Try Zandex first");
-            left_.set_style(ui::Button::Style::Standard);
-            next_.set_text("Install now");
-            break;
-        case Page::Type: {
-            rail_.set_step(1);
-            title_.set_text("Which type of install?");
-            char meta[96] = {};
-            if (installedIndex_ >= 0) {
-                subtitle_.set("A Zandex is already on this PC. You can update it or start over.", &t.font(), &ui::Theme::textDim, 22);
-                copy(meta, sizeof(meta), "Zandex on ");
-                append(meta, sizeof(meta), parts_[installedIndex_].dev);
-                append(meta, sizeof(meta), " \xC2\xB7 ");
-                append_bytes(meta, sizeof(meta), parts_[installedIndex_].rec.lengthByte);
-                update_.set_enabled(true);
-            } else {
-                subtitle_.set("There\xE2\x80\x99s no Zandex on this PC yet, so this is a clean install.", &t.font(), &ui::Theme::textDim, 22);
-                copy(meta, sizeof(meta), "No installed Zandex was found");
-                update_.set_enabled(false);
-            }
-            update_.set("reload", "Update Zandex",
-                        "Replaces the system\xE2\x80\x99s files and keeps everything else: your files, accounts, settings and apps.",
-                        meta);
-            next_.set_text("Next");
-            break;
+    const Rect box = at(kContentX, 136, kContentW, 70);
+    c.fill_rounded(box, 12, ok ? t.successSoft : t.dangerSoft);
+    draw_icon(c, ok ? "circle-check" : "x-circle", box.x + 16, box.y + 22, 26, ok ? t.success : t.danger);
+    c.text({ box.x + 60, box.y + 14, box.width - 76, 22 }, ok ? "Everything went fine" : "Something went wrong",
+           t.fontTitle(), ok ? t.success : t.danger, ui::AlignLeft | ui::AlignMiddle);
+    char line2[300] = {};
+    if (ok) {
+        copy(line2, sizeof(line2), updating_ ? "Updated in " : "Installed in ");
+        if (tookS_ >= 60) {
+            append_u64(line2, sizeof(line2), tookS_ / 60);
+            append(line2, sizeof(line2), " min ");
         }
-        case Page::Where:
-            rail_.set_step(2);
-            title_.set_text(updating_ ? "Which Zandex should be updated?" : "Where do you want to install it?");
-            subtitle_.set(updating_ ? "Only installed Zandex partitions can be chosen."
-                                    : "Pick any partition. It\xE2\x80\x99s erased and made into Zandex\xE2\x80\x99s; the others stay as they are.",
-                          &t.font(), &ui::Theme::textDim, 22);
-            left_.set_text("Refresh");
-            left_.set_style(ui::Button::Style::Ghost);
-            next_.set_text("Next");
-            update_where();
-            break;
-        case Page::Installing:
-            rail_.set_step(3);
-            title_.set_text(updating_ ? "Updating Zandex" : "Installing Zandex");
-            subtitle_.set(updating_ ? "Your files, accounts, settings and apps stay where they are."
-                                    : "Keep the PC on. You can go on using the live system meanwhile.",
-                          &t.font(), &ui::Theme::textDim, 22);
-            left_.set_text("Show details");
-            left_.set_style(ui::Button::Style::Ghost);
-            next_.set_text("Next");
-            percent_.set_text("0%");
-            bar_.set_value(0);
-            eta_.set_text("Working it out\xE2\x80\xA6");
-            break;
-        case Page::Done: {
-            rail_.set_step(4);
-            title_.set_text(updating_ ? "Zandex is updated" : "Zandex is installed");
-            subtitle_.set(updating_ ? "It starts when the PC restarts, with your files as they were."
-                                    : "It starts when the PC restarts. The first start asks you to make your account.",
-                          &t.font(), &ui::Theme::textDim, 22);
-            char text[120] = {};
-            append(text, sizeof(text), target_);
-            append(text, sizeof(text), " \xC2\xB7 ");
-            append_u64(text, sizeof(text), static_cast<std::uint64_t>(filesTotal_));
-            append(text, sizeof(text), " files \xC2\xB7 ");
-            const std::uint64_t seconds = (now_ns() - startedNs_) / 1000000000ULL;
-            if (seconds >= 60) {
-                append_u64(text, sizeof(text), seconds / 60);
-                append(text, sizeof(text), " min ");
-            }
-            append_u64(text, sizeof(text), seconds % 60);
-            append(text, sizeof(text), " s");
-            summary_.set_font(&t.fontSmall()).set_color(&ui::Theme::textDim).set_text(text);
-            back_.set_text("Restart later");
-            next_.set_text("Restart now");
-            countdown_ = 10;
-            footerNote_.set_text("Restarting in 10 seconds");
-            countdownTimer_ = set_timer(1000);
-            break;
+        append_u64(line2, sizeof(line2), tookS_ % 60);
+        append(line2, sizeof(line2), " s");
+        if (bytes_ > 0) {
+            append(line2, sizeof(line2), " \xC2\xB7 ");
+            append_bytes(line2, sizeof(line2), static_cast<std::uint64_t>(bytes_));
+            append(line2, sizeof(line2), " copied");
         }
-        case Page::Failed:
-            rail_.set_step(3);
-            title_.set_text("The install didn\xE2\x80\x99t finish");
-            {
-                char text[400] = {};
-                copy(text, sizeof(text), failure_);
-                const char last = text[0] ? text[std::strlen(text) - 1] : '.';
-                if (last != '.' && last != ')') append(text, sizeof(text), ".");
-                append(text, sizeof(text), " Try again, or look at the details below.");
-                subtitle_.set(text, &t.font(), &ui::Theme::textDim, 22);
-            }
-            left_.set_text("Copy details");
-            left_.set_style(ui::Button::Style::Ghost);
-            back_.set_text("Close");
-            next_.set_text("Try again");
-            break;
+    } else {
+        copy(line2, sizeof(line2), failure_);
     }
-    if (page != Page::Done && page != Page::Failed) back_.set_text("Back");
-    set_default_button(next_.visible() && next_.enabled() ? &next_ : nullptr);
-    set_cancel_button(back_.visible() ? &back_ : nullptr);
-    layout_page();
-    // The keyboard starts where the page's choice is.
-    if (page == Page::Type) (update_.selected() ? update_ : clean_).focus();
-    else if (page == Page::Where) table_.focus();
-    else if (next_.visible() && next_.enabled()) next_.focus();
-    static const char* kNames[] = { "welcome", "type", "where", "installing", "done", "failed" };
-    char line[64] = "[installer] page ";
-    append(line, sizeof(line), kNames[static_cast<int>(page)]);
-    append(line, sizeof(line), "\n");
-    std::serial_write(line, std::strlen(line));
-    invalidate();
-}
+    char fit[300];
+    mono_.fit(line2, box.width - 76, fit, sizeof(fit));
+    c.text({ box.x + 60, box.y + 38, box.width - 76, 18 }, fit, mono_, ok ? t.success : t.danger, ui::AlignLeft | ui::AlignMiddle);
 
-void InstallerApp::on_size(ui::Size) { layout_page(); }
-
-void InstallerApp::layout_page() {
-    const ui::Theme& t = ui::theme();
-    const Rect all = { 0, 0, client_size().width, client_size().height };
-    const int railWidth = 232;
-    rail_.set_bounds({ 0, 0, railWidth, all.height });
-    const int x = railWidth + 40;
-    const int width = all.width - x - 40 > 300 ? all.width - x - 40 : 300;
-    int y = 40;
-    if (page_ == Page::Done || page_ == Page::Failed) {
-        badge_.set_bounds({ x, y, 48, 48 });
-        y += 64;
-    }
-    title_.set_bounds({ x, y, width, 36 });
-    y += 44;
-    const int subtitleHeight = subtitle_.height_for(width);
-    subtitle_.set_bounds({ x, y, width, subtitleHeight });
-    y += subtitleHeight + 20;
-    const int footerY = all.height - 72;
-    switch (page_) {
-        case Page::Welcome:
-            languageLabel_.set_bounds({ x, y, width, 18 });
-            language_.set_bounds({ x, y + 20, 360, 40 });
-            y += 76;
-            keyboardLabel_.set_bounds({ x, y, width, 18 });
-            keyboard_.set_bounds({ x, y + 20, 360, 40 });
-            y += 68;
-            languageNote_.set_bounds({ x, y, width, 18 });
-            y += 40;
-            needs_.set_bounds({ x, y, width, needs_.height_for(width) });
-            break;
-        case Page::Type: {
-            const int h1 = update_.height_for(width) + 26;
-            update_.set_bounds({ x, y, width, h1 });
-            y += h1 + 16;
-            clean_.set_bounds({ x, y, width, clean_.height_for(width) });
-            break;
+    if (!ok) {
+        const Rect logBox = at(kContentX, 226, kContentW, 300);
+        c.fill_rounded(logBox, 12, t.subtle);
+        const int lines = 300 / 16 - 1;
+        const int first = logCount_ > lines ? logCount_ - lines : 0;
+        for (int i = first; i < logCount_; ++i) {
+            c.text({ logBox.x + 14, logBox.y + 10 + (i - first) * 16, logBox.width - 28, 16 }, log_[i], mono_, t.textDim,
+                   ui::AlignLeft | ui::AlignMiddle);
         }
-        case Page::Where: {
-            const int alertHeight = alert_.height_for(width);
-            const int room = footerY - 16 - alertHeight - 12 - y;
-            const int tableHeight = table_.height_needed() < room ? table_.height_needed() : room;
-            table_.set_bounds({ x, y, width, tableHeight });
-            alert_.set_bounds({ x, y + tableHeight + 12, width, alertHeight });
-            break;
-        }
-        case Page::Installing:
-            percent_.set_bounds({ x, y, 80, 28 });
-            eta_.set_bounds({ x + big_.width(percent_.text()) + 10, y + 4, 260, 22 });
-            y += 36;
-            bar_.set_bounds({ x, y, width, 6 });
-            y += 24;
-            if (showDetails_) {
-                steps_.set_visible(false);
-                log_.set_visible(true);
-                log_.set_bounds({ x, y, width, footerY - 16 - y });
-            } else {
-                log_.set_visible(false);
-                steps_.set_visible(true);
-                steps_.set_bounds({ x, y, width, steps_.height_needed() });
-            }
-            break;
-        case Page::Done:
-            summary_.set_bounds({ x, y, width, 18 });
-            break;
-        case Page::Failed:
-            log_.set_bounds({ x, y, width, footerY - 16 - y });
-            break;
+        return;
     }
-    const int buttonY = footerY + 16;
-    const int right = all.width - 32;
-    const int nextWidth = t.fontMedium().width(next_.text()) + 48 > 140 ? t.fontMedium().width(next_.text()) + 48 : 140;
-    next_.set_bounds({ right - nextWidth, buttonY, nextWidth, 40 });
-    const int backWidth = t.fontMedium().width(back_.text()) + 48 > 100 ? t.fontMedium().width(back_.text()) + 48 : 100;
-    back_.set_bounds({ right - nextWidth - 8 - backWidth, buttonY, backWidth, 40 });
-    const int leftWidth = t.fontMedium().width(left_.text()) + 40;
-    left_.set_bounds({ railWidth + 1 + 24, buttonY, leftWidth, 40 });
-    footerNote_.set_bounds({ railWidth + 1 + 32, buttonY, 260, 40 });
-    erase_.set_bounds(all);
-    message_.set_bounds(all);
-    invalidate();
-}
-
-void InstallerApp::on_paint(ui::Canvas& canvas, const Rect& dirty) {
-    (void)dirty;
-    const ui::Theme& t = ui::theme();
-    const Rect all = { 0, 0, client_size().width, client_size().height };
-    canvas.fill(all, t.window);
-    canvas.fill({ 232, all.height - 72, all.width - 232, 1 }, t.divider);
-    if (badge_.visible()) {
-        const Rect b = badge_.bounds();
-        const bool ok = page_ == Page::Done;
-        canvas.fill_circle({ b.x + 24, b.y + 24 }, 24, ok ? t.successSoft : t.dangerSoft);
-        draw_icon(canvas, ok ? "check" : "close", b.x + 12, b.y + 12, 24, ok ? t.success : t.danger);
+    // The summary.
+    char disk[96] = {}, account[120] = {};
+    if (selected_ >= 0) {
+        const Part& p = parts_[selected_];
+        copy(disk, sizeof(disk), "Disk ");
+        append_u64(disk, sizeof(disk), p.rec.disk + 1);
+        append(disk, sizeof(disk), " \xC2\xB7 Partition ");
+        append_u64(disk, sizeof(disk), p.rec.index);
+        append(disk, sizeof(disk), " \xC2\xB7 ");
+        append_bytes(disk, sizeof(disk), p.rec.lengthByte);
     }
+    copy(account, sizeof(account), name_.text());
+    append(account, sizeof(account), " \xC2\xB7 administrator");
+    const char* labels[4] = { "Disk", updating_ ? "Your files" : "Account", "Computer name", "Language" };
+    const char* values[4] = { disk, updating_ ? "Kept as they were" : account, updating_ ? "As it was" : host_.text(),
+                              "English \xC2\xB7 US" };
+    const Rect list = at(kContentX, 226, kContentW, 4 * 44 + 1);
+    for (int i = 0; i < 4; ++i) {
+        const Rect row = at(kContentX, 226 + i * 44, kContentW, 44);
+        if (i > 0) c.fill({ row.x + 1, row.y, row.width - 2, 1 }, t.divider);
+        c.text({ row.x + 17, row.y, 200, row.height }, labels[i], t.font(), t.text, ui::AlignLeft | ui::AlignMiddle);
+        c.text({ row.x, row.y, row.width - 17, row.height }, values[i], t.font(), t.textDim, ui::AlignRight | ui::AlignMiddle);
+    }
+    c.frame(list, t.border, 1, 12);
 }
 
 }  // namespace installer
 
 int main(int, char**) {
-    return ui::run<installer::InstallerApp>({ .width = 880, .height = 600, .title = "Install Zandex" });
+    return ui::run<installer::InstallerApp>({ .width = 960, .height = 620, .title = "Install Zandex" });
 }

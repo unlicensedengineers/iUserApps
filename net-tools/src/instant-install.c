@@ -9,6 +9,10 @@
 //   --erase-other   also another system's partition (Windows', Linux's ...)
 //   --boot-first    put InstantOS first in the firmware's boot order
 //   --yes           without asking
+//   --account FILE  the first account (name=, display=, password=, auto=
+//                   lines): copied to the new system's /config/first-account
+//                   (0600), which its first start turns into the account
+//   --hostname NAME the computer's name: /config/hostname on the new system
 //   --progress      "@" lines for the window: @step N TOTAL what,
 //                   @files DONE TOTAL BYTES, @fail why, @done
 //   instant-install --need           the bytes an install takes
@@ -912,12 +916,70 @@ static long long space_needed(void) {
     return bytes + bytes / 4 + (256LL << 20);
 }
 
+// What the installer window asked for, for the new system's first start: the
+// account (its first start makes it, then deletes the file) and the name.
+static int hand_over(const char* accountFile, const char* hostname) {
+    char path[256];
+    snprintf(path, sizeof(path), "%s/config", kTarget);
+    mkdir(path, 0755);
+    if (accountFile) {
+        FILE* in = fopen(accountFile, "r");
+        if (!in) {
+            fail("%s: %s", accountFile, strerror(errno));
+            return 1;
+        }
+        snprintf(path, sizeof(path), "%s/config/first-account", kTarget);
+        int fd = open(path, O_WRONLY | O_CREAT | O_TRUNC | O_NOFOLLOW, 0600);
+        FILE* out = fd >= 0 ? fdopen(fd, "w") : NULL;
+        if (!out) {
+            if (fd >= 0) close(fd);
+            fclose(in);
+            fail("%s: %s", path, strerror(errno));
+            return 1;
+        }
+        char buffer[512];
+        size_t got;
+        while ((got = fread(buffer, 1, sizeof(buffer), in)) > 0) fwrite(buffer, 1, got, out);
+        fclose(in);
+        if (fclose(out) != 0) {
+            fail("%s: %s", path, strerror(errno));
+            return 1;
+        }
+        chmod(path, 0600);
+    }
+    if (hostname && *hostname) {
+        // Lower-case letters, digits and '-' only, as a host name may be.
+        char clean[64];
+        size_t n = 0;
+        for (const char* c = hostname; *c && n + 1 < sizeof(clean); c++) {
+            if ((*c >= 'a' && *c <= 'z') || (*c >= '0' && *c <= '9') || *c == '-') clean[n++] = *c;
+            else if (*c >= 'A' && *c <= 'Z') clean[n++] = (char)(*c - 'A' + 'a');
+        }
+        clean[n] = 0;
+        if (n) {
+            snprintf(path, sizeof(path), "%s/config/hostname", kTarget);
+            FILE* f = fopen(path, "w");
+            if (!f) {
+                fail("%s: %s", path, strerror(errno));
+                return 1;
+            }
+            fprintf(f, "%s\n", clean);
+            fclose(f);
+        }
+    }
+    return 0;
+}
+
 int main(int argc, char** argv) {
     static struct partition_record parts[64];
     int yes = 0, updating = 0, eraseOther = 0, bootFirst = 0, need = 0;
     const char* name = NULL;
+    const char* accountFile = NULL;
+    const char* hostname = NULL;
     for (int i = 1; i < argc; i++) {
-        if (strcmp(argv[i], "--yes") == 0) yes = 1;
+        if (strcmp(argv[i], "--account") == 0 && i + 1 < argc) accountFile = argv[++i];
+        else if (strcmp(argv[i], "--hostname") == 0 && i + 1 < argc) hostname = argv[++i];
+        else if (strcmp(argv[i], "--yes") == 0) yes = 1;
         else if (strcmp(argv[i], "--update") == 0) updating = 1;
         else if (strcmp(argv[i], "--erase-other") == 0) eraseOther = 1;
         else if (strcmp(argv[i], "--boot-first") == 0) bootFirst = 1;
@@ -926,7 +988,7 @@ int main(int argc, char** argv) {
         else if (!name && argv[i][0] != '-') name = argv[i];
         else {
             fprintf(stderr, "usage: instant-install [--update] [--yes] [--erase-other] [--boot-first] [--progress] "
-                            "[diskNpM]\n       instant-install --need\n");
+                            "[--account FILE] [--hostname NAME] [diskNpM]\n       instant-install --need\n");
             return 2;
         }
     }
@@ -1061,6 +1123,7 @@ int main(int argc, char** argv) {
     fprintf(f, "InstantOS installed %s", ctime(&now));
     fprintf(f, "partition %s\n", guid);
     fclose(f);
+    if (hand_over(accountFile, hostname) != 0) return 1;
     sync();
 
     step(5, 6, "Adding InstantOS to the boot menu");
