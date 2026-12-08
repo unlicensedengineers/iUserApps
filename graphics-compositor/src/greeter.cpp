@@ -68,6 +68,7 @@ Field gFields[FCount];
 int gFocusField = FPassword;
 bool gUserEdited = false;     // the setup's user name was typed, not derived
 bool gAutoLogin = false;      // the setup's check box
+char gWelcomeFor[32] = {};    // the account made this boot: its first sign-in opens /bin/welcome
 char gError[160] = {};
 char gWarning[80] = {};
 int gTries = 0;
@@ -286,6 +287,13 @@ void sign_in(const ac_account& account) {
     write_str(account.name);
     write_str("\n");
     leave_greeter();
+    // An account made just now (the first start's form, or the installer's
+    // account) gets the first-start cards (Welcome) on its first sign-in.
+    if (gWelcomeFor[0] && std::strcmp(gWelcomeFor, account.name) == 0) {
+        gWelcomeFor[0] = '\0';
+        const char* const welcome[] = { "/bin/welcome", nullptr };
+        if (spawn_in_session(welcome[0], welcome)) write_str("[greeter] opened the first-start cards\n");
+    }
     // The live image's first sign-in opens the installer (once a boot).
     static bool offered = false;
     ac_status_info st = {};
@@ -472,6 +480,7 @@ void finish_onboarding() {
     write_str("[greeter] made the account ");
     write_str(user);
     write_str("\n");
+    copy(gWelcomeFor, sizeof(gWelcomeFor), user);
     if (ac_set_password(0, "", rootPassword) == 0) {
         ac_set_flags(0, AC_HIDDEN, AC_HIDDEN);
         write_str("[greeter] set root's password\n");
@@ -536,6 +545,7 @@ bool take_installer_account() {
     write_str("[greeter] made the installer's account ");
     write_str(name);
     write_str("\n");
+    copy(gWelcomeFor, sizeof(gWelcomeFor), name);
     return true;
 }
 
