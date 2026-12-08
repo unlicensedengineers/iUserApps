@@ -258,6 +258,40 @@ bool root_is_writable_disk() {
     return false;
 }
 
+// ---- the boot screen's look ---------------------------------------------------------
+
+// The boot screen comes before anyone signs in, so it follows the last mode
+// anyone chose: an account's theme.mode ("light" or "dark") goes to the
+// firmware variable ZandexBootLook, which iboot reads (iboot/splash.hpp).
+// Written only when it changes (the firmware's flash wears); nothing happens
+// without UEFI runtime services.
+void follow_boot_look(const char* key, const char* value) {
+    static const char kSuffix[] = "theme.mode";
+    const std::size_t n = std::strlen(key), s = sizeof(kSuffix) - 1;
+    if (n < s || std::strcmp(key + n - s, kSuffix) != 0) return;
+    if (std::strcmp(value, "light") != 0 && std::strcmp(value, "dark") != 0) return;
+    // The same vendor GUID as iboot's (EFI_GUID's layout: the first three fields little-endian).
+    static const std::uint8_t kGuid[16] = { 0x9c, 0x3e, 0x1d, 0x5a, 0x42, 0x7b, 0x8e, 0x4c,
+                                            0x9f, 0x16, 0x2a, 0x0d, 0x6e, 0x8b, 0x3c, 0x71 };
+    std::EfiVariableRequest request {};
+    const char* name = "ZandexBootLook";
+    for (std::size_t i = 0; name[i] && i + 1 < 128; ++i) request.name[i] = static_cast<std::uint16_t>(name[i]);
+    std::memcpy(request.guid, kGuid, sizeof(kGuid));
+    char now[16] = {};
+    request.data = reinterpret_cast<std::uint64_t>(now);
+    request.size = sizeof(now) - 1;
+    const std::uint64_t got = _syscall_impl(static_cast<std::uint64_t>(std::Syscall::EfiVariable), std::EfiVarGet,
+                                            reinterpret_cast<std::uint64_t>(&request), 0);
+    if (got < kFail - 4095 && request.size == std::strlen(value) && std::strncmp(now, value, request.size) == 0) return;
+    request.attributes = 1 | 2 | 4;   // non-volatile, boot service, runtime
+    request.data = reinterpret_cast<std::uint64_t>(value);
+    request.size = std::strlen(value);
+    const std::uint64_t set = _syscall_impl(static_cast<std::uint64_t>(std::Syscall::EfiVariable), std::EfiVarSet,
+                                            reinterpret_cast<std::uint64_t>(&request), 0);
+    log(set < kFail - 4095 ? (value[0] == 'l' ? "boot screen: light" : "boot screen: dark")
+                           : "boot screen: the firmware variable could not be written");
+}
+
 // ---- requests -------------------------------------------------------------------
 
 void handle(const std::IPCMessage& message, is_reply& reply) {
@@ -349,6 +383,7 @@ void handle(const std::IPCMessage& message, is_reply& reply) {
     }
     changed();
     pthread_mutex_unlock(&g_lock);
+    if (request.op == IS_OP_SET && reply.status == IS_OK) follow_boot_look(request.key, request.value);
 }
 
 }  // namespace
