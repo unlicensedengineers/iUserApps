@@ -2,6 +2,7 @@
 // The Settings window: the shell (nav pane, header, search, history) in
 // main.cpp, the pages in pages.cpp.
 #include "settings.hpp"
+#include <ui/menu.hpp>
 
 #include <instantos/audio.h>
 
@@ -12,38 +13,82 @@ class SearchResults;
 
 // A dialog of up to four labelled fields (passwords as dots), an optional
 // Standard/Administrator choice, an error line, Cancel and OK.
+// Text that wraps to its width (a dialog's description).
+class WrapLabel : public ui::Control {
+public:
+    explicit WrapLabel(ui::Control* parent) : ui::Control(parent) {}
+    WrapLabel& set_text(const char* text);
+    // The height the text needs at `width`.
+    int height_for(int width) const;
+
+protected:
+    void paint(ui::Canvas& canvas) override;
+
+private:
+    char text_[200] = {};
+};
+
+// A field's help or error under it: an alert icon when it's an error.
+class FieldNote : public ui::Control {
+public:
+    explicit FieldNote(ui::Control* parent) : ui::Control(parent) {}
+    void set(const char* text, bool error);
+    bool empty() const { return !text_[0]; }
+
+protected:
+    void paint(ui::Canvas& canvas) override;
+
+private:
+    char text_[120] = {};
+    bool error_ = false;
+};
+
+// The design's form dialog (Figma Settings 07 "Add a user"): a title, a
+// description, fields with their help or error, two password fields side by
+// side, the account type, the actions in their band.
 class FormSheet : public ui::Sheet {
 public:
     explicit FormSheet(ui::Window* window);
     void begin(const char* title, const char* subtitle, const char* ok);
     void add_field(const char* label, bool password, const char* text = "");
+    // The last two fields side by side (a password and its confirmation).
+    void pair_last_two() { paired_ = count_ - 2; }
     void add_type_choice(bool admin);
     void show();
-    // Keeps it open with `text` under the fields; `field` (or -1) in red.
+    // Keeps it open with `text` under `field` (or under the last, -1) in red.
     void set_error(const char* text, int field);
+    // Help under a field (dim), or nothing.
+    void set_help(int field, const char* text);
+    void set_ok_enabled(bool enabled) { ok_.set_enabled(enabled); }
     void close();
     const char* field(int i) const;
     bool admin() const;
 
     ui::Callback<void()> on_ok;
+    // A field changed (the page checks it as it's typed).
+    ui::Callback<void(int)> on_edit;
 
 protected:
     void place() override;
 
 private:
     int height() const;
+    int field_height(int i) const;
 
     ui::Label title_;
-    ui::Label subtitle_;
+    WrapLabel subtitle_;
     ui::Label labels_[4];
     ui::TextBox boxes_[4];
+    FieldNote notes_[4];
     ui::Label typeLabel_;
     ui::RadioButton standard_;
     ui::RadioButton admin_;
-    ui::Label error_;
+    ui::Label standardNote_;
+    ui::Label adminNote_;
     ui::Button cancel_;
     ui::Button ok_;
     int count_ = 0;
+    int paired_ = -1;
     bool withType_ = false;
 };
 
@@ -73,6 +118,16 @@ public:
     void build_about();
     void build_network();
     void build_ethernet();
+    void build_wifi();
+    void build_devices();
+    void build_appearance();
+    void build_updates();
+    void build_privacy();
+    void build_accessibility();
+    void build_search();
+    // A switch row for a per-account setting (on by default when `fallback`).
+    ui::Switch* user_toggle(Row* r, const char* key, bool fallback, bool invert = false);
+    void reset_password(std::uint32_t uid, const char* name);
     void build_network_advanced();
     void build_background();
     void build_colors();
@@ -125,9 +180,15 @@ private:
     StatusCard* status(const char* iconName, Color tile, Color glyph, const char* headline, const char* detail,
                        int height = 96);
     Card* begin_card();
-    Row* row(const char* iconName, const char* title, const char* description = nullptr);
+    Row* row(const char* iconName, const char* title, const char* description = nullptr, int height = 0);
     void end_card();
     // Puts `control` at the right of `row` (width x height), centred.
+    ui::Switch* toggle(Row* r, bool on);
+    // The page's own on/off beside its title; hidden unless a page asks.
+    ui::Switch* header_toggle(bool on, bool enabled);
+    ui::Button* header_button(const char* text, const char* iconName);
+    // A group's heading with a link at its right (Rescan, Reset): 28 tall.
+    ui::Button* heading_link(const char* text, const char* linkText, const char* linkIcon = nullptr);
     template <class T> T* at_right(Row* row, T* control, int width, int height) {
         place_right(row, control, width, height);
         return control;
@@ -145,11 +206,19 @@ private:
     void show_search(bool show);
     void run_search(const char* query);
     void open_result(int index);
+    void show_all_results();
+    int rank_search(const char* query, int* out, int max);
+    char searchQuery_[64] = {};
     void flash(const char* title);
     // A question in a sheet; `then` gets the button (0: yes).
     template <class F> void ask(const char* title, const char* message, const char* yes, const char* no, F then) {
         sheetThen_ = then;
         sheet_.show(title, message, yes, no);
+    }
+    // The same with three answers (the last cancels).
+    template <class F> void ask3(const char* title, const char* message, const char* a, const char* b, const char* c, F then) {
+        sheetThen_ = then;
+        sheet_.show(title, message, a, b, c);
     }
 
     // Pages' own helpers (pages.cpp).
@@ -161,16 +230,20 @@ private:
     void check_sync();
 
     static constexpr int kMaxOwned = 320;
-    static constexpr int kNavWidth = 280;
-    static constexpr int kHeaderHeight = 92;
+    static constexpr int kNavWidth = 256;
+    static constexpr int kHeaderHeight = 86;   // with a breadcrumb (Figma 02: the page 94 down)
+    static constexpr int kHeaderPlain = 68;    // a top page (Figma 01: the title 24 down, the page 76)
+    int header_height() const { return page_ && page_->parent ? kHeaderHeight : kHeaderPlain; }
 
     // ---- shell ----
-    ui::Font titleFont_;        // the page title (SemiBold 28)
+    ui::Font titleFont_;        // the page title (SemiBold 24)
     ui::Font clockFont_;        // Date & time's clock (SemiBold 44)
     ui::TextBox search_;
     NavList* nav_ = nullptr;
     ui::Button backButton_;
     ui::Button crumb_;          // the parent page in the breadcrumb
+    ui::Switch headerSwitch_;   // a page's switch beside its title (Wi-Fi, Bluetooth)
+    ui::Button headerButton_;   // a page's action beside its title (Add user)
     ui::Label title_;
     ui::ScrollView view_;
     SearchResults* results_ = nullptr;
@@ -197,6 +270,13 @@ private:
     Row* lastRow_ = nullptr;
     int liveTimer_ = 0;
     int flashTimer_ = 0;
+    int identifyTimer_ = 0;               // Display's Identify, while the number shows
+    char appFilter_[64] = {};             // Installed apps: the search
+    int appSort_ = 0;                     // 0 name, 1 size
+    bool appGrid_ = false;
+    ui::Menu* appMenu_ = nullptr;          // the ⋮ menu (a popup over the window)
+    ui::TextBox* appSearch_ = nullptr;
+    ui::Control* identifyStage_ = nullptr;
     Row* flashed_ = nullptr;
     char pendingFlash_[96] = {};
     std::uint64_t stamp_ = 0;
@@ -233,7 +313,7 @@ public:
     char syncStatus_[96] = {};
     std::uint64_t syncStarted_ = 0;
     char wallpaper_[160] = {};
-    ui::Label* clock_ = nullptr;
+    ui::Control* clock_ = nullptr;
     ui::Label* clockDate_ = nullptr;
     ui::Label* volumeText_ = nullptr;
     ui::Slider* volume_ = nullptr;

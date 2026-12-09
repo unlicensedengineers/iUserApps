@@ -14,6 +14,7 @@
 // signs in the first one's windows are minimized until they come back; Sign
 // out closes the account's windows and ends its processes.
 #include "common.hpp"
+#include <timezone.hpp>
 
 #include <instantos/accounts.h>
 #ifdef INSTANTOS_MLIBC
@@ -26,7 +27,7 @@ enum class Phase { Desktop, Setup, Lock, SignIn };
 
 constexpr int kMaxSessions = 8;
 constexpr int kMaxTries = 5;
-constexpr std::uint64_t kWaitMs = 30000;
+constexpr std::uint64_t kWaitMs = 60000;   // "... before a 1-minute wait"
 
 struct Session {
     ac_account account;
@@ -67,18 +68,28 @@ Field gFields[FCount];
 int gFocusField = FPassword;
 bool gUserEdited = false;     // the setup's user name was typed, not derived
 bool gAutoLogin = false;      // the setup's check box
+char gWelcomeFor[32] = {};    // the account made this boot: its first sign-in opens /bin/welcome
 char gError[160] = {};
 char gWarning[80] = {};
 int gTries = 0;
 std::uint64_t gWaitUntil = 0;
 bool gCaps = false;
+// The sign-in form's extras (Figma 01 Lock screen, 10 Wrong password, 11
+// Choose user): the accounts as cards, the password shown, and the box
+// under the field for a forgotten password or a recovery key.
+enum class Notice { None, Forgot, Recovery };
+Notice gNotice = Notice::None;
+bool gChoosing = false;
+bool gReveal = false;
 bool gPowerOpen = false;
 int gHover = -1;
 int gLastMinute = -1;
 int gLastWaitShown = -1;
 
-ui::Font gClockFont, gHeadingFont, gTitleFont, gHeroFont, gLeadFont;
+ui::Font gClockFont, gHeadingFont, gTitleFont, gHeroFont, gLeadFont, gSemi13, gSemi18;
 ui::Image gMarkBig, gMarkMid, gMark, gNetwork, gVolume, gPower, gAccess, gLock, gRestart, gAlert, gArrowUp, gClock, gUser, gInfo;
+// The sign-in screens' icons, 16 px unless named otherwise.
+ui::Image gNetworkOff, gSwitchUser, gEye, gEyeOff, gGo, gCapsAlert, gErrorIcon, gNoticeIcon, gGuest;
 bool gAssets = false;
 
 void changed() { ++gGeneration; }
@@ -122,14 +133,17 @@ void load_assets() {
     if (gAssets) return;
     gAssets = true;
     const ui::Theme& t = ui::theme();
-    gClockFont.load(INSTANTOS_FONTS_DIR "Inter-SemiBold.ttf", 112);
-    gHeadingFont.load(INSTANTOS_FONTS_DIR "Inter-SemiBold.ttf", 26);
+    // Medium, as in the design; Regular when the Medium file is missing.
+    if (!gClockFont.load_em(INSTANTOS_FONTS_DIR "JetBrainsMono-Medium.ttf", 112.0f)) {
+        gClockFont.load_em(INSTANTOS_FONTS_DIR "JetBrainsMono-Regular.ttf", 112.0f);
+    }
+    gHeadingFont.load_em(INSTANTOS_FONTS_DIR "Inter-SemiBold.ttf", 18.0f);
     gTitleFont.load(INSTANTOS_FONTS_DIR "Inter-SemiBold.ttf", 30);
     gHeroFont.load(INSTANTOS_FONTS_DIR "Inter-SemiBold.ttf", 44);
     gLeadFont.load(INSTANTOS_FONTS_DIR "Inter-Regular.ttf", 17);
-    icon(gMark, "instantos-mark", 20, t.accentText);
-    icon(gMarkBig, "instantos-mark", 40, t.accentText);
-    icon(gMarkMid, "instantos-mark", 24, t.accentText);
+    icon(gMark, "zandex-mark", 20, t.accentText);
+    icon(gMarkBig, "zandex-mark", 40, t.accentText);
+    icon(gMarkMid, "zandex-mark", 24, t.accentText);
     icon(gNetwork, "network", 20, t.text);
     icon(gVolume, "volume-2", 20, t.text);
     icon(gPower, "power", 20, t.text);
@@ -141,7 +155,25 @@ void load_assets() {
     icon(gClock, "clock", 16, t.textDim);
     icon(gUser, "user", 24, t.textDim);
     icon(gInfo, "info", 16, t.info);
+    gSemi13.load_em(INSTANTOS_FONTS_DIR "Inter-SemiBold.ttf", 13.0f);
+    gSemi18.load_em(INSTANTOS_FONTS_DIR "Inter-SemiBold.ttf", 18.0f);
+    const ui::Color strong = t.color("text/strong", t.text);
+    icon(gNetwork, "network", 16, strong);
+    icon(gNetworkOff, "network-off", 16, strong);
+    icon(gSwitchUser, "user", 16, strong);
+    icon(gAccess, "accessibility", 16, strong);
+    icon(gPower, "power", 16, strong);
+    icon(gEye, "eye", 16, t.textDim);
+    icon(gEyeOff, "eye-off", 16, t.textDim);
+    icon(gGo, "arrow-right", 16, t.accentText);
+    icon(gCapsAlert, "alert", 14, t.warning);
+    icon(gErrorIcon, "x-circle", 16, t.danger);
+    icon(gNoticeIcon, "info", 16, t.info);
+    icon(gGuest, "user", 28, strong);
 }
+
+const ui::Font& semi13() { return gSemi13.valid() ? gSemi13 : ui::theme().fontTitle(); }
+const ui::Font& semi18() { return gSemi18.valid() ? gSemi18 : ui::theme().fontHeading(); }
 
 const ui::Font& heading() { return gHeadingFont.valid() ? gHeadingFont : ui::theme().fontHeading(); }
 const ui::Font& title() { return gTitleFont.valid() ? gTitleFont : ui::theme().fontHeading(); }
@@ -250,10 +282,18 @@ void sign_in(const ac_account& account) {
     gWaitUntil = 0;
     gError[0] = '\0';
     gWallpaperChanged = true;
+    load_display_settings();
     write_str("[greeter] signed in ");
     write_str(account.name);
     write_str("\n");
     leave_greeter();
+    // An account made just now (the first start's form, or the installer's
+    // account) gets the first-start cards (Welcome) on its first sign-in.
+    if (gWelcomeFor[0] && std::strcmp(gWelcomeFor, account.name) == 0) {
+        gWelcomeFor[0] = '\0';
+        const char* const welcome[] = { "/bin/welcome", nullptr };
+        if (spawn_in_session(welcome[0], welcome)) write_str("[greeter] opened the first-start cards\n");
+    }
     // The live image's first sign-in opens the installer (once a boot).
     static bool offered = false;
     ac_status_info st = {};
@@ -273,9 +313,20 @@ void enter(Phase phase) {
     gPowerOpen = false;
     gOtherUser = false;
     gError[0] = '\0';
+    gNotice = Notice::None;
+    gReveal = false;
     clear_field(FPassword);
     gFocusField = phase == Phase::Setup ? FocusNext : FPassword;
     if (phase == Phase::Setup) gStep = Step::Welcome;
+    // Locked: the form of the account that locked it. Signing in: the
+    // accounts as cards when there is more than one.
+    gChoosing = false;
+    if (phase == Phase::Lock && gActive >= 0) {
+        const int i = find_user(gSessions[gActive].account.uid);
+        if (i >= 0) gSelected = i;
+    } else if (phase == Phase::SignIn) {
+        gChoosing = gUserCount > 1;
+    }
     grab(true);
     changed();
 }
@@ -306,6 +357,7 @@ void try_sign_in() {
     }
     clear_field(FPassword);
     ++gTries;
+    gNotice = Notice::None;
     write_str("[greeter] wrong password for ");
     write_str(who->name);
     write_str("\n");
@@ -314,8 +366,32 @@ void try_sign_in() {
         gTries = 0;
         gError[0] = '\0';
     } else {
-        copy(gError, sizeof(gError), "That password isn't right. Try again.");
+        copy(gError, sizeof(gError), "That password didn\xE2\x80\x99t work");
     }
+    changed();
+}
+
+// An account picked from the cards: its form, empty.
+void choose_account(int i) {
+    if (i < 0 || i >= gUserCount) return;
+    gSelected = i;
+    gChoosing = false;
+    gError[0] = '\0';
+    gNotice = Notice::None;
+    gReveal = false;
+    clear_field(FPassword);
+    gFocusField = FPassword;
+    changed();
+}
+
+// Back to the cards (switch user, or Escape on a form).
+void show_accounts() {
+    gChoosing = true;
+    gError[0] = '\0';
+    gNotice = Notice::None;
+    gReveal = false;
+    gPowerOpen = false;
+    clear_field(FPassword);
     changed();
 }
 
@@ -404,6 +480,7 @@ void finish_onboarding() {
     write_str("[greeter] made the account ");
     write_str(user);
     write_str("\n");
+    copy(gWelcomeFor, sizeof(gWelcomeFor), user);
     if (ac_set_password(0, "", rootPassword) == 0) {
         ac_set_flags(0, AC_HIDDEN, AC_HIDDEN);
         write_str("[greeter] set root's password\n");
@@ -419,6 +496,59 @@ void finish_onboarding() {
     go(Step::Ready);
 }
 
+// The installer asked for the account already (Install Zandex, step 3) and
+// left it in /config/first-account: name=, display=, password=, auto= lines.
+// It becomes an administrator, root gets the same password (off the sign-in
+// screen), and the file goes, so the password is on the disk only until the
+// first start. True when the account was made.
+bool take_installer_account() {
+    constexpr const char* kPath = "/config/first-account";
+    const std::FileHandle file = std::open(kPath, O_RDONLY);
+    if (file == fail) return false;
+    char text[512] = {};
+    const std::uint64_t got = std::read(file, text, sizeof(text) - 1);
+    std::close(file);
+    std::unlink(kPath);
+    if (got == fail || got == 0) return false;
+    char name[32] = {}, display[64] = {}, password[128] = {};
+    bool autoLogin = false;
+    for (char* line = text; *line;) {
+        char* end = line;
+        while (*end && *end != '\n') ++end;
+        const bool last = *end == '\0';
+        *end = '\0';
+        if (std::strncmp(line, "name=", 5) == 0) copy(name, sizeof(name), line + 5);
+        else if (std::strncmp(line, "display=", 8) == 0) copy(display, sizeof(display), line + 8);
+        else if (std::strncmp(line, "password=", 9) == 0) copy(password, sizeof(password), line + 9);
+        else if (std::strncmp(line, "auto=", 5) == 0) autoLogin = line[5] == '1';
+        if (last) break;
+        line = end + 1;
+    }
+    bool ok = name[0] >= 'a' && name[0] <= 'z';
+    for (const char* c = name; *c; ++c) {
+        ok = ok && ((*c >= 'a' && *c <= 'z') || (*c >= '0' && *c <= '9') || *c == '-' || *c == '_');
+    }
+    if (!ok || std::strcmp(name, "root") == 0 || !display[0] || !password[0]) {
+        write_str("[greeter] the installer's account is not usable: first start asks\n");
+        std::memset(password, 0, sizeof(password));
+        std::memset(text, 0, sizeof(text));
+        return false;
+    }
+    const int uid = ac_add(name, display, password, AC_ADMIN | (autoLogin ? AC_AUTO_LOGIN : 0u));
+    if (uid >= 0 && ac_set_password(0, "", password) == 0) ac_set_flags(0, AC_HIDDEN, AC_HIDDEN);
+    std::memset(password, 0, sizeof(password));
+    std::memset(text, 0, sizeof(text));
+    if (uid < 0) {
+        write_str("[greeter] the installer's account could not be made: first start asks\n");
+        return false;
+    }
+    write_str("[greeter] made the installer's account ");
+    write_str(name);
+    write_str("\n");
+    copy(gWelcomeFor, sizeof(gWelcomeFor), name);
+    return true;
+}
+
 void power_action(int what) {
     gPowerOpen = false;
     std::reboot(what == 0 ? std::RebootMode::Restart : std::RebootMode::PowerOff);
@@ -428,33 +558,72 @@ void power_action(int what) {
 
 int gW = 0, gH = 0;
 
-int card_height() {
-    if (gOtherUser) return 340;
-    if (gSelected >= gUserCount) return 320;
-    const ac_account& u = gUsers[gSelected];
-    if (u.flags & AC_NO_PASSWORD) return 320;
-    return 372 + ((gError[0] || waiting() || gCaps) ? 28 : 0);
+// The lock and sign-in screens (Figma "Screens · Shell" 01 Lock screen,
+// "Setup & sign-in" 10 Sign-in · Wrong password and 11 Choose user): drawn
+// as the 1440x900 frames are, the clock kept to the top left, the form and
+// the accounts to the bottom left, the status pill to the bottom right.
+int bottom_shift() { return gH - 900; }
+
+// The form: the account, the password row, then a box (the error, or what
+// to do about a forgotten password) or the Caps Lock chip, then the links.
+bool form_has_box() { return gError[0] != '\0' || waiting() || gNotice != Notice::None; }
+bool form_needs_password() { return gSelected < gUserCount && !(gUsers[gSelected].flags & AC_NO_PASSWORD); }
+int form_top() { return 560 + bottom_shift() - (form_has_box() ? 20 : 0); }
+Rect form_field() { return { 96, form_top() + 64, 312, 40 }; }
+Rect form_go() { const Rect f = form_field(); return { f.right() + 8, f.y, 40, 40 }; }
+Rect form_eye() { const Rect f = form_field(); return { f.x + 276, f.y + 6, 28, 28 }; }
+Rect form_sign_in() { return { 96, form_top() + 64, 360, 40 }; }   // an account without a password
+
+// The box: its title, then its text wrapped to 336 px.
+void box_text(char* title, std::size_t titleSize, char* body, std::size_t bodySize);
+int wrap_text(ui::Canvas* canvas, const Rect& r, const char* text, const ui::Font& font, ui::Color color, int lineHeight);
+int form_box_height() {
+    char title[64], body[200];
+    box_text(title, sizeof(title), body, sizeof(body));
+    const int lines = body[0] ? wrap_text(nullptr, { 0, 0, 330, 0 }, body, ui::theme().fontSmall(), {}, 16) : 0;
+    return 12 + 20 + (lines ? 6 + lines * 16 : 0) + 12;
 }
-Rect card_rect() {
-    const int h = card_height();
-    return { (gW - 432) / 2, (gH - h) / 2 - 16, 432, h };
+Rect form_box() { const Rect f = form_field(); return { 96, f.bottom() + 14, 360, form_box_height() }; }
+Rect form_caps() {
+    const Rect f = form_field();
+    return { 96, f.bottom() + 16, 28 + ui::theme().fontSmallMedium().width("Caps Lock is on") + 10, 24 };
 }
-// Where the password (or name) field and the button are, in the card.
-int field_y() { return gOtherUser ? 206 : 214; }
-int button_y() {
-    if (gOtherUser) return 270;
-    if (gSelected < gUserCount && (gUsers[gSelected].flags & AC_NO_PASSWORD)) return 214;
-    return 266 + ((gError[0] || waiting() || gCaps) ? 28 : 0);
+int form_links_y() {
+    if (!form_needs_password()) return form_sign_in().bottom() + 16;
+    if (form_has_box()) return form_box().bottom() + 14;
+    if (gCaps) return form_caps().bottom() + 16;
+    return form_field().bottom() + 16;
 }
-Rect users_rect() {
-    const int h = 12 + gUserCount * 52 + 36;
-    return { 24, gH - 24 - h, 248, h };
+Rect forgot_link() { return { 96, form_links_y(), ui::theme().fontMedium().width("Forgot password"), 32 }; }
+bool recovery_shown() { return gTries > 0 || waiting() || gNotice == Notice::Recovery; }
+Rect recovery_link() {
+    const Rect f = forgot_link();
+    return { f.right() + 16, f.y, ui::theme().fontMedium().width("Use recovery key"), 32 };
 }
-Rect user_row(int i) { const Rect r = users_rect(); return { r.x + 6, r.y + 6 + i * 52, r.width - 12, 48 }; }
-Rect other_row() { const Rect r = users_rect(); return { r.x + 6, r.bottom() - 40, r.width - 12, 34 }; }
-Rect status_rect(int buttons) { return { gW - 24 - (8 + buttons * 40), gH - 24 - 52, 8 + buttons * 40, 52 }; }
-Rect status_button(int buttons, int i) { const Rect r = status_rect(buttons); return { r.x + 8 + i * 40, r.y + 8, 36, 36 }; }
-Rect power_menu() { const Rect r = status_rect(4); return { r.right() - 220, r.y - 8 - 96, 220, 96 }; }
+
+// Who's using it: the accounts as cards, 150 x 148, 12 apart.
+constexpr int kUserCardW = 150, kUserCardH = 148, kUserCardPitch = 162;
+Rect users_title() { return { 96, 500 + bottom_shift(), gW - 192, 24 }; }
+Rect user_card(int i) { return { 96 + i * kUserCardPitch, 540 + bottom_shift(), kUserCardW, kUserCardH }; }
+
+// The status pill: the network (its icon and name), then two buttons:
+// switch user while a session is locked (accessibility otherwise), power.
+const char* network_label() {
+    if (gNetworkOnline) return "Ethernet";
+    if (!gNetworkPresent) return "No network";
+    if (!gNetworkLinkUp) return "Not connected";
+    return "Connecting";
+}
+Rect status_pill() {
+    const int netW = 22 + ui::theme().fontSmallMedium().width(network_label());
+    const int w = 15 + netW + 8 + 36 + 8 + 36 + 5;
+    return { gW - 32 - w, gH - 32 - 46, w, 46 };
+}
+Rect status_button(int i) {
+    const Rect p = status_pill();
+    return { p.right() - 5 - 36 - (1 - i) * 44, p.y + 5, 36, 36 };
+}
+Rect power_menu() { const Rect p = status_pill(); return { p.right() - 220, p.y - 8 - 96, 220, 96 }; }
 Rect power_item(int i) { const Rect m = power_menu(); return { m.x + 6, m.y + 6 + i * 44, m.width - 12, 40 }; }
 
 // Onboarding (10a-10d). The card of 10b and 10c: the steps pane at its
@@ -485,7 +654,8 @@ Rect ob_check() { return gStep == Step::Root ? ob_at(kFormX, 416, 360, 24) : ob_
 
 // Hits.
 enum {
-    HitNone = -1, HitCard = 1, HitField, HitButton, HitOther, HitBackToList,
+    HitNone = -1, HitCard = 1, HitField, HitButton, HitOther, HitBackToList, HitGo, HitEye, HitForgot, HitRecovery,
+    HitSwitch, HitAccess,
     HitPower = 20, HitPowerItem = 30, HitUser = 100, HitSetupField = 200, HitSetupCheck = 300, HitSetupButton,
     HitSetupBack,
 };
@@ -497,7 +667,7 @@ int hit_test(int x, int y) {
                 if (power_item(i).contains(x, y)) return HitPowerItem + i;
             }
         }
-        if (status_button(4, 3).contains(x, y)) return HitPower;
+        if (status_button(1).contains(x, y)) return HitPower;
         if (gStep == Step::Welcome) return ob_start().contains(x, y) ? HitSetupButton : HitNone;
         if (gStep == Step::Ready) return HitNone;
         const int first = gStep == Step::Account ? FName : FRoot;
@@ -510,24 +680,31 @@ int hit_test(int x, int y) {
         if (ob_next().contains(x, y)) return HitSetupButton;
         return HitNone;
     }
-    if (gPhase == Phase::Lock) return HitCard;
+    // Lock and sign-in.
     if (gPowerOpen) {
         for (int i = 0; i < 2; ++i) {
             if (power_item(i).contains(x, y)) return HitPowerItem + i;
         }
     }
-    if (status_button(4, 3).contains(x, y)) return HitPower;
-    for (int i = 0; i < gUserCount; ++i) {
-        if (user_row(i).contains(x, y)) return HitUser + i;
+    if (status_button(1).contains(x, y)) return HitPower;
+    if (status_button(0).contains(x, y)) return gActive >= 0 && gPhase == Phase::Lock ? HitSwitch : HitAccess;
+    if (gChoosing) {
+        for (int i = 0; i < gUserCount; ++i) {
+            if (user_card(i).contains(x, y)) return HitUser + i;
+        }
+        return HitNone;
     }
-    if (other_row().contains(x, y)) return HitOther;
-    const Rect c = card_rect();
-    if (!c.contains(x, y)) return HitNone;
-    const Rect field = { c.x + 32, c.y + field_y(), 368, 40 };
-    if (field.contains(x, y)) return HitField;
-    if (gOtherUser && Rect { c.x + 32, c.y + field_y() - 64, 368, 40 }.contains(x, y)) return HitField + 100;
-    if (Rect { c.x + 32, c.y + button_y(), 368, 40 }.contains(x, y)) return HitButton;
-    return HitCard;
+    if (gUserCount == 0) return HitNone;
+    if (!form_needs_password()) {
+        if (form_sign_in().contains(x, y)) return HitButton;
+    } else {
+        if (form_eye().contains(x, y)) return HitEye;
+        if (form_field().contains(x, y)) return HitField;
+        if (form_go().contains(x, y)) return HitGo;
+    }
+    if (forgot_link().contains(x, y) && form_needs_password()) return HitForgot;
+    if (recovery_shown() && form_needs_password() && recovery_link().contains(x, y)) return HitRecovery;
+    return HitNone;
 }
 
 // ---- drawing ----------------------------------------------------------------------
@@ -540,7 +717,7 @@ ui::Color with_alpha(ui::Color c, std::uint8_t a) {
 void draw_text_field(ui::Canvas& canvas, const Rect& r, const Field& f, bool focused, bool error, bool disabled,
                      const char* placeholder) {
     const ui::Theme& t = ui::theme();
-    canvas.fill_rounded(r, t.radius, disabled ? t.subtle : t.canvas);
+    canvas.fill_rounded(r, t.radius, disabled ? t.subtle : t.field);
     canvas.frame(r, error ? t.danger : focused ? t.accent : t.borderControl, error || focused ? 2 : 1, t.radius);
     const int textX = r.x + 12;
     int caretX = textX;
@@ -579,16 +756,45 @@ void draw_button(ui::Canvas& canvas, const Rect& r, const char* label, bool prim
     }
 }
 
+// The account's initials: the first letters of its first and last names
+// ("Maya Chen": MC), else its name's first letter.
+void initials_of(const ac_account* a, char* out) {
+    out[0] = out[1] = out[2] = '\0';
+    if (!a) return;
+    const char* name = a->display_name[0] ? a->display_name : a->name;
+    char first = 0, last = 0;
+    bool start = true;
+    for (const char* p = name; *p; ++p) {
+        if (*p == ' ') {
+            start = true;
+            continue;
+        }
+        if (start && static_cast<unsigned char>(*p) < 0x80) {
+            if (!first) first = *p;
+            else last = *p;
+        }
+        start = false;
+    }
+    auto upper = [](char c) { return c >= 'a' && c <= 'z' ? static_cast<char>(c - 'a' + 'A') : c; };
+    if (!first) {
+        out[0] = ac_initial(a);
+        return;
+    }
+    out[0] = upper(first);
+    if (last) out[1] = upper(last);
+}
+
 void draw_avatar(ui::Canvas& canvas, int cx, int cy, int radius, const ac_account* a, const ui::Font& font,
                  ui::Color fill) {
     const ui::Theme& t = ui::theme();
     canvas.fill_circle({ cx, cy }, radius, fill);
     if (a) {
-        const char initial[2] = { ac_initial(a), '\0' };
-        canvas.text({ cx - radius, cy - radius, radius * 2, radius * 2 }, initial, font, t.accent,
-                    ui::AlignCenter | ui::AlignMiddle);
-    } else if (gUser.valid()) {
-        canvas.image(gUser, ui::Point { cx - 12, cy - 12 });
+        char letters[3];
+        initials_of(a, letters);
+        canvas.text({ cx - radius, cy - radius, radius * 2, radius * 2 }, letters, font,
+                    t.color("accent/soft-text", t.accent), ui::AlignCenter | ui::AlignMiddle);
+    } else if (gGuest.valid()) {
+        canvas.image(gGuest, ui::Point { cx - gGuest.width() / 2, cy - gGuest.height() / 2 });
     }
 }
 
@@ -600,30 +806,113 @@ void draw_card_shadow(ui::Canvas& canvas, const Rect& r) {
     }
 }
 
-void draw_status(ui::Canvas& canvas, bool full) {
-    const ui::Theme& t = ui::theme();
-    const int n = full ? 4 : 2;
-    const Rect r = status_rect(n);
-    canvas.fill_rounded(r, 14, with_alpha(t.window, 230));
-    canvas.frame(r, t.border, 1, 14);
-    const ui::Image* images[4] = { &gAccess, &gNetwork, &gVolume, &gPower };
-    const ui::Image* shown[4] = { full ? images[0] : images[1], full ? images[1] : images[2], images[2], images[3] };
-    for (int i = 0; i < n; ++i) {
-        const Rect b = status_button(n, i);
-        const bool on = full && i == 3 && (gPowerOpen || gHover == HitPower);
-        if (on) canvas.fill_rounded(b, 8, gPowerOpen ? t.accentSoft : t.subtle);
-        if (shown[i]->valid()) canvas.image(*shown[i], ui::Point { b.x + 8, b.y + 8 });
+// Text wrapped to r.width at spaces, a line every lineHeight px from r.y
+// (drawn when there is a canvas); the number of lines.
+int wrap_text(ui::Canvas* canvas, const Rect& r, const char* text, const ui::Font& font, ui::Color color, int lineHeight) {
+    int lines = 0;
+    const char* p = text;
+    while (*p) {
+        const char* lineEnd = p;
+        const char* scan = p;
+        while (*scan) {
+            const char* wordEnd = scan;
+            while (*wordEnd && *wordEnd != ' ') ++wordEnd;
+            if (lineEnd != p && font.width(p, static_cast<std::size_t>(wordEnd - p)) > r.width) break;
+            lineEnd = wordEnd;
+            scan = *wordEnd ? wordEnd + 1 : wordEnd;
+        }
+        if (canvas) {
+            char line[256];
+            std::size_t n = static_cast<std::size_t>(lineEnd - p);
+            if (n > sizeof(line) - 1) n = sizeof(line) - 1;
+            std::memcpy(line, p, n);
+            line[n] = '\0';
+            canvas->text({ r.x, r.y + lines * lineHeight, r.width, lineHeight }, line, font, color);
+        }
+        ++lines;
+        p = lineEnd;
+        while (*p == ' ') ++p;
     }
-    if (full && gPowerOpen) {
+    return lines;
+}
+
+void append_int(char* out, std::size_t size, int value) {
+    char rev[12];
+    int k = 0;
+    unsigned v = value < 0 ? 0u : static_cast<unsigned>(value);
+    do {
+        rev[k++] = static_cast<char>('0' + v % 10);
+        v /= 10;
+    } while (v && k < 11);
+    char digits[12];
+    for (int i = 0; i < k; ++i) digits[i] = rev[k - 1 - i];
+    digits[k] = '\0';
+    append(out, size, digits);
+}
+
+// The box under the password: the wait after too many tries, a notice
+// (forgot password, recovery key) or the wrong password with the tries left.
+void box_text(char* title, std::size_t titleSize, char* body, std::size_t bodySize) {
+    title[0] = body[0] = '\0';
+    if (waiting()) {
+        copy(title, titleSize, "Too many tries");
+        copy(body, bodySize, "Try again in ");
+        append_int(body, bodySize, static_cast<int>((gWaitUntil - now_ms() + 999) / 1000));
+        append(body, bodySize, " seconds.");
+        return;
+    }
+    if (gNotice == Notice::Forgot) {
+        copy(title, titleSize, "Forgot your password?");
+        copy(body, bodySize, "Someone with an administrator account can set a new one in Settings \xE2\x80\xBA Accounts.");
+        return;
+    }
+    if (gNotice == Notice::Recovery) {
+        copy(title, titleSize, "No recovery key");
+        copy(body, bodySize, "This account has no recovery key. Someone with an administrator account can set a new "
+                             "password in Settings \xE2\x80\xBA Accounts.");
+        return;
+    }
+    if (gError[0]) {
+        copy(title, titleSize, gError);
+        const int left = kMaxTries - gTries;
+        append_int(body, bodySize, left);
+        append(body, bodySize, left == 1 ? " try left before a 1-minute wait. " : " tries left before a 1-minute wait. ");
+        append(body, bodySize, "Check Caps Lock and keyboard layout (US).");
+    }
+}
+
+// The status pill, bottom right: the network, then switch user (a locked
+// session) or accessibility, then power and its menu.
+void draw_status(ui::Canvas& canvas, bool) {
+    const ui::Theme& t = ui::theme();
+    const Rect p = status_pill();
+    canvas.fill_rounded(p, 12, t.color("overlay/bg", t.window));
+    canvas.frame(p, t.color("overlay/border", t.border), 1, 12);
+    const ui::Color strong = t.color("text/strong", t.text);
+    const ui::Image& net = gNetworkOnline ? gNetwork : gNetworkOff;
+    if (net.valid()) canvas.image(net, ui::Point { p.x + 15, p.y + 15 });
+    canvas.text({ p.x + 37, p.y + 15, 200, 16 }, network_label(), t.fontSmallMedium(), strong);
+    const bool locked = gActive >= 0 && gPhase == Phase::Lock;
+    const ui::Image* icons[2] = { locked ? &gSwitchUser : &gAccess, &gPower };
+    const int hits[2] = { locked ? HitSwitch : HitAccess, HitPower };
+    for (int i = 0; i < 2; ++i) {
+        const Rect b = status_button(i);
+        const bool open = i == 1 && gPowerOpen;
+        if (open || gHover == hits[i]) canvas.fill_rounded(b, 8, open ? t.accentSoft : t.subtle);
+        if (icons[i]->valid()) canvas.image(*icons[i], ui::Point { b.x + 10, b.y + 10 });
+    }
+    if (gPowerOpen) {
         const Rect m = power_menu();
-        canvas.fill_rounded(m, t.cardRadius, t.window);
-        canvas.frame(m, t.border, 1, t.cardRadius);
+        canvas.fill_rounded(m, t.cardRadius, t.color("overlay/bg", t.window));
+        canvas.frame(m, t.color("overlay/border", t.border), 1, t.cardRadius);
         const char* labels[2] = { "Restart", "Shut down" };
-        const ui::Image* icons[2] = { &gRestart, &gPower };
+        const ui::Image* images[2] = { &gRestart, &gPower };
         for (int i = 0; i < 2; ++i) {
             const Rect it = power_item(i);
             if (gHover == HitPowerItem + i) canvas.fill_rounded(it, t.rowRadius, t.subtle);
-            if (icons[i]->valid()) canvas.image(*icons[i], ui::Point { it.x + 10, it.y + 10 });
+            if (images[i]->valid()) {
+                canvas.image(*images[i], ui::Point { it.x + 12, it.y + (it.height - images[i]->height()) / 2 });
+            }
             canvas.text({ it.x + 40, it.y, it.width - 48, it.height }, labels[i], t.font(), t.text);
         }
     }
@@ -631,28 +920,24 @@ void draw_status(ui::Canvas& canvas, bool full) {
 
 void date_text(char* out, std::size_t size);
 
+// The time in JetBrains Mono Medium 112 at -4% tracking (each figure 4.48 px
+// closer), the date under it in Inter SemiBold 18, top left.
 void draw_top(ui::Canvas& canvas) {
     const ui::Theme& t = ui::theme();
-    const Rect mark = { 32, 28, 36, 36 };
-    canvas.fill_rounded(mark, 10, t.accent);
-    if (gMark.valid()) canvas.image(gMark, ui::Point { mark.x + 8, mark.y + 8 });
-    canvas.text({ 80, 28, 200, 36 }, "InstantOS", heading(), t.accentText);
-    std::uint64_t ns = 0;
-    const std::uint64_t r = _syscall_impl(static_cast<std::uint64_t>(std::Syscall::GetUnixTimeNs), 0, 0, 0);
-    ns = r;
-    const std::uint64_t s = ns / 1000000000ull;
-    char clock[8] = { static_cast<char>('0' + (s / 3600 % 24) / 10), static_cast<char>('0' + (s / 3600 % 24) % 10), ':',
-                      static_cast<char>('0' + (s / 60 % 60) / 10), static_cast<char>('0' + (s / 60 % 60) % 10), '\0' };
-    canvas.text({ gW - 232, 22, 200, 28 }, clock, heading(), t.accentText, ui::AlignRight | ui::AlignMiddle);
+    // Local time, as Settings › Date & time says.
+    char clock[16] = {};
+    std::tz::clock_text(clock, sizeof(clock), std::tz::local_now(), false);
+    const ui::Font& big = gClockFont.valid() ? gClockFont : title();
+    canvas.text({ 96, 96, 480, 120 }, clock, big, t.text, ui::AlignLeft | ui::AlignMiddle, -4.48f);
     char date[48];
     date_text(date, sizeof(date));
-    canvas.text({ gW - 332, 50, 300, 18 }, date, t.fontSmall(), t.accentText, ui::AlignRight | ui::AlignMiddle);
+    canvas.text({ 96, 220, gW - 192, 24 }, date, semi18(), t.color("text/strong", t.text), ui::AlignLeft | ui::AlignMiddle,
+                -0.27f);
 }
 
-// Weekday, day month: "Friday, 27 November".
+// Weekday, day month: "Friday 27 November".
 void date_text(char* out, std::size_t size) {
-    const std::uint64_t ns = _syscall_impl(static_cast<std::uint64_t>(std::Syscall::GetUnixTimeNs), 0, 0, 0);
-    std::int64_t days = static_cast<std::int64_t>(ns / 1000000000ull / 86400);
+    std::int64_t days = std::tz::local_now() / 86400;
     static const char* const kDays[] = { "Thursday", "Friday", "Saturday", "Sunday", "Monday", "Tuesday", "Wednesday" };
     static const char* const kMonths[] = { "January", "February", "March", "April", "May", "June", "July",
                                            "August", "September", "October", "November", "December" };
@@ -666,145 +951,139 @@ void date_text(char* out, std::size_t size) {
     const int day = static_cast<int>(doy - (153 * mp + 2) / 5 + 1);
     const int month = static_cast<int>(mp < 10 ? mp + 3 : mp - 9);
     copy(out, size, weekday);
-    append(out, size, ", ");
-    char d[4] = { static_cast<char>(day >= 10 ? '0' + day / 10 : '0' + day), static_cast<char>(day >= 10 ? '0' + day % 10 : 0), 0, 0 };
-    append(out, size, d);
+    append(out, size, " ");
+    append_int(out, size, day);
     append(out, size, " ");
     append(out, size, kMonths[month - 1]);
 }
 
-void draw_lock(ui::Canvas& canvas) {
+// The password field: white, its 2 px ring in the accent (the danger after
+// a wrong password), bullets in Inter Medium 13, an ink caret, the eye that
+// shows the password; the arrow button beside it.
+void draw_password_field(ui::Canvas& canvas) {
     const ui::Theme& t = ui::theme();
-    const std::uint64_t ns = _syscall_impl(static_cast<std::uint64_t>(std::Syscall::GetUnixTimeNs), 0, 0, 0);
-    const std::uint64_t s = ns / 1000000000ull;
-    char clock[8] = { static_cast<char>('0' + (s / 3600 % 24) / 10), static_cast<char>('0' + (s / 3600 % 24) % 10), ':',
-                      static_cast<char>('0' + (s / 60 % 60) / 10), static_cast<char>('0' + (s / 60 % 60) % 10), '\0' };
-    const ui::Font& big = gClockFont.valid() ? gClockFont : title();
-    const int clockY = gH * 22 / 100;
-    canvas.text({ 0, clockY, gW, 136 }, clock, big, t.accentText, ui::AlignCenter | ui::AlignMiddle);
-    char date[48];
-    date_text(date, sizeof(date));
-    canvas.text({ 0, clockY + 140, gW, 36 }, date, heading(), t.accentText, ui::AlignCenter | ui::AlignMiddle);
-    // Who locked it.
-    int hintY = gH - 150;
-    if (gActive >= 0) {
-        const ac_account& a = gSessions[gActive].account;
-        const Rect pill = { (gW - 264) / 2, gH - 220, 264, 64 };
-        canvas.fill_rounded(pill, 32, with_alpha(t.window, 230));
-        canvas.frame(pill, t.border, 1, 32);
-        draw_avatar(canvas, pill.x + 32, pill.y + 32, 24, &a, t.fontTitle(), t.accentSoft);
-        canvas.text({ pill.x + 68, pill.y + 12, 180, 20 }, a.display_name, t.fontMedium(), t.text);
-        if (gLock.valid()) canvas.image(gLock, ui::Point { pill.x + 68, pill.y + 36 });
-        canvas.text({ pill.x + 88, pill.y + 32, 160, 20 }, "Locked", t.fontSmall(), t.textDim);
-        hintY = pill.bottom() + 16;
+    const Rect f = form_field();
+    const bool wait = waiting();
+    const bool error = gError[0] != '\0' && !wait;
+    canvas.fill_rounded(f, t.radius, wait ? t.subtle : t.field);
+    if (wait) canvas.frame(f, t.borderControl, 1, t.radius);
+    else canvas.frame(f, error ? t.danger : t.accent, 2, t.radius);
+    const Field& field = gFields[FPassword];
+    const Rect textRect = { f.x + 16, f.y, f.width - 16 - 44, f.height };
+    int caretX = f.x + 13;
+    if (field.length == 0) {
+        canvas.text({ f.x + 13, f.y, f.width - 60, f.height }, "Enter your password", t.font(), t.textDim);
+    } else if (gReveal) {
+        canvas.text(textRect, field.text, t.fontMedium(), t.text);
+        caretX = textRect.x + t.fontMedium().width(field.text);
+    } else {
+        char dots[3 * 64 + 1];
+        std::size_t n = 0;
+        for (std::size_t i = 0; i < field.length && n + 3 < sizeof(dots); ++i) {
+            if ((static_cast<unsigned char>(field.text[i]) & 0xC0) == 0x80) continue;
+            dots[n++] = '\xE2';
+            dots[n++] = '\x80';
+            dots[n++] = '\xA2';
+        }
+        dots[n] = '\0';
+        canvas.text(textRect, dots, t.fontMedium(), t.text);
+        caretX = textRect.x + t.fontMedium().width(dots);
     }
-    canvas.text({ 0, hintY, gW, 22 }, "Press any key or click to sign in", t.font(), t.accentText,
-                ui::AlignCenter | ui::AlignMiddle);
-    draw_status(canvas, false);
+    if (!wait && !error && caretX < f.right() - 44) canvas.fill({ caretX + 2, f.y + 11, 2, 18 }, t.text);
+    const Rect eye = form_eye();
+    if (gHover == HitEye) canvas.fill_rounded(eye, 6, t.subtle);
+    const ui::Image& eyeIcon = gReveal && gEyeOff.valid() ? gEyeOff : gEye;
+    if (eyeIcon.valid()) canvas.image(eyeIcon, ui::Point { eye.x + 6, eye.y + 6 });
+    const Rect go = form_go();
+    canvas.fill_rounded(go, t.radius, wait ? t.subtle : gHover == HitGo ? t.accentHover : t.accent);
+    if (gGo.valid()) canvas.image(gGo, ui::Point { go.x + 12, go.y + 12 });
 }
 
-void draw_sign_in(ui::Canvas& canvas) {
+// A link: Inter Medium 13 in the deep accent, a soft fill under the pointer.
+void draw_link(ui::Canvas& canvas, const Rect& r, const char* label, bool hover) {
     const ui::Theme& t = ui::theme();
-    draw_top(canvas);
-    const Rect c = card_rect();
-    draw_card_shadow(canvas, c);
-    canvas.fill_rounded(c, 16, with_alpha(t.window, 242));
-    canvas.frame(c, t.border, 1, 16);
-    const bool wait = waiting();
-    if (gOtherUser) {
-        draw_avatar(canvas, c.x + 216, c.y + 60, 32, nullptr, title(), t.subtle);
-        canvas.text({ c.x, c.y + 100, c.width, 32 }, "Other user", heading(), t.text, ui::AlignCenter | ui::AlignMiddle);
-        canvas.text({ c.x + 32, c.y + field_y() - 84, 200, 18 }, "User name", t.fontSmallMedium(), t.text);
-        draw_text_field(canvas, { c.x + 32, c.y + field_y() - 64, 368, 40 }, gFields[FOtherName],
-                        gFocusField == FOtherName, false, false, nullptr);
-        draw_text_field(canvas, { c.x + 32, c.y + field_y(), 368, 40 }, gFields[FPassword], gFocusField == FPassword,
-                        gError[0] != '\0', false, "Password");
-        if (gError[0]) canvas.text({ c.x + 32, c.y + field_y() + 44, 368, 18 }, gError, t.fontSmall(), t.danger);
-        draw_button(canvas, { c.x + 32, c.y + button_y() + (gError[0] ? 12 : 0), 368, 40 }, "Sign in", true, false,
-                    gHover == HitButton);
-        return;
-    }
+    if (hover) canvas.fill_rounded({ r.x - 8, r.y, r.width + 16, r.height }, t.radius, t.subtle);
+    canvas.text({ r.x, r.y + 8, r.width + 4, 16 }, label, t.fontMedium(), t.color("accent/soft-text", t.accent));
+}
+
+// The account, its password and what goes with it (Figma 01, 10).
+void draw_form(ui::Canvas& canvas) {
+    const ui::Theme& t = ui::theme();
     if (gUserCount == 0) {
-        canvas.text(c, "There are no accounts to sign in to.", t.font(), t.textDim, ui::AlignCenter | ui::AlignMiddle);
+        canvas.text({ 96, form_top(), gW - 192, 24 }, "There are no accounts to sign in to.", t.font(), t.textDim);
         return;
     }
     const ac_account& u = gUsers[gSelected];
-    draw_avatar(canvas, c.x + 216, c.y + 76, 48, &u, title(), t.accentSoft);
-    canvas.text({ c.x, c.y + 136, c.width, 34 }, u.display_name, heading(), t.text, ui::AlignCenter | ui::AlignMiddle);
+    const int top = form_top();
+    draw_avatar(canvas, 96 + 24, top + 24, 24, &u, t.fontTitle(), t.accentSoft);
+    canvas.text({ 156, top + 3, gW - 252, 24 }, u.display_name[0] ? u.display_name : u.name, semi18(), t.text,
+                ui::AlignLeft | ui::AlignMiddle, -0.27f);
     char sub[96] = {};
     copy(sub, sizeof(sub), u.name);
-    append(sub, sizeof(sub), (u.flags & AC_ADMIN) ? " \xC2\xB7 Administrator" : " \xC2\xB7 Standard user");
-    canvas.text({ c.x, c.y + 172, c.width, 18 }, sub, t.fontSmall(), t.textDim, ui::AlignCenter | ui::AlignMiddle);
-    if (u.flags & AC_NO_PASSWORD) {
-        draw_button(canvas, { c.x + 32, c.y + button_y(), 368, 40 }, "Sign in", true, false, gHover == HitButton);
+    append(sub, sizeof(sub), " \xC2\xB7 this PC");
+    canvas.text({ 156, top + 29, gW - 252, 16 }, sub, t.fontSmall(), t.textDim);
+    if (!form_needs_password()) {
+        draw_button(canvas, form_sign_in(), "Sign in", true, false, gHover == HitButton);
         ac_status_info st = {};
         ac_status(&st);
-        const bool live = (st.flags & AC_LIVE) != 0;
-        canvas.text({ c.x + 32, c.y + button_y() + 52, 368, 18 },
-                    live ? "Changes last until you restart." : "This account has no password.", t.fontSmall(), t.textDim,
-                    ui::AlignCenter | ui::AlignMiddle);
-        if (live) {
-            canvas.text({ c.x + 32, c.y + button_y() + 70, 368, 18 }, "Install InstantOS to keep them.", t.fontSmall(),
-                        t.textDim, ui::AlignCenter | ui::AlignMiddle);
+        if (st.flags & AC_LIVE) {
+            canvas.text({ 96, form_links_y(), 360, 16 }, "Changes last until you restart. Install Zandex to keep them.",
+                        t.fontSmall(), t.textDim);
         }
         return;
     }
-    const Rect field = { c.x + 32, c.y + field_y(), 368, 40 };
-    draw_text_field(canvas, field, gFields[FPassword], !wait, gError[0] != '\0', wait, "Password");
-    int lineY = field.bottom() + 10;
-    if (wait) {
-        const int left = static_cast<int>((gWaitUntil - now_ms() + 999) / 1000);
-        char text[96] = "Five wrong passwords. Try again in ";
-        char n[8] = {};
-        int k = 0;
-        int v = left;
-        char rev[8];
-        do {
-            rev[k++] = static_cast<char>('0' + v % 10);
-            v /= 10;
-        } while (v && k < 7);
-        for (int i = 0; i < k; ++i) n[i] = rev[k - 1 - i];
-        append(text, sizeof(text), n);
-        append(text, sizeof(text), " s.");
-        if (gClock.valid()) canvas.image(gClock, ui::Point { field.x, lineY + 1 });
-        canvas.text({ field.x + 22, lineY, 346, 18 }, text, t.fontSmall(), t.textDim);
-    } else if (gError[0]) {
-        if (gAlert.valid()) canvas.image(gAlert, ui::Point { field.x, lineY + 1 });
-        canvas.text({ field.x + 22, lineY, 346, 18 }, gError, t.fontSmall(), t.danger);
+    draw_password_field(canvas);
+    if (form_has_box()) {
+        const Rect b = form_box();
+        const bool info = !waiting() && gNotice != Notice::None;
+        const ui::Color fg = info ? t.info : t.danger;
+        canvas.fill_rounded(b, 8, info ? t.infoSoft : t.dangerSoft);
+        const ui::Image& mark = info ? gNoticeIcon : gErrorIcon;
+        if (mark.valid()) canvas.image(mark, ui::Point { b.x + 12, b.y + 14 });
+        char title[64], body[200];
+        box_text(title, sizeof(title), body, sizeof(body));
+        canvas.text({ b.x + 34, b.y + 12, b.width - 46, 20 }, title, semi13(), fg);
+        if (body[0]) wrap_text(&canvas, { b.x + 12, b.y + 38, 330, 16 }, body, t.fontSmall(), fg, 16);
     } else if (gCaps) {
-        if (gArrowUp.valid()) canvas.image(gArrowUp, ui::Point { field.x, lineY + 1 });
-        canvas.text({ field.x + 22, lineY, 346, 18 }, "Caps Lock is on.", t.fontSmall(), t.warning);
+        const Rect c = form_caps();
+        canvas.fill_rounded(c, 4, t.warningSoft);
+        if (gCapsAlert.valid()) canvas.image(gCapsAlert, ui::Point { c.x + 8, c.y + 5 });
+        canvas.text({ c.x + 28, c.y + 4, c.width - 32, 16 }, "Caps Lock is on", t.fontSmallMedium(), t.warning);
     }
-    draw_button(canvas, { c.x + 32, c.y + button_y(), 368, 40 }, "Sign in", true, wait, gHover == HitButton);
-    canvas.text({ c.x + 32, c.y + button_y() + 52, 368, 18 }, "Forgot your password?", t.fontSmall(), t.textDim,
-                ui::AlignCenter | ui::AlignMiddle);
-    canvas.text({ c.x + 32, c.y + button_y() + 70, 368, 18 }, "An administrator can set a new one in Settings.",
-                t.fontSmall(), t.textDim, ui::AlignCenter | ui::AlignMiddle);
+    draw_link(canvas, forgot_link(), "Forgot password", gHover == HitForgot);
+    if (recovery_shown()) draw_link(canvas, recovery_link(), "Use recovery key", gHover == HitRecovery);
 }
 
-void draw_users(ui::Canvas& canvas) {
+// Who's using this PC: a card for each account (Figma 11).
+void draw_choose(ui::Canvas& canvas) {
     const ui::Theme& t = ui::theme();
-    const Rect r = users_rect();
-    canvas.fill_rounded(r, 12, with_alpha(t.window, 225));
-    canvas.frame(r, t.border, 1, 12);
+    // The device's name (Settings: Home, Rename), "zandex" until renamed.
+    char host[64] = {};
+    if (is_get("device.name", host, sizeof(host)) <= 0 || !host[0]) copy(host, sizeof(host), "zandex");
+    char heading[120] = "Who\xE2\x80\x99s using ";
+    append(heading, sizeof(heading), host);
+    append(heading, sizeof(heading), "?");
+    canvas.text(users_title(), heading, semi18(), t.text, ui::AlignLeft | ui::AlignMiddle, -0.27f);
     for (int i = 0; i < gUserCount; ++i) {
-        const Rect row = user_row(i);
-        const bool on = !gOtherUser && i == gSelected;
-        if (on) {
-            canvas.fill_rounded(row, 8, t.accentSoft);
-            canvas.fill_rounded({ row.x, row.y + 16, 3, 16 }, 2, t.accent);
-        } else if (gHover == HitUser + i) {
-            canvas.fill_rounded(row, 8, t.subtle);
-        }
-        draw_avatar(canvas, row.x + 28, row.y + 24, 18, &gUsers[i], t.fontMedium(), on ? t.window : t.accentSoft);
-        canvas.text({ row.x + 56, row.y + 6, row.width - 64, 20 }, gUsers[i].display_name, on ? t.fontMedium() : t.font(), t.text);
-        const bool signedIn = session_of(gUsers[i].uid) >= 0;
-        canvas.text({ row.x + 56, row.y + 26, row.width - 64, 16 }, signedIn ? "Signed in" : gUsers[i].name, t.fontSmall(),
-                    signedIn ? t.success : t.textDim);
+        const Rect c = user_card(i);
+        if (c.right() > gW - 32) break;
+        const ac_account& u = gUsers[i];
+        const bool on = i == gSelected;
+        const bool hover = gHover == HitUser + i;
+        canvas.fill_rounded(c, 14, on ? t.selection : hover ? t.subtle : t.color("overlay/bg", t.window));
+        canvas.frame(c, on ? t.accent : t.color("overlay/border", t.border), on ? 2 : 1, 14);
+        const bool noPassword = (u.flags & AC_NO_PASSWORD) != 0;
+        const bool guest = std::strcmp(u.name, "guest") == 0 || std::strcmp(u.name, "live") == 0;
+        draw_avatar(canvas, c.x + 75, c.y + 18 + 28, 28, guest ? nullptr : &u, semi18(), guest ? t.subtle : t.accentSoft);
+        canvas.text({ c.x + 8, c.y + 84, c.width - 16, 20 }, u.display_name[0] ? u.display_name : u.name, semi13(), t.text,
+                    ui::AlignCenter | ui::AlignMiddle);
+        const int session = session_of(u.uid);
+        const char* what = session >= 0 ? (gPhase == Phase::Lock && session == gActive ? "Signed in \xC2\xB7 locked" : "Signed in")
+                           : noPassword        ? "No password"
+                           : (u.flags & AC_ADMIN) ? "Administrator"
+                                                  : "Standard user";
+        canvas.text({ c.x + 8, c.y + 114, c.width - 16, 16 }, what, t.fontSmall(), t.textDim, ui::AlignCenter | ui::AlignMiddle);
     }
-    const Rect other = other_row();
-    if (gOtherUser || gHover == HitOther) canvas.fill_rounded(other, 8, gOtherUser ? t.accentSoft : t.subtle);
-    canvas.text({ other.x + 10, other.y, other.width - 20, other.height }, "Other user\xE2\x80\xA6", t.fontMedium(), t.accent);
 }
 
 // The mark on its accent tile, `size` square (glyph 20, 24 or 40 px).
@@ -840,7 +1119,7 @@ void draw_welcome(ui::Canvas& canvas) {
     draw_mark(canvas, (gW - 72) / 2, y, 72);
     const ui::Font& hero = gHeroFont.valid() ? gHeroFont : title();
     const ui::Font& lead = gLeadFont.valid() ? gLeadFont : t.font();
-    canvas.text({ 0, y + 72 + 22, gW, 56 }, "Welcome to InstantOS", hero, t.text, ui::AlignCenter | ui::AlignMiddle);
+    canvas.text({ 0, y + 72 + 22, gW, 56 }, "Welcome to Zandex", hero, t.text, ui::AlignCenter | ui::AlignMiddle);
     canvas.text({ 0, y + 72 + 22 + 56 + 6, gW, 26 }, "Let's get this PC ready for you. It takes about a minute.", lead,
                 t.text, ui::AlignCenter | ui::AlignMiddle);
     const Rect b = ob_start();
@@ -860,7 +1139,7 @@ void draw_steps_card(ui::Canvas& canvas) {
     pane.fill_rounded(c, 16, t.accentSoft);
     canvas.frame(c, t.border, 1, 16);
     draw_mark(canvas, c.x + 32, c.y + 32, 44);
-    canvas.text({ c.x + 32, c.y + 98, 236, 22 }, "Set up InstantOS", t.fontTitle(), t.text);
+    canvas.text({ c.x + 32, c.y + 98, 236, 22 }, "Set up Zandex", t.fontTitle(), t.text);
     const char* steps[3] = { "Welcome", "Your account", "Root password" };
     const int now = gStep == Step::Account ? 1 : 2;
     for (int i = 0; i < 3; ++i) {
@@ -1044,6 +1323,8 @@ void setup_key(const std::KeyEvent& key, bool ctrl, bool shift) {
 
 // ---- the compositor's calls --------------------------------------------------------------
 
+void account_initials(const ac_account* account, char* out) { initials_of(account, out); }
+
 void greeter_start(bool enabled, std::uint32_t width, std::uint32_t height) {
     gEnabled = enabled;
     gW = static_cast<int>(width);
@@ -1063,6 +1344,10 @@ void greeter_start(bool enabled, std::uint32_t width, std::uint32_t height) {
         sign_in(account);
         return;
     }
+    if ((st.flags & AC_NEEDS_SETUP) && take_installer_account()) {
+        read_users();
+        ac_status(&st);
+    }
     if (st.flags & AC_NEEDS_SETUP) {
         write_str("[greeter] first start: make an account\n");
         enter(Phase::Setup);
@@ -1075,8 +1360,8 @@ void greeter_start(bool enabled, std::uint32_t width, std::uint32_t height) {
             return;
         }
     }
-    write_str("[greeter] lock screen\n");
-    enter(Phase::Lock);
+    write_str("[greeter] sign-in\n");
+    enter(Phase::SignIn);
 }
 
 namespace {
@@ -1087,7 +1372,7 @@ std::Handle gTickQueue = fail;
 void tick_loop(void*) {
     for (;;) {
         std::sleep(1000);
-        if (greeter_active() && gTickQueue != fail) {
+        if ((greeter_active() || overlays_ticking()) && gTickQueue != fail) {
             std::IPCMessage wake = {};
             std::queue_send(gTickQueue, &wake, false);
         }
@@ -1123,11 +1408,17 @@ std::Handle gSettingsWakeQueue = fail;
 void settings_watch_loop(void*) {
     for (;;) {
         const std::int32_t seen = is_sequence();
+        const std::uint64_t asked = std::gettime();
         is_wait(seen, 60000);
         if (is_sequence() != seen && gSettingsWakeQueue != fail) {
             std::IPCMessage wake = {};
             std::queue_send(gSettingsWakeQueue, &wake, false);
         }
+        // is_wait can come back at once (no settings service yet, the word
+        // moving while settings are written, an interruption): never spin,
+        // which starved the compositor on one CPU (boot hung on its fade,
+        // the input queue filled), and never flood the event queue.
+        if (std::gettime() - asked < 5) std::sleep(20);
     }
 }
 }  // namespace
@@ -1300,58 +1591,52 @@ bool greeter_key(const std::Event& event, Rect* dirty) {
     changed();
     const std::uint16_t k = key.keycode;
     const bool modifierOnly = k >= std::KeyLeftControl && k <= std::KeyRightSuper;
-    if (gPhase == Phase::Lock) {
-        if (!modifierOnly && k != std::KeyCapsLock) {
-            gPhase = Phase::SignIn;
-            if (gActive >= 0) {
-                const int i = find_user(gSessions[gActive].account.uid);
-                if (i >= 0) gSelected = i;
-            }
-            gFocusField = FPassword;
-        }
-        return true;
-    }
     if (gPhase == Phase::Setup) {
         setup_key(key, ctrl, shift);
         return true;
     }
-    // Sign-in.
-    if (k == std::KeyEscape) {
-        if (gPowerOpen) gPowerOpen = false;
-        else if (gOtherUser) gOtherUser = false;
-        else {
-            gPhase = Phase::Lock;
-            clear_field(FPassword);
-            gError[0] = '\0';
+    (void)modifierOnly;
+    // Lock and sign-in. The cards: arrows move, Enter picks; Escape goes
+    // back to the locked account's form.
+    if (gChoosing) {
+        if (gUserCount > 0 && (k == std::KeyLeft || k == std::KeyUp)) {
+            gSelected = (gSelected + gUserCount - 1) % gUserCount;
+        } else if (gUserCount > 0 && (k == std::KeyRight || k == std::KeyDown || k == std::KeyTab)) {
+            gSelected = (gSelected + 1) % gUserCount;
+        } else if (k == std::KeyEnter || k == std::KeypadEnter || k == std::KeySpace) {
+            choose_account(gSelected);
+        } else if (k == std::KeyEscape) {
+            if (gPowerOpen) {
+                gPowerOpen = false;
+            } else if (gPhase == Phase::Lock && gActive >= 0) {
+                const int i = find_user(gSessions[gActive].account.uid);
+                if (i >= 0) choose_account(i);
+            }
         }
         return true;
     }
-    if (gOtherUser && k == std::KeyTab) {
-        gFocusField = gFocusField == FOtherName ? FPassword : FOtherName;
-        return true;
-    }
-    if (!gOtherUser && (k == std::KeyUp || k == std::KeyDown) && gUserCount > 1) {
-        gSelected = (gSelected + (k == std::KeyDown ? 1 : gUserCount - 1)) % gUserCount;
-        clear_field(FPassword);
-        gError[0] = '\0';
+    if (k == std::KeyEscape) {
+        if (gPowerOpen) gPowerOpen = false;
+        else if (gNotice != Notice::None) gNotice = Notice::None;
+        else if (gUserCount > 1) show_accounts();
+        else clear_field(FPassword);
         return true;
     }
     if (k == std::KeyEnter || k == std::KeypadEnter) {
-        if (gOtherUser && gFocusField == FOtherName) gFocusField = FPassword;
-        else try_sign_in();
+        try_sign_in();
         return true;
     }
-    const int field = gOtherUser ? gFocusField : FPassword;
-    if (waiting()) return true;
+    if (!form_needs_password() || waiting()) return true;
     if (k == std::KeyBackspace) {
-        backspace(field, ctrl);
+        backspace(FPassword, ctrl);
         return true;
     }
     if (!ctrl && key.text[0]) {
         char text[sizeof(key.text) + 1] = {};
         std::memcpy(text, key.text, sizeof(key.text));
-        type_into(field, text);
+        type_into(FPassword, text);
         if (gError[0]) gError[0] = '\0';
+        if (gNotice != Notice::None) gNotice = Notice::None;
     }
     return true;
 }
@@ -1369,14 +1654,6 @@ bool greeter_pointer(const std::Event& event, std::uint16_t previousButtons, Rec
     if ((pressed & 0x1u) == 0) return true;
     *dirty = { 0, 0, gW, gH };
     changed();
-    if (gPhase == Phase::Lock) {
-        gPhase = Phase::SignIn;
-        if (gActive >= 0) {
-            const int i = find_user(gSessions[gActive].account.uid);
-            if (i >= 0) gSelected = i;
-        }
-        return true;
-    }
     if (gPhase == Phase::Setup) {
         if (hit >= HitPowerItem && hit < HitPowerItem + 2) {
             power_action(hit - HitPowerItem);
@@ -1411,24 +1688,21 @@ bool greeter_pointer(const std::Event& event, std::uint16_t previousButtons, Rec
     }
     gPowerOpen = false;
     if (hit >= HitUser && hit < HitUser + gUserCount) {
-        gSelected = hit - HitUser;
-        gOtherUser = false;
-        gError[0] = '\0';
-        clear_field(FPassword);
-        gFocusField = FPassword;
-    } else if (hit == HitOther) {
-        gOtherUser = true;
-        gError[0] = '\0';
-        clear_field(FPassword);
-        clear_field(FOtherName);
-        gFocusField = FOtherName;
-    } else if (hit == HitField) {
-        gFocusField = FPassword;
-    } else if (hit == HitField + 100) {
-        gFocusField = FOtherName;
-    } else if (hit == HitButton) {
+        choose_account(hit - HitUser);
+    } else if (hit == HitSwitch) {
+        show_accounts();
+    } else if (hit == HitEye) {
+        gReveal = !gReveal;
+    } else if (hit == HitGo || hit == HitButton) {
         try_sign_in();
+    } else if (hit == HitForgot) {
+        gNotice = gNotice == Notice::Forgot ? Notice::None : Notice::Forgot;
+        gError[0] = '\0';
+    } else if (hit == HitRecovery) {
+        gNotice = gNotice == Notice::Recovery ? Notice::None : Notice::Recovery;
+        gError[0] = '\0';
     }
+    // HitAccess: the accessibility options are not designed yet.
     return true;
 }
 
@@ -1437,17 +1711,17 @@ void draw_greeter(ui::Canvas& canvas, const DesktopBackground* background) {
     load_assets();
     const ui::Theme& t = ui::theme();
     draw_background(canvas, background);
-    // A veil, so the white text and the cards read on any picture.
-    if (gPhase != Phase::Setup) {
-        canvas.fill({ 0, 0, gW, gH }, with_alpha(t.text, gPhase == Phase::Lock ? 56 : 40));
+    // Over a picture of the user's own, a light veil in the wallpaper colour
+    // so the dark text reads; the theme's wallpaper needs none.
+    if (gPhase != Phase::Setup && background && std::strcmp(background->currentPath, kThemeWallpaper) != 0) {
+        canvas.fill({ 0, 0, gW, gH }, with_alpha(t.color("wallpaper/base", t.window), 150));
     }
     switch (gPhase) {
     case Phase::Lock:
-        draw_lock(canvas);
-        break;
     case Phase::SignIn:
-        draw_sign_in(canvas);
-        draw_users(canvas);
+        draw_top(canvas);
+        if (gChoosing) draw_choose(canvas);
+        else draw_form(canvas);
         draw_status(canvas, true);
         break;
     case Phase::Setup:

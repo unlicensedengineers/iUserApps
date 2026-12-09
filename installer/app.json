@@ -1,15 +1,15 @@
 // Install InstantOS, /Apps/Installer: put InstantOS on the PC from the live
 // system (instant-install with a window). The live image opens it at sign-in.
 {
-	"name": "Install InstantOS",
+	"name": "Install Zandex",
 	"description": {
-		"default": "Put InstantOS on this PC, or update the one that is there",
-		"fr-FR": "Installer InstantOS sur ce PC, ou mettre à jour celui qui y est",
+		"default": "Put Zandex on this PC, or update the one that is there",
+		"fr-FR": "Installer Zandex sur ce PC, ou mettre à jour celui qui y est",
 	},
 	"launch": "installer.app",
 	"icon": "installer.svg",
 	"keywords": ["install", "setup", "update", "partition", "disk"],
 	"extra": {
-		"window": "Install InstantOS",
+		"window": "Install Zandex",
 	},
 }

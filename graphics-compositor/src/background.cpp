@@ -1,4 +1,6 @@
 #include "common.hpp"
+#include <svg_renderer.hpp>
+#include <ui/wallpaper.hpp>
 
 namespace {
 
@@ -35,10 +37,10 @@ ui::Color mix(ui::Color a, ui::Color b, int weight, int total) {
     return { channel(a.b, b.b), channel(a.g, b.g), channel(a.r, b.r), 255 };
 }
 
-// The theme's wallpaper (Aster: Figma 01's), at any size: a diagonal
-// gradient of three stops, then two wide rounded shapes, an arc and a fold,
-// placed as on the 1440x1000 frame and scaled to the screen.
 void draw_theme_wallpaper(ui::Canvas& canvas) {
+    if (ui::draw_mark_wallpaper(canvas)) {
+        return;
+    }
     const ui::Theme& t = ui::theme();
     const int w = canvas.width();
     const int h = canvas.height();

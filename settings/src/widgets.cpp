@@ -3,6 +3,7 @@
 #include "settings.hpp"
 
 #include <fcntl.h>
+#include <instantos/accounts.h>
 #include <instantos/paths.h>
 
 namespace settings {
@@ -221,16 +222,45 @@ void Row::paint(ui::Canvas& canvas) {
     if (divider_) {
         canvas.fill({ indent_ ? 52 : 0, 0, indent_ ? w - 52 : w, 1 }, t.divider);
     }
+    // The design's row: a 16 px icon at 16, the text at 44.
     int x = 16;
-    if (icon_) {
-        if (const ui::Image* image = icon(icon_, unavailable_ ? t.textDisabled : t.text, 20)) {
-            canvas.image(*image, ui::Point { 16, (h - 20) / 2 });
+    const Color strong = t.color("text/strong", t.text);
+    if (radio_ >= 0) {
+        const ui::Point c = { 16 + 9, h / 2 };
+        if (radio_ > 0) {
+            canvas.fill_circle(c, 9, unavailable_ ? t.textDisabled : t.accent);
+            canvas.fill_circle(c, 3, t.accentText);
+        } else {
+            canvas.fill_circle(c, 9, hovered() && !unavailable_ ? t.textDim : t.borderControl);
+            canvas.fill_circle(c, 8, t.window);
         }
-        x = 52;
+        x = 46;
+    } else if (avatar_[0]) {
+        const ui::Point c = { 16 + 18, h / 2 };
+        canvas.fill_circle(c, 18, t.accentSoft);
+        canvas.text({ 16, h / 2 - 8, 36, 16 }, avatar_, t.fontSmallMedium(), t.color("accent/soft-text", t.accent),
+                    ui::AlignCenter | ui::AlignMiddle);
+        x = 64;
+    } else if (tile_) {
+        canvas.fill_rounded({ 16, (h - 28) / 2, 28, 28 }, 6, t.subtle);
+        if (const ui::Image* image = icon(tile_, tileColor_, 14)) {
+            canvas.image(*image, ui::Point { 23, (h - 14) / 2 });
+        }
+        x = 56;
+    } else if (icon_) {
+        if (const ui::Image* image = icon(icon_, unavailable_ ? t.textDisabled : strong, 16)) {
+            canvas.image(*image, ui::Point { 16, (h - 16) / 2 });
+        }
+        x = 44;
     } else if (indent_) {
-        x = 52;
+        x = 44;
     }
-    const int right = valueRight_ > 0 ? valueRight_ : (link_ ? w - 44 : w - 16);
+    int right = valueRight_ > 0 ? valueRight_ : (link_ ? w - 44 : w - 16);
+    if (chip_[0]) {
+        const int cw = chip_width(chipIcon_, chip_);
+        draw_chip(canvas, right - cw, (h - 22) / 2, chipIcon_, chip_, chipFill_, chipInk_);
+        right -= cw + 12;
+    }
     int valueWidth = 0;
     if (value_[0]) {
         valueWidth = t.font().width(value_) + 12;
@@ -241,14 +271,14 @@ void Row::paint(ui::Canvas& canvas) {
     const int textWidth = right - valueWidth - x - 8;
     const Color titleColor = unavailable_ ? t.textDisabled : t.text;
     if (description_[0]) {
-        canvas.text({ x, h / 2 - 20, textWidth, 20 }, title_, t.font(), titleColor);
-        canvas.text({ x, h / 2 + 1, textWidth, 18 }, description_, t.fontSmall(),
+        canvas.text({ x, (h - 38) / 2, textWidth, 20 }, title_, t.font(), titleColor);
+        canvas.text({ x, (h - 38) / 2 + 22, textWidth, 16 }, description_, t.fontSmall(),
                     unavailable_ ? t.textDisabled : t.textDim);
     } else {
         canvas.text({ x, 0, textWidth, h }, title_, t.font(), titleColor);
     }
     if (link_) {
-        if (const ui::Image* chevron = icon("chevron", hovered() ? t.text : t.textDim, 16)) {
+        if (const ui::Image* chevron = icon("chevron-right", hovered() ? t.text : t.textDim, 16)) {
             canvas.image(*chevron, ui::Point { w - 32, (h - 16) / 2 });
         }
     }
@@ -260,7 +290,7 @@ Rect Row::focus_ring(int* radius) const {
 }
 
 bool Row::key_down(const ui::KeyEvent& key) {
-    if (link_ && (key.key == std::KeyEnter || key.key == std::KeypadEnter || key.key == std::KeySpace)) {
+    if ((link_ || radio_ >= 0) && (key.key == std::KeyEnter || key.key == std::KeypadEnter || key.key == std::KeySpace)) {
         if (on_click) on_click();
         return true;
     }
@@ -268,7 +298,7 @@ bool Row::key_down(const ui::KeyEvent& key) {
 }
 
 void Row::mouse_up(const ui::MouseEvent& mouse) {
-    if (link_ && mouse.button == ui::MouseLeft && Rect { 0, 0, bounds().width, bounds().height }.contains(mouse.x, mouse.y)) {
+    if ((link_ || radio_ >= 0) && mouse.button == ui::MouseLeft && Rect { 0, 0, bounds().width, bounds().height }.contains(mouse.x, mouse.y)) {
         if (on_click) on_click();
     }
 }
@@ -295,35 +325,56 @@ StatusCard& StatusCard::set_detail(const char* text) {
     return *this;
 }
 
+// The design's top card (Figma Settings 04 "Connected"): a 40 px tile (r10)
+// at 17, the name in SemiBold 18 with its chip, a detail line under it.
 void StatusCard::paint(ui::Canvas& canvas) {
     Card::paint(canvas);
     const ui::Theme& t = ui::theme();
     const int h = bounds().height;
-    int x = 20;
+    int x = 17;
     const bool atTop = bar_ >= 0 || alignTop_;
     if (icon_) {
-        const Rect tile = { 20, atTop ? 20 : (h - 48) / 2, 48, 48 };
-        canvas.fill_rounded(tile, t.cardRadius, tile_);
-        if (const ui::Image* image = icon(icon_, glyph_, 24)) {
-            canvas.image(*image, ui::Point { tile.x + 12, tile.y + 12 });
+        const Rect tile = { 17, atTop ? 19 : (h - 40) / 2, 40, 40 };
+        canvas.fill_rounded(tile, 10, tile_);
+        if (const ui::Image* image = icon(icon_, glyph_, 20)) {
+            canvas.image(*image, ui::Point { tile.x + 10, tile.y + 10 });
         }
-        x = 84;
+        x = 73;
     }
-    const int right = textRight_ > 0 ? textRight_ : bounds().width - 20;
-    const ui::Font& font = headlineFont_ ? *headlineFont_ : t.fontHeading();
-    const int top = alignTop_ || bar_ >= 0 ? 20 : (h - 48) / 2;
-    canvas.text({ x, top, right - x, 28 }, headline_, font, t.text);
-    canvas.text({ x, top + 28, right - x, 20 }, detail_, t.fontSmall(), t.textDim);
+    const int right = textRight_ > 0 ? textRight_ : bounds().width - 17;
+    const ui::Font& font = headlineFont_ ? *headlineFont_ : heading18();
+    const int top = atTop ? 17 : (h - 44) / 2;
+    canvas.text({ x, top, right - x, 24 }, headline_, font, t.text, ui::AlignLeft | ui::AlignMiddle, -0.27f);
+    if (chipText_) {
+        const int cx = x + font.width(headline_) + 8;
+        if (cx + chip_width(chipIcon_, chipText_) <= right) draw_chip(canvas, cx, top + 1, chipIcon_, chipText_, chipFill_, chipInk_);
+    }
+    canvas.text({ x, top + 28, right - x, 16 }, detail_, detailMono_ ? mono11() : t.fontSmall(), t.textDim);
     if (bar_ >= 0) {
-        const Rect track = { x, top + 58, right - x, 10 };
-        canvas.fill_rounded(track, 5, t.subtle);
-        canvas.frame(track, t.border, 1, 5);
+        const Rect track = { x, top + 56, right - x, 6 };
+        canvas.fill_rounded(track, 3, t.subtle);
         const int used = track.width * (bar_ > 1000 ? 1000 : bar_) / 1000;
         if (used > 0) {
-            canvas.fill_rounded({ track.x, track.y, used < 10 ? 10 : used, track.height }, 5,
+            canvas.fill_rounded({ track.x, track.y, used < 6 ? 6 : used, track.height }, 3,
                                 bar_ > 900 ? t.danger : t.accent);
         }
     }
+}
+
+int chip_width(const char* iconName, const char* text) {
+    return (iconName ? 6 + 14 + 4 : 8) + ui::theme().fontSmallMedium().width(text) + 8;
+}
+
+void draw_chip(ui::Canvas& canvas, int x, int y, const char* iconName, const char* text, Color fill, Color ink) {
+    const ui::Theme& t = ui::theme();
+    const int w = chip_width(iconName, text);
+    canvas.fill_rounded({ x, y, w, 22 }, 4, fill);
+    int tx = x + 8;
+    if (iconName) {
+        if (const ui::Image* i = icon(iconName, ink, 14)) canvas.image(*i, ui::Point { x + 6, y + 4 });
+        tx = x + 24;
+    }
+    canvas.text({ tx, y + 3, w - (tx - x), 16 }, text, t.fontSmallMedium(), ink);
 }
 
 // ---- Thumb -------------------------------------------------------------------------
@@ -439,6 +490,64 @@ void Swatches::mouse_move(const ui::MouseEvent& mouse) {
 
 void Swatches::mouse_up(const ui::MouseEvent& mouse) {
     if (mouse.button == ui::MouseLeft) choose(at(mouse.x, mouse.y));
+}
+
+}  // namespace settings
+
+namespace settings {
+
+namespace {
+const ui::Font& em_font(ui::Font& font, bool& tried, const char* file, float size, const ui::Font& fallback) {
+    if (!tried) {
+        tried = true;
+        char path[160] = INSTANTOS_FONTS_DIR;
+        append(path, sizeof(path), file);
+        font.load_em(path, size);
+    }
+    return font.valid() ? font : fallback;
+}
+}  // namespace
+
+const ui::Font& semi13() {
+    static ui::Font f;
+    static bool tried = false;
+    return em_font(f, tried, "Inter-SemiBold.ttf", 13.0f, ui::theme().fontTitle());
+}
+const ui::Font& heading18() {
+    static ui::Font f;
+    static bool tried = false;
+    return em_font(f, tried, "Inter-SemiBold.ttf", 18.0f, ui::theme().fontHeading());
+}
+const ui::Font& heading48() {
+    static ui::Font f;
+    static bool tried = false;
+    return em_font(f, tried, "Inter-SemiBold.ttf", 48.0f, ui::theme().fontHeading());
+}
+const ui::Font& mono_clock() {
+    static ui::Font f;
+    static bool tried = false;
+    return em_font(f, tried, "JetBrainsMono-Medium.ttf", 40.0f, ui::theme().fontHeading());
+}
+const ui::Font& mono11() {
+    static ui::Font f;
+    static bool tried = false;
+    return em_font(f, tried, "JetBrainsMono-Regular.ttf", 11.0f, ui::theme().fontMono());
+}
+const ui::Font& mono12() {
+    static ui::Font f;
+    static bool tried = false;
+    return em_font(f, tried, "JetBrainsMono-Regular.ttf", 12.0f, ui::theme().fontMono());
+}
+
+void user_setting_key(char* out, std::size_t size, const char* key) {
+    out[0] = '\0';
+    ac_account me = {};
+    if (ac_me(&me) == 0 && me.uid != 0) {
+        append(out, size, "user.");
+        append(out, size, me.name);
+        append(out, size, ".");
+    }
+    append(out, size, key);
 }
 
 }  // namespace settings

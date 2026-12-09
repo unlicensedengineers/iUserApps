@@ -742,7 +742,7 @@ int Sysdeps<Unlinkat>::operator()(int dirfd, const char* path, int flags) {
 
 int Sysdeps<GetHostname>::operator()(char* buffer, size_t bufsize) {
     // The kernel has no hostname concept; report a fixed name.
-    static const char kHostname[] = "instantos";
+    static const char kHostname[] = "zandex";
     if (!buffer || bufsize == 0) return EINVAL;
     size_t i = 0;
     for (; kHostname[i] != '\0' && i + 1 < bufsize; ++i) {
@@ -3008,10 +3008,10 @@ int Sysdeps<Uname>::operator()(struct utsname* buf) {
         for (; src[i] && i < 64; ++i) dst[i] = src[i];
         dst[i] = '\0';
     };
-    setf(buf->sysname, "InstantOS");
-    setf(buf->nodename, "instantos");
+    setf(buf->sysname, "Zandex");
+    setf(buf->nodename, "zandex");
     setf(buf->release, "1.0");
-    setf(buf->version, "InstantOS 1.0");
+    setf(buf->version, "Zandex 1.0");
     setf(buf->machine, "x86_64");
     return 0;
 }

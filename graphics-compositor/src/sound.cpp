@@ -1,14 +1,15 @@
-// The taskbar's tray popup (audio plan step 7; Aster, Figma 01/01b). audio-
-// manager keeps the master volume, mute and the output; a thread asks it twice
-// a second and pokes the compositor's queue when something changed, so
-// changes made elsewhere (audioctl, a device plugged in) show too. The
-// desktop's own changes (the popup, the wheel over the icon, the volume keys)
-// go to audio-manager at once and take its reply.
+// Quick settings, the tray's status button's panel (Figma "Screens · Shell",
+// 05 Quick settings), and the sound behind its volume slider. audio-manager
+// keeps the master volume, mute and the output; a thread asks it twice a
+// second and pokes the compositor's queue when something changed, so changes
+// made elsewhere (audioctl, a device plugged in) show too. The desktop's own
+// changes (the slider, the wheel over the button, the volume keys) go to
+// audio-manager at once and take its reply.
 //
-// The popup (plans/settings-app.md 2.4a): "Sound", the output picker (the
-// device's own icon; a click grows its border downward around the list of
-// Auto and every device, and the popup grows upward), mute and the volume
-// slider, then the network row, which opens Settings.
+// The panel: the network, Bluetooth, Do not disturb, Night light, Airplane
+// mode and Battery saver tiles; brightness and volume; the media card while
+// something plays; the battery, edit, settings and power. What the computer
+// cannot do (no Bluetooth, no battery) says so on its tile.
 #include "common.hpp"
 
 #include <instantos/audio.h>
@@ -23,11 +24,12 @@ namespace {
 
 constexpr std::uint32_t kPollMs = 500;
 constexpr int kStep = 5;           // percent per key press or wheel notch
-constexpr int kCardWidth = 300;
-constexpr int kPickerHeight = 36;
-constexpr int kListRowHeight = 44;
-constexpr int kListFootHeight = 40;
-constexpr int kMaxOutputs = 8;
+constexpr int kCardWidth = 380;
+// What the pointer is over (a part of the panel, below), -1 nothing.
+constexpr int PartNone = -1, PartTile = 0, PartTileMore = 10, PartBright = 20, PartMute = 21, PartVolume = 22,
+              PartVolumeMore = 23, PartEdit = 24, PartSettings = 25, PartPower = 26;
+int gHover = PartNone;
+int gDragging2 = 0;   // 1 brightness, 2 volume
 
 SoundState gState = {};
 std::uint32_t gGeneration = 0;
@@ -35,21 +37,6 @@ volatile int gLock = 0;
 std::Handle gWakeQueue = fail;
 bool gDragging = false;
 
-// The picker's list, read from the kernel when it opens.
-struct Output {
-    std::uint32_t slot;
-    char label[64];
-    char driver[16];
-    std::uint32_t jacks;
-};
-bool gListOpen = false;
-Output gOutputs[kMaxOutputs];
-int gOutputCount = 0;
-// What the pointer is over in the popup: -1 nothing, 0.. a list row (0 Auto),
-// kHoverMore the list's foot, kHoverNetwork the network row.
-constexpr int kHoverMore = 100;
-constexpr int kHoverNetwork = 101;
-int gHover = -1;
 std::uint32_t gUiGeneration = 0;
 
 void lock() {
@@ -111,6 +98,7 @@ void set_master(std::uint32_t volume, std::uint32_t mute) {
 }
 
 void step(int delta) {
+    volume_overlay_show();
     const SoundState s = sound_state();
     if (!s.available) {
         return;
@@ -122,36 +110,13 @@ void step(int delta) {
 }
 
 void toggle_mute() {
+    volume_overlay_show();
     const SoundState s = sound_state();
     if (s.available) {
         set_master(IA_KEEP, s.muted ? 0u : 1u);
     }
 }
 
-void choose_output(std::uint32_t slot) {
-    ia_reply reply = {};
-    const bool ok = ia_set_device(slot, &reply) == IA_OK;
-    store(state_from(reply, ok));
-}
-
-void read_outputs() {
-    gOutputCount = 0;
-    for (std::uint32_t slot = 0; slot < kMaxOutputs && gOutputCount < kMaxOutputs; ++slot) {
-        ia_device_info info = {};
-        const int status = ia_device(slot, &info);
-        if (status == IA_ERR_NO_DEVICE) {
-            break;
-        }
-        if (status != IA_OK || !info.present) {
-            continue;
-        }
-        Output& out = gOutputs[gOutputCount++];
-        out.slot = slot;
-        copy_text(out.label, sizeof(out.label), info.label[0] ? info.label : info.name);
-        copy_text(out.driver, sizeof(out.driver), info.name);
-        out.jacks = info.jacks;
-    }
-}
 
 void watch_sound(void*) {
     for (;;) {
@@ -165,75 +130,145 @@ void watch_sound(void*) {
     }
 }
 
-// The slider's value for a pointer at x.
-std::uint32_t volume_at(const SoundPopupLayout& popup, int x) {
-    const int span = popup.track.width;
-    int at = x - popup.track.x;
+// The value (0..100) for a pointer at x on a track.
+int value_at(const Rect& track, int x) {
+    const int span = track.width;
+    int at = x - track.x;
     at = at < 0 ? 0 : at > span ? span : at;
-    return static_cast<std::uint32_t>((at * 100 + span / 2) / span);
+    return (at * 100 + span / 2) / span;
 }
 
-// Everything the popup may cover, before or after a change, and the bar.
+// Everything the panel may cover, before or after a change, and the bar.
 Rect popup_dirty(const TaskbarLayout& layout, const Rect& before) {
     return sound_popup_layout(layout).card.unite(before).unite(layout.bar);
 }
 
-bool contains(const char* text, const char* word) {
-    for (; *text; ++text) {
-        std::size_t i = 0;
-        while (word[i] && text[i] && (text[i] | 0x20) == (word[i] | 0x20)) {
-            ++i;
-        }
-        if (!word[i]) {
-            return true;
-        }
-    }
-    return false;
-}
-
-// The icon of an output's kind: a USB headset or headphones, headphones in
-// the jack, else speakers. Never the volume glyph (that is the mute button's).
-const IconPair& output_icon(const TaskbarAssets& assets, const char* driver, const char* label, std::uint32_t jacks) {
-    if (contains(label, "headset")) {
-        return assets.headset;
-    }
-    if (contains(label, "headphone") || (jacks & 1u) != 0 || contains(driver, "usb")) {
-        return assets.headphones;
-    }
-    return assets.speaker;
-}
-
-const char* output_kind(const char* driver) {
-    return contains(driver, "usb") ? "USB" : "Built-in";
-}
-
 void close_popup() {
     gSoundPopup = false;
-    gListOpen = false;
-    gHover = -1;
+    gHover = PartNone;
     gDragging = false;
+    gDragging2 = 0;
     ui_changed();
 }
 
-// What the pointer is over (gHover's values).
-int hover_at(const SoundPopupLayout& p, int x, int y) {
-    if (p.rows > 0) {
-        for (int i = 0; i < p.rows; ++i) {
-            if (sound_picker_row(p, i).contains(x, y)) {
-                return i;
-            }
-        }
-        if (sound_picker_more(p).contains(x, y)) {
-            return kHoverMore;
-        }
+// The per-user settings behind the tiles.
+void key_of(char* out, std::size_t size, const char* key) { user_key(out, size, key); }
+bool setting_on(const char* key) {
+    char k[96];
+    key_of(k, sizeof(k), key);
+    return is_get_int(k, 0) != 0;
+}
+void set_setting(const char* key, long value) {
+    char k[96];
+    key_of(k, sizeof(k), key);
+    is_set_int(k, value);
+}
+
+// A tile: is it on, what its second line says, can it be used.
+bool tile_on(int tile) {
+    switch (tile) {
+    case TileNetwork: return gNetworkOnline && !setting_on("network.airplane");
+    case TileBluetooth: return false;
+    case TileDnd: return setting_on("notifications.dnd");
+    case TileNightLight: return gNightLight;
+    case TileAirplane: return setting_on("network.airplane");
+    case TileBatterySaver: return false;
     }
-    if (p.network.contains(x, y)) {
-        return kHoverNetwork;
+    return false;
+}
+bool tile_available(int tile) {
+    if (tile == TileBluetooth) return false;                 // no Bluetooth stack yet
+    if (tile == TileBatterySaver) return battery_present();
+    return true;
+}
+const char* tile_title(int tile) {
+    static const char* const kTitles[kQuickTiles] = { "Ethernet", "Bluetooth", "Do not disturb", "Night light",
+                                                       "Airplane mode", "Battery saver" };
+    return kTitles[tile];
+}
+void tile_state(int tile, char* out, std::size_t size) {
+    if (!tile_available(tile)) {
+        copy_text(out, size, "Unavailable");
+        return;
     }
-    return -1;
+    switch (tile) {
+    case TileNetwork:
+        copy_text(out, size, setting_on("network.airplane") ? "Off"
+                             : !gNetworkPresent             ? "No adapter"
+                             : !gNetworkLinkUp              ? "Not connected"
+                             : !gNetworkOnline              ? "Connecting"
+                                                            : "Connected");
+        return;
+    case TileNightLight:
+        copy_text(out, size, gNightLight ? "Until 07:00" : "Off");
+        return;
+    default:
+        copy_text(out, size, tile_on(tile) ? "On" : "Off");
+        return;
+    }
+}
+// The tiles that split off a chevron strip while on (Figma: Wi-Fi, Bluetooth).
+bool tile_split(int tile) { return (tile == TileNetwork || tile == TileBluetooth) && tile_on(tile); }
+
+void toggle_tile(int tile) {
+    if (!tile_available(tile)) return;
+    switch (tile) {
+    case TileNetwork:
+    case TileAirplane: {
+        // The network on or off: airplane mode takes the interface down.
+        const bool airplane = tile == TileAirplane ? !setting_on("network.airplane") : tile_on(TileNetwork);
+        set_setting("network.airplane", airplane ? 1 : 0);
+        const char* argv[] = { "/bin/netcfg", airplane ? "down" : "dhcp", nullptr };
+        std::spawn(argv[0], argv);
+        break;
+    }
+    case TileDnd:
+        set_setting("notifications.dnd", setting_on("notifications.dnd") ? 0 : 1);
+        break;
+    case TileNightLight:
+        gNightLight = !gNightLight;
+        set_setting("display.night-light", gNightLight ? 1 : 0);
+        break;
+    }
+}
+
+int part_at(const SoundPopupLayout& p, int x, int y) {
+    for (int i = 0; i < kQuickTiles; ++i) {
+        if (!p.tileMore[i].empty() && p.tileMore[i].contains(x, y)) return PartTileMore + i;
+        if (p.tiles[i].contains(x, y)) return PartTile + i;
+    }
+    if (p.brightButton.contains(x, y) || p.brightSlider.contains(x, y)) return PartBright;
+    if (p.muteButton.contains(x, y)) return PartMute;
+    if (p.slider.contains(x, y)) return PartVolume;
+    if (p.volumeMore.contains(x, y)) return PartVolumeMore;
+    if (p.edit.contains(x, y)) return PartEdit;
+    if (p.settings.contains(x, y)) return PartSettings;
+    if (p.power.contains(x, y)) return PartPower;
+    return PartNone;
 }
 
 }  // namespace
+
+bool gNightLight = false;
+int gBrightness = 100;
+
+// Night light and brightness as the account left them (at sign-in).
+int gPointerPixels = kMaxCursorSize;
+std::uint64_t gFlashUntil = 0;
+
+void load_display_settings() {
+    gNightLight = setting_on("display.night-light");
+    {
+        char pk[96];
+        key_of(pk, sizeof(pk), "pointer.size");
+        const long size = is_get_int(pk, 1);
+        gPointerPixels = size <= 0 ? 18 : size >= 2 ? 32 : kMaxCursorSize;
+    }
+    char k[96];
+    key_of(k, sizeof(k), "display.brightness");
+    const long b = is_get_int(k, 100);
+    gBrightness = b < 30 ? 30 : b > 100 ? 100 : static_cast<int>(b);
+}
 
 SoundState sound_state() {
     lock();
@@ -277,15 +312,8 @@ bool sound_key(const std::Event& event, const TaskbarLayout& layout, Rect* dirty
         if (!gSoundPopup) {
             return false;
         }
-        // The list first, then the popup.
         const Rect before = sound_popup_layout(layout).card;
-        if (gListOpen) {
-            gListOpen = false;
-            gHover = -1;
-            ui_changed();
-        } else {
-            close_popup();
-        }
+        close_popup();
         *dirty = popup_dirty(layout, before);
         return true;
     }
@@ -293,30 +321,41 @@ bool sound_key(const std::Event& event, const TaskbarLayout& layout, Rect* dirty
     }
 }
 
+// The panel (Figma: 380 wide, 8 from the screen's right and above the bar;
+// its content 17 in): tiles of 169 x 56, 8 apart; the sliders' rows of 32,
+// 16 apart; the footer of 41 under a line.
 SoundPopupLayout sound_popup_layout(const TaskbarLayout& layout) {
     SoundPopupLayout p = {};
-    p.rows = gListOpen ? gOutputCount + 1 : 0;
-    const int picker = gListOpen ? kPickerHeight + 1 + 4 + p.rows * kListRowHeight + 4 + kListFootHeight : kPickerHeight;
-    // Sound title 40, the picker, 8, mute row 32, 12, divider, 6, the network
-    // row 52, 6.
-    const int height = 40 + picker + 8 + 32 + 12 + 1 + 6 + 52 + 6;
-    p.card = { layout.bar.right() - kCardWidth, layout.bar.y - 8 - height, kCardWidth, height };
-    p.title = { p.card.x + 16, p.card.y + 12, p.card.width - 32, 22 };
-    p.picker = { p.card.x + 12, p.card.y + 40, p.card.width - 24, picker };
-    p.mute = { p.card.x + 12, p.picker.bottom() + 8, 32, 32 };
-    p.percent = { p.card.right() - 16 - 40, p.mute.y, 40, p.mute.height };
-    p.track = { p.card.x + 56, p.mute.y + 14, 176, 4 };
-    p.slider = { p.track.x - 10, p.mute.y, p.track.width + 20, p.mute.height };
-    p.network = { p.card.x + 6, p.mute.bottom() + 12 + 1 + 6, p.card.width - 12, 52 };
+    const bool media = false;   // no media sessions yet: the card is left out
+    const int height = 17 + 3 * 56 + 2 * 8 + 16 + 32 + 16 + 32 + 16 + (media ? 72 + 16 : 0) + 41 + 17;
+    p.card = { layout.bar.right() - 8 - kCardWidth, layout.bar.y - 8 - height, kCardWidth, height };
+    const int x0 = p.card.x + 17;
+    int y = p.card.y + 17;
+    for (int i = 0; i < kQuickTiles; ++i) {
+        p.tiles[i] = { x0 + (i % 2) * (169 + 8), y + (i / 2) * (56 + 8), 169, 56 };
+        if (tile_split(i)) p.tileMore[i] = { p.tiles[i].right() - 32, p.tiles[i].y, 32, 56 };
+    }
+    y += 3 * 56 + 2 * 8 + 16;
+    p.brightButton = { x0, y, 32, 32 };
+    p.brightTrack = { x0 + 44, y + 14, 268, 4 };
+    p.brightSlider = { p.brightTrack.x - 8, y, p.brightTrack.width + 16, 32 };
+    p.brightValue = { x0 + 346 - 40, y + 8, 40, 16 };
+    y += 32 + 16;
+    p.muteButton = { x0, y, 32, 32 };
+    p.track = { x0 + 44, y + 14, 228, 4 };
+    p.slider = { p.track.x - 8, y, p.track.width + 16, 32 };
+    p.percent = { x0 + 284 - 4, y + 8, 46, 16 };
+    p.volumeMore = { x0 + 318, y + 2, 28, 28 };
+    y += 32 + 16;
+    if (media) {
+        p.media = { x0, y, 346, 72 };
+        y += 72 + 16;
+    }
+    p.footer = { x0, y, 346, 41 };
+    p.edit = { x0 + 346 - 112, y + 9, 32, 32 };
+    p.settings = { x0 + 346 - 72, y + 9, 32, 32 };
+    p.power = { x0 + 346 - 32, y + 9, 32, 32 };
     return p;
-}
-
-Rect sound_picker_row(const SoundPopupLayout& p, int i) {
-    return { p.picker.x + 4, p.picker.y + kPickerHeight + 1 + 4 + i * kListRowHeight, p.picker.width - 8, kListRowHeight };
-}
-
-Rect sound_picker_more(const SoundPopupLayout& p) {
-    return { p.picker.x + 1, p.picker.bottom() - kListFootHeight, p.picker.width - 2, kListFootHeight - 1 };
 }
 
 bool sound_popup_contains(const TaskbarLayout& layout, int x, int y) {
@@ -331,12 +370,12 @@ bool sound_pointer(const std::Event& event, const TaskbarLayout& layout, std::ui
     const int y = event.pointer.y;
     const SoundPopupLayout popup = sound_popup_layout(layout);
     const Rect before = popup.card;
-    const bool onIcon = layout.sound.contains(x, y) || layout.network.contains(x, y);
+    const bool onIcon = layout.sound.contains(x, y);
     const bool onCard = gSoundPopup && popup.card.contains(x, y);
 
     if (event.pointer.action == std::PointerEventAction::Scroll) {
-        if (!onIcon && !(onCard && !popup.picker.contains(x, y))) {
-            return onCard;
+        if (!onIcon && !onCard) {
+            return false;
         }
         step(event.pointer.deltaY > 0 ? kStep : -kStep);
         *dirty = popup_dirty(layout, before);
@@ -345,26 +384,34 @@ bool sound_pointer(const std::Event& event, const TaskbarLayout& layout, std::ui
 
     const bool leftWasDown = (previousButtons & 0x1u) != 0;
     const bool leftIsDown = (event.pointer.buttons & 0x1u) != 0;
-    if (gDragging) {
+    if (gDragging2) {
         if (!leftIsDown) {
-            gDragging = false;
-        } else if (sound_state().volume != volume_at(popup, x)) {
-            set_master(volume_at(popup, x), IA_KEEP);
+            gDragging2 = 0;
+        } else if (gDragging2 == 1) {
+            const int v = value_at(popup.brightTrack, x);
+            const int b = v < 30 ? 30 : v;
+            if (b != gBrightness) {
+                gBrightness = b;
+                set_setting("display.brightness", b);
+                *dirty = { 0, 0, 1 << 15, 1 << 15 };   // the whole screen dims
+            }
+        } else if (static_cast<int>(sound_state().volume) != value_at(popup.track, x)) {
+            set_master(static_cast<std::uint32_t>(value_at(popup.track, x)), IA_KEEP);
             *dirty = popup_dirty(layout, before);
         }
         return true;
     }
     if (leftWasDown || !leftIsDown) {
-        // A move: the row under the pointer is lit.
+        // A move: the part under the pointer is lit.
         if (gSoundPopup) {
-            const int hover = onCard ? hover_at(popup, x, y) : -1;
+            const int hover = onCard ? part_at(popup, x, y) : PartNone;
             if (hover != gHover) {
                 gHover = hover;
                 ui_changed();
                 *dirty = popup_dirty(layout, before);
             }
         }
-        return onCard;   // moves over the popup are its own
+        return onCard;
     }
     // A press.
     if (onIcon) {
@@ -385,42 +432,39 @@ bool sound_pointer(const std::Event& event, const TaskbarLayout& layout, std::ui
         *dirty = popup_dirty(layout, before);
         return false;
     }
-
     const SoundState s = sound_state();
-    if (gListOpen) {
-        const int hit = hover_at(popup, x, y);
-        if (hit >= 0 && hit < popup.rows) {
-            choose_output(hit == 0 ? IA_KEEP : gOutputs[hit - 1].slot);
-            gListOpen = false;
-            gHover = -1;
-            ui_changed();
-        } else if (hit == kHoverMore) {
-            close_popup();
-            launch_settings("sound");
-        } else if (Rect { popup.picker.x, popup.picker.y, popup.picker.width, kPickerHeight }.contains(x, y) ||
-                   !popup.picker.contains(x, y)) {
-            gListOpen = false;   // the picker again, or anywhere outside the list: the list closes
-            gHover = -1;
-            ui_changed();
-        }
-        *dirty = popup_dirty(layout, before);
-        return true;
-    }
-    if (popup.picker.contains(x, y) && s.available) {
-        read_outputs();
-        gListOpen = true;
-        gHover = -1;
-        ui_changed();
-    } else if (popup.mute.contains(x, y)) {
-        toggle_mute();
-    } else if (popup.slider.contains(x, y) && s.available) {
-        gDragging = true;
-        set_master(volume_at(popup, x), IA_KEEP);
-    } else if (popup.network.contains(x, y)) {
+    const int part = part_at(popup, x, y);
+    if (part >= PartTileMore && part < PartTileMore + kQuickTiles) {
         close_popup();
-        launch_settings(!gNetworkPresent ? "network" : "ethernet");
+        launch_settings(part - PartTileMore == TileNetwork ? "ethernet" : "devices");
+    } else if (part >= PartTile && part < PartTile + kQuickTiles) {
+        toggle_tile(part - PartTile);
+        if (part - PartTile == TileNightLight) *dirty = { 0, 0, 1 << 15, 1 << 15 };
+        ui_changed();
+    } else if (part == PartBright) {
+        if (popup.brightSlider.contains(x, y)) {
+            gDragging2 = 1;
+            const int v = value_at(popup.brightTrack, x);
+            gBrightness = v < 30 ? 30 : v;
+            set_setting("display.brightness", gBrightness);
+            *dirty = { 0, 0, 1 << 15, 1 << 15 };
+        }
+    } else if (part == PartMute) {
+        toggle_mute();
+    } else if (part == PartVolume && s.available) {
+        gDragging2 = 2;
+        set_master(static_cast<std::uint32_t>(value_at(popup.track, x)), IA_KEEP);
+    } else if (part == PartVolumeMore) {
+        close_popup();
+        launch_settings("sound");
+    } else if (part == PartEdit || part == PartSettings) {
+        close_popup();
+        launch_settings(nullptr);
+    } else if (part == PartPower) {
+        close_popup();
+        power_dialog_open();
     }
-    *dirty = popup_dirty(layout, before);
+    *dirty = dirty->unite(popup_dirty(layout, before));
     return true;
 }
 
@@ -434,152 +478,123 @@ const IconPair* sound_tray_icon(const TaskbarAssets* assets, const SoundState& s
     return state.volume < 50 ? &assets->volumeLow : &assets->volumeHigh;
 }
 
+namespace {
+// A slider (Figma): a 4 px track in the strong line, its value in the
+// accent, a 16 px thumb (the on-accent colour, a 4 px accent ring).
+void draw_slider(ui::Canvas& canvas, const Rect& track, int value, bool enabled) {
+    const ui::Theme& t = ui::theme();
+    canvas.fill_rounded(track, 2, t.border);
+    const int filled = track.width * value / 100;
+    const ui::Color fill = enabled ? t.accent : t.textDisabled;
+    if (filled > 0) canvas.fill_rounded({ track.x, track.y, filled, track.height }, 2, fill);
+    if (enabled) {
+        const ui::Point centre = { track.x + filled, track.y + track.height / 2 };
+        canvas.fill_circle(centre, 8, fill);
+        canvas.fill_circle(centre, 4, t.accentText);
+    }
+}
+
+void percent_text(int value, char* out) {
+    int n = 0;
+    if (value >= 100) out[n++] = '1';
+    if (value >= 10) out[n++] = static_cast<char>('0' + (value / 10) % 10);
+    out[n++] = static_cast<char>('0' + value % 10);
+    out[n++] = '%';
+    out[n] = '\0';
+}
+}  // namespace
+
 void draw_sound_popup(ui::Canvas& canvas, const TaskbarLayout& layout, const TaskbarAssets* assets) {
     const ui::Theme& t = ui::theme();
     const SoundPopupLayout p = sound_popup_layout(layout);
     const SoundState s = sound_state();
-    canvas.fill_rounded(p.card, t.cardRadius, t.window);
-    canvas.frame(p.card, t.border, 1, t.cardRadius);
-    canvas.text(p.title, "Sound", t.fontTitle(), t.text, ui::AlignLeft | ui::AlignMiddle);
-
+    const ui::Color ink = t.color("text/primary", t.text);
+    const ui::Color strong = t.color("text/strong", t.text);
+    draw_drop_shadow(canvas, p.card, t.windowRadius, 56, 24, ink, 0.14f);
+    draw_drop_shadow(canvas, p.card, t.windowRadius, 6, 2, ink, 0.08f);
+    canvas.fill_rounded(p.card, t.windowRadius, t.color("overlay/bg", t.window));
+    canvas.frame(p.card, t.color("overlay/border", t.border), 1, t.windowRadius);
     auto icon = [&](const ui::Image& image, int x, int y) {
-        if (image.valid()) {
-            canvas.image(image, ui::Point { x, y });
-        }
+        if (image.valid()) canvas.image(image, ui::Point { x, y });
     };
 
-    // The output picker: the device's icon and name, a chevron; while open,
-    // the same border goes on around the list.
-    const Rect head = { p.picker.x, p.picker.y, p.picker.width, kPickerHeight };
-    canvas.fill_rounded(p.picker, t.radius, t.window);
-    canvas.frame(p.picker, gListOpen ? t.accent : t.borderControl, gListOpen ? 2 : 1, t.radius);
-    if (s.available) {
-        if (assets) {
-            icon(output_icon(*assets, s.driver, s.label, s.jacks).normal, head.x + 10, head.y + 10);
+    // The tiles: on in the accent (a split one's chevron strip in the deep
+    // accent), off raised; the icon 18 px, the title (Medium 12) over its
+    // state (Regular 12).
+    for (int i = 0; i < kQuickTiles; ++i) {
+        const Rect r = p.tiles[i];
+        const bool on = tile_on(i);
+        const bool hover = gHover == PartTile + i;
+        canvas.fill_rounded(r, 12, on ? (hover ? t.accentHover : t.accent) : (hover ? t.controlHover : t.subtle));
+        if (!p.tileMore[i].empty()) {
+            const Rect m = p.tileMore[i];
+            canvas.fill_rounded(m, 12, t.accentPressed);
+            canvas.fill({ m.x, m.y, 12, m.height }, t.accentPressed);
+            if (assets) icon(assets->qsChevronOn, m.x + 8, m.y + 20);
         }
-        canvas.text({ head.x + 34, head.y, head.width - 34 - 36, head.height }, s.label[0] ? s.label : "Output",
-                    t.fontMedium(), t.text, ui::AlignLeft | ui::AlignMiddle);
-        if (assets) {
-            icon(gListOpen ? assets->chevronUp : assets->chevronDown, head.right() - 28, head.y + 10);
-        }
-    } else {
-        canvas.text({ head.x + 12, head.y, head.width - 24, head.height }, "No audio device", t.fontMedium(), t.textDim,
-                    ui::AlignLeft | ui::AlignMiddle);
-    }
-    if (gListOpen) {
-        canvas.fill({ p.picker.x + 2, head.bottom(), p.picker.width - 4, 1 }, t.divider);
-        for (int i = 0; i < p.rows; ++i) {
-            const Rect row = sound_picker_row(p, i);
-            const bool chosen = i == 0 ? s.automatic : !s.automatic && gOutputs[i - 1].slot == s.device;
-            if (chosen) {
-                canvas.fill_rounded(row, t.rowRadius, t.selection);
-                canvas.fill_rounded({ row.x, row.y + (row.height - 16) / 2, 3, 16 }, 2, t.selectionMarker);
-            } else if (gHover == i) {
-                canvas.fill_rounded(row, t.rowRadius, t.controlHover);
-            }
-            const char* label = i == 0 ? "Auto" : gOutputs[i - 1].label;
-            char sub[64] = {};
-            if (i == 0) {
-                copy_text(sub, sizeof(sub), "Uses the device plugged in last");
-            } else {
-                copy_text(sub, sizeof(sub), output_kind(gOutputs[i - 1].driver));
-                if (chosen || (s.automatic && gOutputs[i - 1].slot == s.device)) {
-                    const std::size_t n = std::strlen(sub);
-                    copy_text(sub + n, sizeof(sub) - n, " \xC2\xB7 in use");
-                }
-            }
-            if (assets) {
-                const IconPair& kind = i == 0 ? assets->plug
-                                              : output_icon(*assets, gOutputs[i - 1].driver, gOutputs[i - 1].label,
-                                                            gOutputs[i - 1].jacks);
-                icon(kind.pick(chosen), row.x + 10, row.y + 14);
-                if (chosen) {
-                    icon(assets->check, row.right() - 32, row.y + 14);
-                }
-            }
-            canvas.text({ row.x + 34, row.y + 5, row.width - 34 - 40, 17 }, label, chosen ? t.fontMedium() : t.font(),
-                        chosen ? t.accent : t.text, ui::AlignLeft | ui::AlignMiddle);
-            canvas.text({ row.x + 34, row.y + 23, row.width - 34 - 40, 15 }, sub, t.fontSmall(), t.textDim,
-                        ui::AlignLeft | ui::AlignMiddle);
-        }
-        const Rect more = sound_picker_more(p);
-        canvas.fill({ p.picker.x + 2, more.y, p.picker.width - 4, 1 }, t.divider);
-        canvas.text({ more.x + 11, more.y + 1, more.width - 22, more.height - 1 }, "More sound settings",
-                    t.fontMedium(), gHover == kHoverMore ? t.accentHover : t.accent, ui::AlignLeft | ui::AlignMiddle);
+        if (assets) icon(on ? assets->qsOn[i] : assets->qsOff[i], r.x + 12, r.y + 19);
+        char state[32];
+        tile_state(i, state, sizeof(state));
+        const ui::Color title = !tile_available(i) ? t.textDim : on ? t.accentText : ink;
+        canvas.text({ r.x + 40, r.y + 12, r.width - 48 - (p.tileMore[i].empty() ? 0 : 32), 16 }, tile_title(i),
+                    t.fontSmallMedium(), title, ui::AlignLeft | ui::AlignMiddle);
+        canvas.text({ r.x + 40, r.y + 28, r.width - 48 - (p.tileMore[i].empty() ? 0 : 32), 16 }, state, t.fontSmall(),
+                    on ? t.accentText : t.textDim, ui::AlignLeft | ui::AlignMiddle);
     }
 
-    // Mute, the slider and its value.
-    canvas.fill_rounded(p.mute, t.radius, s.muted ? t.accentSoft : t.window);
-    canvas.frame(p.mute, t.borderControl, 1, t.radius);
+    // Brightness and volume: the 32 px button (raised), the slider, the
+    // value in JetBrains Mono 12; volume's chevron opens Sound settings.
+    char value[6];
+    canvas.fill_rounded(p.brightButton, 8, gHover == PartBright ? t.controlHover : t.subtle);
+    if (assets) icon(assets->qsSun, p.brightButton.x + 8, p.brightButton.y + 8);
+    draw_slider(canvas, p.brightTrack, gBrightness, true);
+    percent_text(gBrightness, value);
+    canvas.text(p.brightValue, value, mono12(), strong, ui::AlignRight | ui::AlignMiddle);
+
+    canvas.fill_rounded(p.muteButton, 8, gHover == PartMute ? t.controlHover : s.muted ? t.accentSoft : t.subtle);
     if (assets) {
         const int which = !s.available || s.muted || s.volume == 0 ? 0 : s.volume < 50 ? 1 : 2;
-        icon(assets->soundButton[which], p.mute.x + (p.mute.width - 16) / 2, p.mute.y + (p.mute.height - 16) / 2);
+        icon(assets->qsVolume[which], p.muteButton.x + 8, p.muteButton.y + 8);
     }
-    canvas.fill_rounded(p.track, 2, t.subtle);
-    canvas.frame(p.track, t.borderControl, 1, 2);
-    const int filled = p.track.width * static_cast<int>(s.available ? s.volume : 0) / 100;
-    const ui::Color fill = !s.available || s.muted ? t.textDisabled : t.accent;
-    if (filled > 0) {
-        canvas.fill_rounded({ p.track.x, p.track.y, filled, p.track.height }, 2, fill);
-    }
-    if (s.available) {
-        // The thumb: a 20 px accent disc with a 4 px ring of the surface.
-        const ui::Point centre = { p.track.x + filled, p.track.y + p.track.height / 2 };
-        canvas.fill_circle(centre, 10, fill);
-        canvas.fill_circle(centre, 6, fill);
-        canvas.frame({ centre.x - 10, centre.y - 10, 20, 20 }, t.window, 4, 10);
-    }
-    char percent[6] = {};
-    const std::uint32_t v = s.available ? s.volume : 0u;
-    int n = 0;
-    if (v >= 100) percent[n++] = '1';
-    if (v >= 10) percent[n++] = static_cast<char>('0' + (v / 10) % 10);
-    percent[n++] = static_cast<char>('0' + v % 10);
-    percent[n++] = '%';
-    canvas.text(p.percent, percent, t.fontTitle(), s.available ? t.text : t.textDim, ui::AlignRight | ui::AlignMiddle);
+    draw_slider(canvas, p.track, s.available ? static_cast<int>(s.volume) : 0, s.available && !s.muted);
+    percent_text(s.available ? static_cast<int>(s.volume) : 0, value);
+    canvas.text(p.percent, s.available ? value : "\xE2\x80\x94", mono12(), s.available ? strong : t.textDim,
+                ui::AlignRight | ui::AlignMiddle);
+    if (gHover == PartVolumeMore) canvas.fill_rounded(p.volumeMore, 8, t.controlHover);
+    if (assets) icon(assets->qsChevron, p.volumeMore.x + 6, p.volumeMore.y + 6);
 
-    // The network row: a link into Settings.
-    canvas.fill({ p.card.x, p.network.y - 6 - 1, p.card.width, 1 }, t.divider);
-    if (gHover == kHoverNetwork) {
-        canvas.fill_rounded(p.network, t.radius, t.subtle);
+    // The footer: the battery (when there is one), then edit, settings and
+    // power.
+    canvas.fill({ p.footer.x, p.footer.y, p.footer.width, 1 }, t.color("overlay/border", t.border));
+    if (battery_present() && assets) icon(assets->qsBattery, p.footer.x, p.footer.y + 17);
+    const Rect buttons[3] = { p.edit, p.settings, p.power };
+    const ui::Image* images[3] = { assets ? &assets->qsEdit : nullptr, assets ? &assets->qsSettings : nullptr,
+                                   assets ? &assets->qsPower : nullptr };
+    for (int i = 0; i < 3; ++i) {
+        if (gHover == PartEdit + i) canvas.fill_rounded(buttons[i], 8, t.controlHover);
+        if (images[i]) icon(*images[i], buttons[i].x + 8, buttons[i].y + 8);
     }
-    const Rect tile = { p.network.x + 6, p.network.y + 10, 32, 32 };
-    canvas.fill_rounded(tile, t.radius, t.accentSoft);
-    if (assets) {
-        icon(assets->networkRow, tile.x + 8, tile.y + 8);
-    }
-    char status[48] = {};
-    if (!gNetworkPresent) {
-        copy_text(status, sizeof(status), "No network adapter");
-    } else if (!gNetworkLinkUp) {
-        copy_text(status, sizeof(status), "Cable unplugged");
-    } else if (!gNetworkOnline || gNetworkAddress == 0) {
-        copy_text(status, sizeof(status), "Connecting\xE2\x80\xA6");
-    } else {
-        copy_text(status, sizeof(status), "Connected \xC2\xB7 ");
-        std::size_t at = std::strlen(status);
-        const std::uint32_t a = gNetworkAddress;
-        for (int octet = 0; octet < 4; ++octet) {
-            // NetConfig addresses are in network order: the first octet lowest.
-            const std::uint32_t value = (a >> (8 * octet)) & 0xFF;
-            char digits[4] = {};
-            int k = 0;
-            if (value >= 100) digits[k++] = static_cast<char>('0' + value / 100);
-            if (value >= 10) digits[k++] = static_cast<char>('0' + (value / 10) % 10);
-            digits[k++] = static_cast<char>('0' + value % 10);
-            copy_text(status + at, sizeof(status) - at, digits);
-            at = std::strlen(status);
-            if (octet < 3 && at + 1 < sizeof(status)) {
-                status[at++] = '.';
-                status[at] = '\0';
-            }
+}
+
+// Night light (warmer: less blue and green) and brightness, over what was
+// just drawn into the scene (the canvas's clip).
+void apply_display_filter(ui::Canvas& canvas) {
+    if (!gNightLight && gBrightness >= 100) return;
+    const Rect area = canvas.clip();
+    std::uint32_t* pixels = canvas.pixels();
+    const int pitch = canvas.pitch();
+    const int b = gBrightness < 30 ? 30 : gBrightness > 100 ? 100 : gBrightness;
+    const int kr = 256 * b / 100;
+    const int kg = (gNightLight ? 232 : 256) * b / 100;
+    const int kb = (gNightLight ? 184 : 256) * b / 100;
+    for (int y = area.y; y < area.bottom(); ++y) {
+        std::uint32_t* row = pixels + y * pitch;
+        for (int x = area.x; x < area.right(); ++x) {
+            const std::uint32_t p = row[x];
+            const std::uint32_t r = (((p >> 16) & 0xFF) * kr) >> 8;
+            const std::uint32_t g = (((p >> 8) & 0xFF) * kg) >> 8;
+            const std::uint32_t bl = ((p & 0xFF) * kb) >> 8;
+            row[x] = (p & 0xFF000000u) | (r << 16) | (g << 8) | bl;
         }
-    }
-    canvas.text({ tile.right() + 12, p.network.y + 8, 200, 17 }, "Wired network", t.fontMedium(), t.text,
-                ui::AlignLeft | ui::AlignMiddle);
-    canvas.text({ tile.right() + 12, p.network.y + 27, 200, 15 }, status, t.fontSmall(), t.textDim,
-                ui::AlignLeft | ui::AlignMiddle);
-    if (assets) {
-        icon(assets->chevronRight, p.network.right() - 30, p.network.y + 18);
     }
 }

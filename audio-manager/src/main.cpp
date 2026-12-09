@@ -116,6 +116,8 @@ struct Stream {
     double sourcePos;            // resampling: the source frame the next output frame starts at
     bool playing;                // has had data since it opened (for underrun counting)
     bool monitor;                // a loopback: audio-manager writes the mix into it
+    char app[32];                // the client's program name (the volume mixer's row)
+    float appGain;               // the app's volume in the mixer (setting audio.app.NAME)
 };
 
 Stream g_streams[kMaxStreams];
@@ -331,6 +333,83 @@ void followOutput(const char* why) {
     std::futex_wake(&g_wake, 1);
 }
 
+// ---- The volume mixer ---------------------------------------------------------
+// Each app's volume is the setting audio.app.NAME (0..100, 100 when unset);
+// what plays is published as audio.playing ("music,netsurf") for Settings.
+
+void appendText(char* out, std::size_t size, const char* text) {
+    std::size_t n = std::strlen(out);
+    while (*text && n + 1 < size) out[n++] = *text++;
+    out[n] = 0;
+}
+
+void appNameOf(std::uint32_t tgid, char* out, std::size_t size) {
+    static std::ProcStatsEntry entries[128];
+    out[0] = '\0';
+    std::uint64_t total = 0;
+    const std::uint64_t got = std::proc_stats(entries, 128, &total);
+    if (got > 128) return;
+    for (std::uint64_t i = 0; i < got; ++i) {
+        if (entries[i].pid != tgid) continue;
+        const char* name = entries[i].name;
+        for (const char* p = name; *p; ++p) {
+            if (*p == '/') name = p + 1;
+        }
+        std::size_t n = 0;
+        for (; name[n] && n + 1 < size; ++n) {
+            const char c = name[n];
+            // A plain name only: it becomes part of a settings key.
+            out[n] = (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '-' || c == '_' ? c
+                     : (c >= 'A' && c <= 'Z') ? static_cast<char>(c - 'A' + 'a') : '-';
+        }
+        out[n] = '\0';
+        return;
+    }
+}
+
+float appGainOf(const char* app) {
+    if (!app[0]) return 1.0f;
+    char key[64] = "audio.app.";
+    appendText(key, sizeof(key), app);
+    long v = is_get_int(key, 100);
+    v = v < 0 ? 0 : v > 100 ? 100 : v;
+    return static_cast<float>(v) / 100.0f;
+}
+
+// Called with g_lock held.
+void publishPlaying() {
+    static char last[256] = "\x01";
+    char list[256] = {};
+    for (const Stream& s : g_streams) {
+        if (!s.used || s.monitor || !s.app[0]) continue;
+        // Once per app.
+        bool seen = false;
+        for (const Stream* t = g_streams; t != &s; ++t) {
+            if (t->used && !t->monitor && std::strcmp(t->app, s.app) == 0) seen = true;
+        }
+        if (seen) continue;
+        if (list[0]) appendText(list, sizeof(list), ",");
+        appendText(list, sizeof(list), s.app);
+    }
+    if (std::strcmp(list, last) == 0) return;
+    std::strncpy(last, list, sizeof(last) - 1);
+    is_set("audio.playing", list);
+}
+
+// When the settings change: each stream's app volume again.
+bool g_mono = false;   // Accessibility › Mono audio (audio.mono)
+
+void refreshAppGains() {
+    static std::int32_t seen = -1;
+    const std::int32_t now = is_sequence();
+    if (now == seen) return;
+    seen = now;
+    g_mono = is_get_int("audio.mono", 0) != 0;
+    for (Stream& s : g_streams) {
+        if (s.used && !s.monitor) s.appGain = appGainOf(s.app);
+    }
+}
+
 // The client keeps its own mapping of the ring (and sees `closed`); this
 // process lets go of it.
 void dropStream(Stream& s, const char* why) {
@@ -342,6 +421,7 @@ void dropStream(Stream& s, const char* why) {
         .s(" underruns").end();
     std::shared_free(s.shm);
     std::memset(&s, 0, sizeof(s));
+    publishPlaying();
 }
 
 // ---- Mixing ----------------------------------------------------------------------
@@ -368,7 +448,7 @@ std::uint32_t mixStream(Stream& s, float* acc, std::uint32_t frames, std::uint32
     const std::uint64_t writePos = __atomic_load_n(&ring->write_pos, __ATOMIC_ACQUIRE);
     std::uint64_t readPos = ring->read_pos;
     std::uint32_t produced = 0;
-    const float gain = s.gain * softwareMaster();
+    const float gain = s.gain * s.appGain * softwareMaster();
     if (ring->rate == rate) {
         const std::uint64_t avail = writePos - readPos;
         produced = avail < frames ? static_cast<std::uint32_t>(avail) : frames;
@@ -470,8 +550,13 @@ void mixPeriod(std::int16_t* out) {
             frame[0] = toSample((g_acc[2 * k] + g_acc[2 * k + 1]) * 0.5f);
             continue;
         }
-        frame[0] = toSample(g_acc[2 * k]);
-        frame[1] = toSample(g_acc[2 * k + 1]);
+        if (g_mono) {   // both ears hear both channels
+            const std::int16_t m = toSample((g_acc[2 * k] + g_acc[2 * k + 1]) * 0.5f);
+            frame[0] = frame[1] = m;
+        } else {
+            frame[0] = toSample(g_acc[2 * k]);
+            frame[1] = toSample(g_acc[2 * k + 1]);
+        }
         for (std::uint32_t c = 2; c < channels; ++c) frame[c] = 0;
     }
 }
@@ -492,6 +577,16 @@ void* mixerThread(void*) {
             pthread_mutex_lock(&g_lock);
             if (scanDevices()) followOutput("the output changed");
             pthread_mutex_unlock(&g_lock);
+        }
+        {
+            // The mixer's levels as Settings left them (four times a second).
+            static std::uint64_t lastGains = 0;
+            if (now0 - lastGains >= 250) {
+                lastGains = now0;
+                pthread_mutex_lock(&g_lock);
+                refreshAppGains();
+                pthread_mutex_unlock(&g_lock);
+            }
         }
 
         pthread_mutex_lock(&g_lock);
@@ -637,6 +732,9 @@ void openStream(const ia_request& request, std::uint32_t senderPid, ia_reply& re
     slot->data = static_cast<std::uint8_t*>(mapped) + IA_RING_DATA_OFFSET;
     slot->gain = 1.0f;
     slot->monitor = monitor;
+    if (!monitor) appNameOf(slot->tgid, slot->app, sizeof(slot->app));
+    slot->appGain = appGainOf(slot->app);
+    publishPlaying();
     reply.status = IA_OK;
     reply.stream = slot->id;
     reply.ring_handle = granted;

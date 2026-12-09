@@ -1,0 +1,13 @@
+// Music, the music player, /Apps/Music (Figma Apps 05).
+{
+	"name": "Music",
+	"description": {
+		"default": "Play the music in your Music folder",
+	},
+	"launch": "music.app",
+	"icon": "music.svg",
+	"keywords": ["music", "songs", "albums", "audio", "player", "wav"],
+	"extra": {
+		"window": "Music",
+	},
+}

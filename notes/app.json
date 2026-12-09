@@ -1,0 +1,13 @@
+// Notes, /Apps/Notes (Figma Apps 08): notes kept as Markdown in ~/Notes.
+{
+	"name": "Notes",
+	"description": {
+		"default": "Write notes and checklists",
+	},
+	"launch": "notes.app",
+	"icon": "notepad.svg",
+	"keywords": ["notes", "checklist", "todo", "write", "markdown"],
+	"extra": {
+		"window": "Notes",
+	},
+}

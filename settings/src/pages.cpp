@@ -2,6 +2,9 @@
 // index, and each page's builder. A builder lays its cards out top to
 // bottom with the shell's helpers (heading, status, begin_card/row/end_card,
 // button, select); changes apply at once and rebuild the page.
+#include <ui/wallpaper.hpp>
+#include <ui/notify.hpp>
+#include <timezone.hpp>
 #include "app.hpp"
 
 #include <fcntl.h>
@@ -104,7 +107,7 @@ void time_text(char* out, std::size_t size, const Civil& c, bool seconds) {
 
 void date_text(char* out, std::size_t size, const Civil& c) {
     copy(out, size, kWeekdays[c.weekday]);
-    append(out, size, ", ");
+    append(out, size, " ");
     append_u64(out, size, static_cast<std::uint64_t>(c.day));
     append(out, size, " ");
     append(out, size, kMonths[c.month - 1]);
@@ -232,29 +235,30 @@ namespace {
 using A = SettingsApp;
 const PageInfo kPages[] = {
     PAGE("home", "Home", nullptr, "home", nullptr, &A::build_home),
+    PAGE("search", "Search", "home", "search", nullptr, &A::build_search),
     PAGE("system", "System", nullptr, "monitor", nullptr, &A::build_category),
     PAGE("display", "Display", "system", "monitor", "Resolution, graphics", &A::build_display),
     PAGE("sound", "Sound", "system", "volume-2", "Output, volume, latency", &A::build_sound),
     SOON("notifications", "Notifications", "system", "bell", "Alerts from apps and the system",
-         "InstantOS has no notification service yet."),
+         "Zandex has no notification service yet."),
     PAGE("power", "Power", "system", "power", "Restart, shut down", &A::build_power),
     PAGE("storage", "Storage", "system", "hard-drive", "Disks and how full they are", &A::build_storage),
     PAGE("clipboard", "Clipboard", "system", "clipboard", "Clipboard history (Super+V)", &A::build_clipboard),
     PAGE("about", "About", "system", "info", "Device specifications", &A::build_about),
-    PAGE("devices", "Devices", nullptr, "keyboard", nullptr, &A::build_category),
+    PAGE("network", "Network & internet", nullptr, "network", nullptr, &A::build_network),
+    PAGE("ethernet", "Ethernet", "network", "network", "Address, DNS, adapter", &A::build_ethernet),
+    PAGE("wifi", "Wi-Fi", "network", "wifi", "Wireless networks", &A::build_wifi),
+    SOON("vpn", "VPN", "network", "shield", "Virtual private networks", "VPN support (WireGuard first) is planned."),
+    SOON("proxy", "Proxy", "network", "globe", "Proxy server for apps", "Proxy settings aren't passed to apps yet."),
+    PAGE("network-advanced", "Advanced network settings", "network", "sliders", "Properties, data usage, reset",
+         &A::build_network_advanced),
+    PAGE("devices", "Bluetooth & devices", nullptr, "bluetooth", nullptr, &A::build_devices),
     SOON("mouse", "Mouse", "devices", "mouse", "Pointer speed, buttons, scrolling",
          "The pointer's speed and buttons need settings in the input service."),
     SOON("keyboard", "Keyboard", "devices", "keyboard", "Repeat delay and rate",
          "The kernel's key repeat (500 ms, then every 33 ms) can't be changed yet."),
     SOON("usb", "USB", "devices", "plug", "Connected USB devices", "Listing USB devices needs a device list from the kernel."),
-    PAGE("network", "Network & internet", nullptr, "network", nullptr, &A::build_network),
-    PAGE("ethernet", "Ethernet", "network", "network", "Address, DNS, adapter", &A::build_ethernet),
-    SOON("wifi", "Wi-Fi", "network", "wifi", "Wireless networks", "InstantOS has no Wi-Fi driver yet."),
-    SOON("vpn", "VPN", "network", "shield", "Virtual private networks", "VPN support (WireGuard first) is planned."),
-    SOON("proxy", "Proxy", "network", "globe", "Proxy server for apps", "Proxy settings aren't passed to apps yet."),
-    PAGE("network-advanced", "Advanced network settings", "network", "sliders", "Properties, data usage, reset",
-         &A::build_network_advanced),
-    PAGE("personalization", "Personalization", nullptr, "brush", nullptr, &A::build_category),
+    PAGE("personalization", "Appearance", nullptr, "contrast", nullptr, &A::build_appearance),
     PAGE("background", "Background", "personalization", "image", "The desktop's picture", &A::build_background),
     PAGE("colors", "Colors", "personalization", "palette", "Light or dark mode, accent colour", &A::build_colors),
     SOON("fonts", "Fonts", "personalization", "type", "Installed fonts", "Installing fonts needs a font list service."),
@@ -269,78 +273,30 @@ const PageInfo kPages[] = {
     PAGE("your-info", "Your info", "accounts", "user", "Name, account type", &A::build_your_info),
     PAGE("signin", "Sign-in options", "accounts", "key", "Password, signing in automatically", &A::build_signin),
     PAGE("users", "Other users", "accounts", "users", "Add and remove people", &A::build_users),
-    PAGE("time", "Time & language", nullptr, "globe", nullptr, &A::build_category),
+    PAGE("time", "Time & language", nullptr, "clock", nullptr, &A::build_category),
     PAGE("datetime", "Date & time", "time", "clock", "Time sync, time zone", &A::build_datetime),
     SOON("language", "Language & region", "time", "globe", "Display language, formats",
-         "InstantOS is in English (United States) only for now."),
+         "Zandex is in English (United States) only for now."),
     SOON("typing", "Typing", "time", "keyboard", "Keyboard layouts", "The kernel types the US layout only for now."),
-    PAGE("accessibility", "Accessibility", nullptr, "accessibility", nullptr, &A::build_category),
+    PAGE("accessibility", "Accessibility", nullptr, "accessibility", nullptr, &A::build_accessibility),
     PAGE("visual-effects", "Visual effects", "accessibility", "sparkles", "Animation effects",
          &A::build_visual_effects),
     SOON("text-size", "Text size", "accessibility", "type", "Bigger text everywhere",
          "The UI library draws at one scale for now."),
     SOON("contrast", "Contrast themes", "accessibility", "moon", "High-contrast colours",
          "A high-contrast theme file is planned."),
-    PAGE("privacy", "Privacy & security", nullptr, "shield", nullptr, &A::build_category),
+    PAGE("privacy", "Privacy & security", nullptr, "shield", nullptr, &A::build_privacy),
     PAGE("screen-capture", "Screen capture", "privacy", "screen-share", "Apps that may see your screen",
          &A::build_screen_capture),
     SOON("firewall", "Firewall", "privacy", "shield", "Incoming connections",
          "A firewall is planned."),
-    SOON("update", "Update & recovery", nullptr, "reload", nullptr,
-         "Updates come with instant-install --update from the live image for now."),
+    PAGE("update", "Updates", nullptr, "refresh", nullptr, &A::build_updates),
 };
 #undef PAGE
 #undef SOON
 
 const SearchEntry kSearch[] = {
-    { "Display", "display", "screen, monitor", "monitor" },
-    { "Display resolution", "display", "resolution, mode, size", "monitor" },
-    { "Scale", "display", "dpi, zoom, scaling", "monitor" },
-    { "Presentation", "display", "graphics, gpu, flip, software, backend, display.cfg", "layers" },
-    { "Sound", "sound", "audio, speakers", "volume-2" },
-    { "Volume", "sound", "loud, quiet, mute", "volume-2" },
-    { "Choose where to play sound", "sound", "output, speakers, headphones, device", "speaker" },
-    { "Output latency", "sound", "delay, crackle, reaction time", "layers" },
-    { "Choose a device for speaking or recording", "sound", "mic, microphone, input", "mic" },
-    { "Restart", "power", "reboot", "reload" },
-    { "Shut down", "power", "power off, turn off", "power" },
-    { "Storage", "storage", "disk, space, free", "hard-drive" },
-    { "Disks & volumes", "storage", "partitions, drives, ntfs, xtdrives", "hard-drive" },
-    { "Clipboard history", "clipboard", "copy, paste, super+v", "clipboard" },
-    { "Screen capture", "screen-capture", "screen sharing, recording, permission, privacy", "screen-share" },
-    { "Apps that can see your screen", "screen-capture", "share screen, capture, allow, deny", "screen-share" },
-    { "Clear clipboard data", "clipboard", "copy, paste", "clipboard" },
-    { "Device specifications", "about", "cpu, processor, ram, memory, system info", "info" },
-    { "Copy device specifications", "about", "info", "copy" },
-    { "Network & internet", "network", "connection, online", "network" },
-    { "Ethernet", "ethernet", "cable, wired, lan", "network" },
-    { "IP assignment", "ethernet", "ip, dhcp, static, address, gateway", "network" },
-    { "DNS servers", "ethernet", "dns, name server, resolver", "globe" },
-    { "Lease", "ethernet", "dhcp, renew", "reload" },
-    { "Turn off this adapter", "ethernet", "disable, disconnect", "power" },
-    { "Hardware and connection properties", "network-advanced", "mac, ip, details", "info" },
-    { "Data usage", "network-advanced", "bytes, traffic", "activity" },
-    { "Network reset", "network-advanced", "reset, dhcp", "reload" },
-    { "Background", "background", "wallpaper, picture, desktop", "image" },
-    { "Choose your mode", "colors", "dark mode, light mode, theme", "moon" },
-    { "Animation effects", "visual-effects", "motion, animations, fade, slide, reduce motion", "sparkles" },
-    { "Accent colour", "colors", "accent color, highlight, theme, blue, teal, green, orange, rose, graphite, violet", "palette" },
-    { "Show recently opened files", "start", "recent, start menu, history", "clock" },
-    { "Clear recent files", "start", "recent, history, privacy", "clock" },
-    { "Pinned apps", "start", "pins, start menu, pin, unpin", "layout-grid" },
-    { "Where settings are kept", "about", "config, settings.conf, store", "info" },
-    { "Installed apps", "installed-apps", "programs, applications, bundles", "layout-grid" },
-    { "Your info", "your-info", "account, user, root, name", "user" },
-    { "Password", "signin", "sign in, change password, login", "key" },
-    { "Sign in automatically", "signin", "auto login, autologin", "key" },
-    { "Add another user", "users", "account, new user, people", "users" },
-    { "Date & time", "datetime", "clock, time", "clock" },
-    { "Sync now", "datetime", "ntp, time server, sntp", "reload" },
-    { "Time server", "datetime", "ntp, sntp", "globe" },
-    { "Time zone", "datetime", "utc, zone", "globe" },
-    { "Wi-Fi", "wifi", "wireless, wlan", "wifi" },
-    { "Keyboard", "keyboard", "repeat, typing", "keyboard" },
-    { "Mouse", "mouse", "pointer, cursor", "mouse" },
+#include "search_index.inc"
 };
 }  // namespace
 
@@ -418,6 +374,10 @@ std::uint64_t SettingsApp::page_stamp() {
         mix(r.has_device);
         mix(r.streams);
         mix(r.latency_frames);
+        // The apps the volume mixer lists.
+        char playing[256] = {};
+        is_get("audio.playing", playing, sizeof(playing));
+        for (const char* c = playing; *c; ++c) mix(static_cast<unsigned char>(*c));
     }
     if (net) {
         std::NetConfig c = {};
@@ -434,22 +394,283 @@ std::uint64_t SettingsApp::page_stamp() {
 }
 
 void SettingsApp::page_tick() {
-    if (clock_) {
-        const Civil c = civil(unix_ns());
-        char text[32];
-        time_text(text, sizeof(text), c, true);
-        clock_->set_text(text);
-        if (clockDate_) {
-            char date[64];
-            date_text(date, sizeof(date), c);
-            append(date, sizeof(date), " \xC2\xB7 UTC");
-            clockDate_->set_text(date);
-        }
-    }
+    if (clock_) clock_->invalidate();
     if (syncPid_) check_sync();
 }
 
 // ---- Home ----------------------------------------------------------------------------
+
+namespace {
+struct ThemeChoice;
+ThemeChoice read_theme_choice();
+bool save_theme_choice(const ThemeChoice& choice);
+bool theme_is_dark();
+void set_theme_dark(bool dark);
+
+// Home (Figma "Screens · Settings", 01 Home): the device, four status tiles
+// and Appearance, drawn as the frame draws them.
+class HomeView : public ui::Control {
+public:
+    HomeView(ui::Control* parent, SettingsApp* app) : ui::Control(parent), app_(app) {}
+    static constexpr int kHeight = 102 + 20 + 106 + 12 + 112 + 20 + 28 + 241;
+
+protected:
+    enum Part { None = -1, Rename, Properties, CleanUp, Volume, ThemeLight, ThemeDark, ThemeAuto, NightLight };
+    SettingsApp* app_;
+    int hover_ = None;
+    bool dragging_ = false;
+
+    int width() const { return bounds().width; }
+    int half() const { return (width() - 12) / 2; }
+    Rect device() const { return { 0, 0, width(), 102 }; }
+    Rect tile(int i) const { return { (i % 2) * (half() + 12), 122 + (i / 2) * (106 + 12), half(), i < 2 ? 106 : 112 }; }
+    Rect rename_button() const { return { width() - 17 - 99, 35, 99, 32 }; }
+    Rect link_rect(int i, const char* label) const {
+        const Rect r = tile(i);
+        const int w = ui::theme().fontMedium().width(label) + 20;
+        return i == 0 ? Rect { r.right() - 17 - w, r.y + 61, w, 28 } : Rect { r.right() - 17 - w, r.y + 19, w, 28 };
+    }
+    Rect track() const { const Rect r = tile(1); return { r.x + 17, r.y + 73, r.width - 68, 4 }; }
+    Rect appearance() const { return { 0, 400, width(), 241 }; }
+    Rect choice(int i) const {
+        const Rect a = appearance();
+        const int w = (a.width - 34 - 2 * 14) / 3;
+        return { a.x + 17 + i * (w + 14), a.y + 17, w, 147 };
+    }
+    Rect night_toggle() const { const Rect a = appearance(); return { a.right() - 17 - 36, a.bottom() - 40, 36, 20 }; }
+
+    int part_at(int x, int y) const {
+        if (rename_button().contains(x, y)) return Rename;
+        if (link_rect(0, "Properties").contains(x, y)) return Properties;
+        if (link_rect(2, "Clean up").contains(x, y)) return CleanUp;
+        const Rect tr = track();
+        if (app_->sound_.ok && Rect { tr.x - 8, tr.y - 10, tr.width + 16, 24 }.contains(x, y)) return Volume;
+        for (int i = 0; i < 3; ++i) {
+            if (choice(i).contains(x, y)) return ThemeLight + i;
+        }
+        const Rect a = appearance();
+        if (Rect { a.x, a.bottom() - 60, a.width, 60 }.contains(x, y)) return NightLight;
+        return None;
+    }
+
+    void set_volume_at(int x) {
+        const Rect tr = track();
+        int v = (x - tr.x) * 100 / tr.width;
+        v = v < 0 ? 0 : v > 100 ? 100 : v;
+        ia_reply reply = {};
+        if (ia_master(static_cast<std::uint32_t>(v), IA_KEEP, &reply) == IA_OK) app_->sound_.reply = reply;
+        invalidate();
+    }
+
+    bool night_light() const {
+        char key[96] = {};
+        user_setting_key(key, sizeof(key), "display.night-light");
+        return is_get_int(key, 0) != 0;
+    }
+
+    void mouse_move(const ui::MouseEvent& m) override {
+        if (dragging_) {
+            set_volume_at(m.x);
+            return;
+        }
+        const int p = part_at(m.x, m.y);
+        if (p != hover_) {
+            hover_ = p;
+            invalidate();
+        }
+    }
+    void mouse_up(const ui::MouseEvent&) override { dragging_ = false; }
+    void mouse_down(const ui::MouseEvent& m) override {
+        if (m.button != ui::MouseLeft) return;
+        switch (part_at(m.x, m.y)) {
+        case Rename: app_->navigate("about"); break;
+        case Properties: app_->navigate("ethernet"); break;
+        case CleanUp: app_->navigate("storage"); break;
+        case Volume:
+            dragging_ = true;
+            set_volume_at(m.x);
+            break;
+        case ThemeLight: set_theme_dark(false); break;
+        case ThemeDark: set_theme_dark(true); break;
+        case ThemeAuto: break;   // the schedule is not there yet
+        case NightLight: {
+            char key[96] = {};
+            user_setting_key(key, sizeof(key), "display.night-light");
+            is_set_int(key, night_light() ? 0 : 1);
+            invalidate();
+            break;
+        }
+        default: break;
+        }
+    }
+
+    void chip(ui::Canvas& c, int right, int y, const char* iconName, const char* text, Color fill, Color ink) {
+        draw_chip(c, right - chip_width(iconName, text), y, iconName, text, fill, ink);
+    }
+    void head(ui::Canvas& c, const Rect& r, const char* iconName, Color tileFill, Color glyph, const char* name) {
+        const ui::Theme& t = ui::theme();
+        c.fill_rounded(r, 12, t.window);
+        c.frame(r, t.border, 1, 12);
+        c.fill_rounded({ r.x + 17, r.y + 17, 32, 32 }, 8, tileFill);
+        if (const ui::Image* i = icon(iconName, glyph, 16)) c.image(*i, ui::Point { r.x + 25, r.y + 25 });
+        c.text({ r.x + 61, r.y + 23, r.width - 61 - 140, 20 }, name, semi13(), t.text);
+    }
+    void link(ui::Canvas& c, const Rect& r, const char* label, bool hover) {
+        const ui::Theme& t = ui::theme();
+        const Color ink = t.color("accent/soft-text", t.accent);
+        if (hover) c.fill_rounded(r, 8, t.subtle);
+        c.text({ r.x, r.y + 6, r.width - 20, 16 }, label, t.fontMedium(), ink);
+        if (const ui::Image* i = icon("chevron-right", ink, 14)) c.image(*i, ui::Point { r.right() - 14, r.y + 7 });
+    }
+
+    void paint(ui::Canvas& c) override {
+        const ui::Theme& t = ui::theme();
+        const Color strong = t.color("text/strong", t.text);
+        // The device: a little picture of the desktop, its name, what it is,
+        // the system's version; Rename.
+        const Rect d = device();
+        c.fill_rounded(d, 12, t.window);
+        c.frame(d, t.border, 1, 12);
+        const Rect pic = { 17, 17, 112, 68 };
+        c.fill_rounded(pic, 8, t.color("wallpaper/base", t.canvas));
+        const Rect win = { pic.x + 7, pic.y + 7, 65, 38 };
+        c.fill_rounded(win, 4, t.window);
+        c.frame(win, t.border, 1, 4);
+        c.fill({ win.x + 1, win.y + 1, win.width - 2, 5 }, t.color("bg/chrome", t.canvas));
+        c.fill_rounded({ win.x + 8, win.y + 12, 39, 4 }, 2, t.textDisabled);
+        c.fill_rounded({ win.x + 8, win.y + 27, 14, 6 }, 2, t.accent);
+        c.fill({ pic.x, pic.bottom() - 8, pic.width, 8 }, t.color("bg/chrome", t.canvas));
+        c.fill({ pic.x, pic.bottom() - 8, pic.width, 1 }, t.border);
+        char name[64] = {};
+        if (is_get("device.name", name, sizeof(name)) <= 0 || !name[0]) copy(name, sizeof(name), "zandex");
+        c.text({ 145, 19, width() - 145 - 140, 24 }, name, heading18(), t.text, ui::AlignLeft | ui::AlignMiddle, -0.27f);
+        std::SysStatsInfo stats = {};
+        std::sys_stats(&stats);
+        char detail[160] = {};
+        copy(detail, sizeof(detail), stats.cpuName[0] ? stats.cpuName : "Processor");
+        // The processor's name without the padding some put in it.
+        for (std::size_t n = std::strlen(detail); n > 0 && detail[n - 1] == ' '; --n) detail[n - 1] = '\0';
+        append(detail, sizeof(detail), " \xC2\xB7 ");
+        append_bytes(detail, sizeof(detail), stats.memTotalBytes);
+        append(detail, sizeof(detail), " memory");
+        c.text({ 145, 47, width() - 145 - 140, 16 }, detail, t.fontSmall(), strong);
+        c.text({ 145, 67, width() - 145 - 140, 16 }, "Zandex 1.0", mono11(), t.textDim);
+        const Rect rb = rename_button();
+        c.fill_rounded(rb, t.radius, hover_ == Rename ? t.controlHover : t.subtle);
+        c.frame(rb, t.border, 1, t.radius);
+        if (const ui::Image* i = icon("pencil", t.text, 16)) c.image(*i, ui::Point { rb.x + 13, rb.y + 8 });
+        c.text({ rb.x + 35, rb.y + 8, 60, 16 }, "Rename", t.fontMedium(), t.text);
+
+        // The network: green while connected, its address, Properties.
+        const SettingsApp::SoundInfo& snd = app_->sound_;
+        const std::NetConfig& net = app_->net_;
+        const bool connected = app_->netOk_ && net.linkUp && (net.flags & std::NetConfigUp);
+        Rect r = tile(0);
+        head(c, r, "network", connected ? t.successSoft : t.subtle, connected ? t.success : strong, "Ethernet");
+        if (connected) chip(c, r.right() - 17, r.y + 22, "circle-check", "Connected", t.successSoft, t.success);
+        else chip(c, r.right() - 17, r.y + 22, "alert", app_->netOk_ ? "Not connected" : "No adapter", t.warningSoft, t.warning);
+        if (connected) {
+            c.text({ r.x + 17, r.y + 67, 30, 16 }, "IPv4", t.fontSmall(), t.textDim);
+            char ip[32] = {};
+            append_ip(ip, sizeof(ip), net.address);
+            c.text({ r.x + 49, r.y + 67, 160, 16 }, ip, mono12(), strong);
+        }
+        link(c, link_rect(0, "Properties"), "Properties", hover_ == Properties);
+        // Sound: the output, what plays, the volume.
+        r = tile(1);
+        char label[96] = "Sound";
+        if (snd.ok) {
+            copy(label, sizeof(label), "Speakers \xC2\xB7 ");
+            append(label, sizeof(label), snd.label);
+        }
+        head(c, r, "volume", t.subtle, strong, label);
+        char playing[48] = {};
+        if (snd.ok && snd.reply.streams) {
+            append_u64(playing, sizeof(playing), snd.reply.streams);
+            append(playing, sizeof(playing), snd.reply.streams == 1 ? " app playing" : " apps playing");
+        } else {
+            copy(playing, sizeof(playing), snd.ok ? "Nothing playing" : "No sound output");
+        }
+        c.text({ r.right() - 17 - 140, r.y + 25, 140, 16 }, playing, t.fontSmall(), t.textDim, ui::AlignRight | ui::AlignMiddle);
+        const Rect tr = track();
+        const int v = snd.ok ? static_cast<int>(snd.reply.master_volume) : 0;
+        c.fill_rounded(tr, 2, t.border);
+        if (snd.ok) {
+            const int filled = tr.width * v / 100;
+            if (filled > 0) c.fill_rounded({ tr.x, tr.y, filled, 4 }, 2, t.accent);
+            c.fill_circle({ tr.x + filled, tr.y + 2 }, 8, t.accent);
+            c.fill_circle({ tr.x + filled, tr.y + 2 }, 4, t.accentText);
+        }
+        char pct[8] = {};
+        append_u64(pct, sizeof(pct), static_cast<std::uint64_t>(v));
+        append(pct, sizeof(pct), "%");
+        c.text({ r.right() - 17 - 40, r.y + 67, 40, 16 }, snd.ok ? pct : "\xE2\x80\x94", mono12(), strong, ui::AlignRight | ui::AlignMiddle);
+        // Storage: a meter and what is free.
+        r = tile(2);
+        head(c, r, "hard-drive", t.subtle, strong, "Storage");
+        link(c, link_rect(2, "Clean up"), "Clean up", hover_ == CleanUp);
+        const Rect meter = { r.x + 17, r.y + 61, r.width - 34, 6 };
+        c.fill_rounded(meter, 3, t.subtle);
+        FsStats fs = {};
+        if (fs_stats("/", &fs) && fs.totalBlocks) {
+            const int used = static_cast<int>((fs.totalBlocks - fs.freeBlocks) * static_cast<std::uint64_t>(meter.width) / fs.totalBlocks);
+            if (used > 0) c.fill_rounded({ meter.x, meter.y, used, 6 }, 3, t.accent);
+            char freeText[32] = {}, totalText[32] = {};
+            append_bytes(freeText, sizeof(freeText), fs.freeBlocks * fs.blockSize);
+            append_bytes(totalText, sizeof(totalText), fs.totalBlocks * fs.blockSize);
+            int x = r.x + 17;
+            c.text({ x, r.y + 79, 120, 16 }, freeText, mono12(), strong);
+            x += mono12().width(freeText) + 6;
+            c.text({ x, r.y + 79, 60, 16 }, "free of", t.fontSmall(), t.textDim);
+            x += t.fontSmall().width("free of") + 6;
+            c.text({ x, r.y + 79, 120, 16 }, totalText, mono12(), strong);
+        } else {
+            c.text({ r.x + 17, r.y + 79, r.width - 34, 16 }, "The live image: nothing is on a disk", t.fontSmall(), t.textDim);
+        }
+        // The system's version (there are no updates to offer yet).
+        r = tile(3);
+        head(c, r, "refresh", t.accentSoft, t.color("accent/soft-text", t.accent), "Zandex 1.0");
+        c.text({ r.x + 17, r.y + 67, r.width - 34, 16 }, "Updates come with the installer for now.", t.fontSmall(), strong);
+
+        // Appearance: Light, Dark, Match sunset; Night light.
+        c.text({ 0, 372, 300, 20 }, "Appearance", t.fontTitle(), t.text, ui::AlignLeft | ui::AlignMiddle, -0.07f);
+        const Rect a = appearance();
+        c.fill_rounded(a, 12, t.window);
+        c.frame(a, t.border, 1, 12);
+        const bool dark = theme_is_dark();
+        static const char* const kNames[3] = { "Light", "Dark", "Match sunset" };
+        for (int i = 0; i < 3; ++i) {
+            const Rect ch = choice(i);
+            const bool on = (i == 0 && !dark) || (i == 1 && dark);
+            c.fill_rounded(ch, 10, on ? t.selection : t.window);
+            c.frame(ch, on ? t.accent : t.border, on ? 2 : 1, 10);
+            const Rect pv = { ch.x + 9, ch.y + 9, ch.width - 18, 90 };
+            const Color lightBg = ui::rgb(0xdde3ec), darkBg = ui::rgb(0x0b0f17);
+            c.fill_rounded(pv, 6, i == 1 ? darkBg : lightBg);
+            if (i == 2) c.fill({ pv.x + pv.width / 2, pv.y, pv.width - pv.width / 2, pv.height }, darkBg);
+            const Rect w = { pv.x + 12, pv.y + 12, pv.width * 2 / 3, 46 };
+            c.fill_rounded(w, 4, i == 1 ? ui::rgb(0x141a25) : ui::rgb(0xffffff));
+            c.fill_rounded({ w.x + 10, w.y + 10, w.width / 2, 4 }, 2, ui::rgb(0xa7aebb));
+            c.fill_rounded({ w.x + 10, w.y + 26, 32, 8 }, 2, t.accent);
+            // The radio and the name.
+            const ui::Point dot = { ch.x + 18, ch.y + ch.height - 20 };
+            c.fill_circle(dot, 9, on ? t.accent : t.borderControl);
+            c.fill_circle(dot, on ? 4 : 8, on ? t.accentText : t.window);
+            c.text({ ch.x + 36, ch.y + ch.height - 30, ch.width - 44, 20 }, kNames[i], t.font(), i == 2 ? t.textDim : t.text);
+        }
+        c.fill({ a.x + 1, a.bottom() - 60, a.width - 2, 1 }, t.divider);
+        if (const ui::Image* i = icon("moon", strong, 16)) c.image(*i, ui::Point { a.x + 17, a.bottom() - 38 });
+        c.text({ a.x + 45, a.bottom() - 48, 300, 20 }, "Night light", t.font(), t.text);
+        c.text({ a.x + 45, a.bottom() - 28, 300, 16 }, "Warmer colours on the screen", t.fontSmall(), t.textDim);
+        const bool nl = night_light();
+        const Rect tg = night_toggle();
+        c.text({ tg.x - 34, tg.y + 2, 26, 16 }, nl ? "On" : "Off", t.fontSmallMedium(), strong, ui::AlignRight | ui::AlignMiddle);
+        c.fill_rounded(tg, 10, nl ? t.accent : t.subtle);
+        if (!nl) c.frame(tg, t.borderControl, 1, 10);
+        c.fill_circle({ nl ? tg.right() - 10 : tg.x + 10, tg.y + 10 }, 7, nl ? t.accentText : strong);
+    }
+};
+}  // namespace
 
 void SettingsApp::build_home() {
     const ui::Theme& t = ui::theme();
@@ -465,123 +686,9 @@ void SettingsApp::build_home() {
         banner("You're running from the live image. Changes last until you restart.", "info", t.infoSoft, t.infoSoft,
                t.info);
     }
-    // The device.
-    std::SysStatsInfo stats = {};
-    std::sys_stats(&stats);
-    std::FBInfo fb = {};
-    std::fb_info(&fb);
-    char detail[160] = {};
-    copy(detail, sizeof(detail), stats.cpuName[0] ? stats.cpuName : "Processor");
-    append(detail, sizeof(detail), " \xC2\xB7 ");
-    append_bytes(detail, sizeof(detail), stats.memTotalBytes);
-    append(detail, sizeof(detail), " \xC2\xB7 ");
-    append_u64(detail, sizeof(detail), fb.width);
-    append(detail, sizeof(detail), " \xC3\x97 ");
-    append_u64(detail, sizeof(detail), fb.height);
-    StatusCard* device = status("monitor", t.accentSoft, t.accent, "InstantOS", detail, 96);
-    ui::Button* about = own(new ui::Button(device, "About"));
-    about->set_bounds({ columnWidth_ - 20 - 96, 32, 96, 32 });
-    about->on_click = [this] { navigate("about"); };
-    device->set_text_right(columnWidth_ - 128);
-
-    // Four cards, two by two.
-    const int gap = 12;
-    const int w = (columnWidth_ - gap) / 2;
-    const int h = 116;
-    const int top = y_;
-    auto card_at = [&](int i, const char* iconName, Color tile, Color glyph, const char* headline, const char* text) {
-        StatusCard* card = own(new StatusCard(content()));
-        card->set_icon(iconName, tile, glyph).set_headline(headline).set_detail(text);
-        card->set_headline_font(&t.fontTitle()).set_align_top(true);
-        card->set_bounds({ columnX_ + (i % 2) * (w + gap), top + (i / 2) * (h + gap), w, h });
-        return card;
-    };
-    // Network.
-    char net[96] = {};
-    const bool connected = netOk_ && net_.linkUp && (net_.flags & std::NetConfigUp);
-    if (!netOk_) {
-        copy(net, sizeof(net), "No network adapter found");
-    } else if (!net_.linkUp) {
-        copy(net, sizeof(net), "Not connected: cable unplugged");
-    } else if (!(net_.flags & std::NetConfigUp)) {
-        copy(net, sizeof(net), "Getting an address\xE2\x80\xA6");
-    } else {
-        copy(net, sizeof(net), "Connected \xC2\xB7 ");
-        append_ip(net, sizeof(net), net_.address);
-    }
-    StatusCard* network = card_at(0, "network", connected ? t.successSoft : t.subtle, connected ? t.success : t.textDim,
-                                  "Ethernet", net);
-    ui::Button* properties = own(new ui::Button(network, "Properties"));
-    properties->set_style(ui::Button::Style::Ghost);
-    properties->set_bounds({ 76, 70, 100, 30 });
-    properties->on_click = [this] { navigate("ethernet"); };
-    // Sound.
-    char playing[64] = {};
-    if (sound_.ok) {
-        if (sound_.reply.streams) {
-            append_u64(playing, sizeof(playing), sound_.reply.streams);
-            append(playing, sizeof(playing), sound_.reply.streams == 1 ? " stream playing" : " streams playing");
-        } else {
-            copy(playing, sizeof(playing), sound_.reply.master_mute ? "Muted" : "Nothing playing");
-        }
-    } else {
-        copy(playing, sizeof(playing), "No sound output found");
-    }
-    StatusCard* soundCard = card_at(1, "volume-2", t.accentSoft, t.accent, sound_.ok ? sound_.label : "Sound", playing);
-    if (sound_.ok) {
-        volume_ = own(new ui::Slider(soundCard));
-        volume_->set_range(0, 100).set_value(static_cast<int>(sound_.reply.master_volume));
-        volume_->set_bounds({ 76, 70, w - 76 - 70, 30 });
-        volumeText_ = own(new ui::Label(soundCard));
-        volumeText_->set_font(&t.fontMedium());
-        volumeText_->set_align(ui::AlignRight | ui::AlignMiddle);
-        volumeText_->set_bounds({ w - 64, 70, 44, 30 });
-        char pct[8] = {};
-        append_u64(pct, sizeof(pct), sound_.reply.master_volume);
-        append(pct, sizeof(pct), "%");
-        volumeText_->set_text(pct);
-        volume_->on_change = [this](int v) {
-            set_volume(v, v > 0 && sound_.reply.master_mute ? 0 : -1);
-            char text[8] = {};
-            append_u64(text, sizeof(text), static_cast<std::uint64_t>(v));
-            append(text, sizeof(text), "%");
-            if (volumeText_) volumeText_->set_text(text);
-        };
-        volume_->on_release = [this](int) { stamp_ = page_stamp(); };
-    } else {
-        ui::Button* go = own(new ui::Button(soundCard, "Sound settings"));
-        go->set_style(ui::Button::Style::Ghost);
-        go->set_bounds({ 76, 70, 130, 30 });
-        go->on_click = [this] { navigate("sound"); };
-    }
-    // Storage.
-    FsStats fs = {};
-    if (fs_stats("/", &fs)) {
-        char free[96] = {};
-        append_bytes(free, sizeof(free), fs.freeBlocks * fs.blockSize);
-        append(free, sizeof(free), " free of ");
-        append_bytes(free, sizeof(free), fs.totalBlocks * fs.blockSize);
-        StatusCard* storage = card_at(2, "hard-drive", t.accentSoft, t.accent, "Storage", free);
-        storage->set_bar(static_cast<int>((fs.totalBlocks - fs.freeBlocks) * 1000 / fs.totalBlocks));
-    } else {
-        StatusCard* storage = card_at(2, "hard-drive", t.subtle, t.textDim, "Storage", "The live image: nothing is on a disk");
-        ui::Button* go = own(new ui::Button(storage, "Disks"));
-        go->set_style(ui::Button::Style::Ghost);
-        go->set_bounds({ 76, 70, 80, 30 });
-        go->on_click = [this] { navigate("storage"); };
-    }
-    // Date & time.
-    const Civil c = civil(unix_ns());
-    char clock[16];
-    time_text(clock, sizeof(clock), c, false);
-    char date[64];
-    date_text(date, sizeof(date), c);
-    StatusCard* time = card_at(3, "clock", t.accentSoft, t.accent, clock, date);
-    ui::Button* go = own(new ui::Button(time, "Date & time"));
-    go->set_style(ui::Button::Style::Ghost);
-    go->set_bounds({ 76, 70, 110, 30 });
-    go->on_click = [this] { navigate("datetime"); };
-    y_ = top + 2 * h + gap + 16;
+    HomeView* home = own(new HomeView(content(), this));
+    home->set_bounds({ columnX_, y_, columnWidth_, HomeView::kHeight });
+    y_ += HomeView::kHeight + 16;
 }
 
 // ---- category pages and "not available" ------------------------------------------------
@@ -598,6 +705,300 @@ void SettingsApp::build_category() {
         if (!p.build) r->set_value("Coming later");
     }
     end_card();
+}
+
+namespace {
+// Figma Settings 05's device card: a 40 px tile, the name (SemiBold 13), its
+// state, a button at the bottom right (the page adds it).
+class DeviceCard : public Card {
+public:
+    DeviceCard(ui::Control* parent, const char* iconName, const char* name, const char* state)
+        : Card(parent), icon_(iconName) {
+        copy(name_, sizeof(name_), name);
+        copy(state_, sizeof(state_), state);
+    }
+
+protected:
+    void paint(ui::Canvas& c) override {
+        Card::paint(c);
+        const ui::Theme& t = ui::theme();
+        c.fill_rounded({ 17, 17, 40, 40 }, 10, t.subtle);
+        if (const ui::Image* i = icon(icon_, t.color("text/strong", t.text), 20)) c.image(*i, ui::Point { 27, 27 });
+        c.text({ 17, 69, bounds().width - 34, 20 }, name_, semi13(), t.text);
+        c.text({ 17, 91, bounds().width - 34, 16 }, state_, t.fontSmall(), t.textDim);
+    }
+
+private:
+    const char* icon_;
+    char name_[64] = {};
+    char state_[64] = {};
+};
+}  // namespace
+
+// Bluetooth & devices (Figma Settings 05): the devices in use as cards, adding
+// one, the others. There's no Bluetooth stack yet: the switch is off and the
+// cards are the wired devices Zandex drives.
+void SettingsApp::build_devices() {
+    const ui::Theme& t = ui::theme();
+    header_toggle(false, false);
+    read_sound();
+    struct Device {
+        const char* icon;
+        char name[64];
+        const char* state;
+        const char* button;
+        const char* page;
+    };
+    Device devices[3] = {
+        { "keyboard", "Keyboard", "Connected \xC2\xB7 wired", "Settings", "keyboard" },
+        { "mouse", "Pointer", "Connected \xC2\xB7 wired", "Settings", "mouse" },
+        { "speaker", "Sound output", "No sound output found", "Sound", "sound" },
+    };
+    if (sound_.ok && sound_.label[0]) {
+        copy(devices[2].name, sizeof(devices[2].name), sound_.label);
+        devices[2].state = "Connected \xC2\xB7 audio";
+    }
+    const int w = (columnWidth_ - 24) / 3;
+    for (int i = 0; i < 3; ++i) {
+        DeviceCard* card = own(new DeviceCard(content(), devices[i].icon, devices[i].name, devices[i].state));
+        card->set_bounds({ columnX_ + i * (w + 12), y_, i == 2 ? columnWidth_ - 2 * (w + 12) : w, 164 });
+        ui::Button* b = own(new ui::Button(card, devices[i].button));
+        const int bw = t.fontMedium().width(devices[i].button) + 26;
+        b->set_bounds({ card->bounds().width - 17 - bw, 119, bw, 28 });
+        const char* page = devices[i].page;
+        b->on_click = [this, page] { navigate(page); };
+    }
+    y_ += 164 + 6;
+
+    heading("Add a device");
+    begin_card();
+    Row* bt = row("bluetooth", "Bluetooth isn't available", "Zandex has no Bluetooth stack yet: plug devices in instead");
+    bt->set_unavailable(true);
+    end_card();
+
+    // Other devices: the disks the kernel found.
+    heading("Other devices");
+    begin_card();
+    static std::PartitionRecord parts[32];
+    const std::uint64_t got = sys(std::Syscall::PartitionList, reinterpret_cast<std::uint64_t>(parts), 32);
+    const int count = sys_failed(got) || got > 32 ? 0 : static_cast<int>(got);
+    int disks = 0;
+    for (std::uint32_t disk = 0; disk < 8; ++disk) {
+        int n = 0;
+        std::uint64_t bytes = 0;
+        for (int i = 0; i < count; ++i) {
+            if (parts[i].disk != disk) continue;
+            ++n;
+            bytes += parts[i].lengthByte;
+        }
+        if (!n) continue;
+        char name[32] = "Disk ";
+        append_u64(name, sizeof(name), disk + 1);
+        char detail[96] = "Drive \xC2\xB7 ";
+        append_u64(detail, sizeof(detail), static_cast<std::uint64_t>(n));
+        append(detail, sizeof(detail), n == 1 ? " partition \xC2\xB7 " : " partitions \xC2\xB7 ");
+        append_bytes(detail, sizeof(detail), bytes);
+        Row* r = row("hard-drive", name, detail);
+        link(r, "storage");
+        ++disks;
+    }
+    if (!disks) {
+        Row* none = row("hard-drive", "No disks", "The system runs from the live image");
+        none->set_unavailable(true);
+    }
+    link(row("usb", "USB devices", "Drives, printers and other USB devices"), "usb");
+    end_card();
+}
+
+// Updates (Figma Settings 09): the state of the system's update, what's new,
+// the options. There's no update service yet: new versions come with the
+// installer (instant-install --update); the page says so in the design's
+// places and lists what this version brought.
+void SettingsApp::build_updates() {
+    const ui::Theme& t = ui::theme();
+    StatusCard* card = status("download", t.accentSoft, t.color("accent/soft-text", t.accent), "Zandex 1.0",
+                              "No update service yet: new versions come with the installer.", 96);
+    card->set_align_top(true);
+    card->set_chip("info", "Up to date as installed", t.subtle, t.textDim);
+    ui::Button* store = own(new ui::Button(card, "App updates"));
+    store->set_icon(icon("package", t.text, 16));
+    const int sw = t.fontMedium().width("App updates") + 48;
+    store->set_bounds({ columnWidth_ - 21 - sw, 27, sw, 32 });
+    store->on_click = [] {
+        ui::AppManifest manifest = {};
+        if (ui::find_app("Store", manifest)) spawn(manifest.launch);
+    };
+    card->set_text_right(columnWidth_ - 21 - sw - 16);
+
+    heading("What\xE2\x80\x99s new in 1.0");
+    begin_card();
+    row("sparkles", "A new look: Zandex", "The desktop, launcher, sign-in and Settings follow the Zandex design");
+    row("volume-2", "A volume for every app", "The volume mixer in Sound sets each app's level");
+    row("clock", "Time zones", "Local time everywhere, with summer time, a 12-hour clock and the week's first day");
+    Row* known = row("alert", "Known issue", "No Wi-Fi or Bluetooth drivers yet: use Ethernet and wired devices");
+    (void)known;
+    end_card();
+
+    heading("Options");
+    begin_card();
+    Row* install = row("clock", "Install updates", "Coming with the update service");
+    install->set_unavailable(true);
+    ui::Select* when = select(install, 160);
+    when->add("When I restart").set_selected(0);
+    when->set_enabled(false);
+    Row* apps = row("package", "App updates from Store", "Store's Library lists the apps that have an update");
+    button(apps, "Open Store")->on_click = [] {
+        ui::AppManifest manifest = {};
+        if (ui::find_app("Store", manifest)) spawn(manifest.launch);
+    };
+    row("rotate-ccw", "Update history", "Zandex 1.0 is the first version on this device");
+    end_card();
+}
+
+namespace {
+// Privacy & security's overview tile (Figma Settings 10): an icon, the name,
+// a chip with the state.
+class OverviewTile : public Card {
+public:
+    OverviewTile(ui::Control* parent, const char* iconName, const char* name, const char* chipIcon, const char* chip,
+                 Color fill, Color ink)
+        : Card(parent), icon_(iconName), chipIcon_(chipIcon), fill_(fill), ink_(ink) {
+        copy(name_, sizeof(name_), name);
+        copy(chip_, sizeof(chip_), chip);
+    }
+
+protected:
+    void paint(ui::Canvas& c) override {
+        Card::paint(c);
+        const ui::Theme& t = ui::theme();
+        if (const ui::Image* i = icon(icon_, t.color("text/strong", t.text), 20)) c.image(*i, ui::Point { 17, 17 });
+        c.text({ 17, 47, bounds().width - 34, 20 }, name_, semi13(), t.text);
+        draw_chip(c, 17, 77, chipIcon_, chip_, fill_, ink_);
+    }
+
+private:
+    const char* icon_;
+    const char* chipIcon_;
+    char name_[48] = {};
+    char chip_[48] = {};
+    Color fill_;
+    Color ink_;
+};
+}  // namespace
+
+// Privacy & security (Figma Settings 10): the overview, app permissions,
+// recent access.
+void SettingsApp::build_privacy() {
+    const ui::Theme& t = ui::theme();
+    ac_account me = {};
+    const bool known = ac_me(&me) == 0;
+    // The overview: what protects this device today.
+    char password[48] = {};
+    const char* pwIcon = "circle-check";
+    Color pwFill = t.successSoft, pwInk = t.success;
+    if (!known || (me.flags & AC_NO_PASSWORD)) {
+        copy(password, sizeof(password), "No password");
+        pwIcon = "alert";
+        pwFill = t.warningSoft;
+        pwInk = t.warning;
+    } else if (me.password_changed_unix) {
+        const std::uint64_t now = unix_ns() / 1000000000ull;
+        const std::uint64_t days = now > me.password_changed_unix ? (now - me.password_changed_unix) / 86400 : 0;
+        copy(password, sizeof(password), "Set ");
+        if (days == 0) {
+            append(password, sizeof(password), "today");
+        } else if (days < 60) {
+            append_u64(password, sizeof(password), days);
+            append(password, sizeof(password), days == 1 ? " day ago" : " days ago");
+        } else {
+            append_u64(password, sizeof(password), days / 30);
+            append(password, sizeof(password), " months ago");
+        }
+    } else {
+        copy(password, sizeof(password), "Set");
+    }
+    struct Tile {
+        const char* icon;
+        const char* name;
+        const char* chipIcon;
+        const char* chip;
+        Color fill, ink;
+    } tiles[4] = {
+        { "shield-check", "Firewall", "minus-circle", "Not yet", t.subtle, t.textDim },
+        { "lock", "Disk encryption", "minus-circle", "Not yet", t.subtle, t.textDim },
+        { "key", "Password", pwIcon, password, pwFill, pwInk },
+        { "refresh", "Security updates", "info", "With the installer", t.subtle, t.textDim },
+    };
+    const int w = (columnWidth_ - 36) / 4;
+    for (int i = 0; i < 4; ++i) {
+        OverviewTile* tile = own(new OverviewTile(content(), tiles[i].icon, tiles[i].name, tiles[i].chipIcon, tiles[i].chip,
+                                                  tiles[i].fill, tiles[i].ink));
+        tile->set_bounds({ columnX_ + i * (w + 12), y_, i == 3 ? columnWidth_ - 3 * (w + 12) : w, 116 });
+    }
+    y_ += 116 + 6;
+
+    heading("App permissions");
+    begin_card();
+    Row* camera = row("camera", "Camera", "No camera support yet");
+    camera->set_unavailable(true);
+    toggle(camera, false)->set_enabled(false);
+    Row* mic = row("mic", "Microphone", "Recording isn't supported yet");
+    mic->set_unavailable(true);
+    toggle(mic, false)->set_enabled(false);
+    Row* location = row("map-pin", "Location", "No apps allowed");
+    location->set_unavailable(true);
+    toggle(location, false)->set_enabled(false);
+    Row* screen = row("screen-share", "Screen capture", "Apps you let see your screen");
+    link(screen, "screen-capture");
+    // Notifications: banners on or off (the centre keeps every one).
+    char key[96];
+    user_key(key, sizeof(key), "notifications.banners");
+    const bool banners = is_get_int(key, 1) != 0;
+    char apps[48] = {};
+    {
+        char prefix[96];
+        ui::notify_key(prefix, sizeof(prefix), "");
+        static char lines[8192];
+        const int n = is_list(prefix, lines, sizeof(lines));
+        static char seen[16][40];
+        int count = 0;
+        for (const char* line = lines; n > 0 && *line;) {
+            const char* end = line;
+            while (*end && *end != '\n') ++end;
+            const char* eq = line;
+            while (eq < end && *eq != '=') ++eq;
+            if (eq - line > 4 && std::memcmp(eq - 4, ".app", 4) == 0 && eq + 1 < end) {
+                char name[40] = {};
+                std::size_t m = static_cast<std::size_t>(end - eq - 1);
+                if (m >= sizeof(name)) m = sizeof(name) - 1;
+                std::memcpy(name, eq + 1, m);
+                bool dup = false;
+                for (int i = 0; i < count; ++i) dup = dup || std::strcmp(seen[i], name) == 0;
+                if (!dup && count < 16) copy(seen[count++], sizeof(seen[0]), name);
+            }
+            line = *end ? end + 1 : end;
+        }
+        if (count == 0) copy(apps, sizeof(apps), "No app has sent one yet");
+        else {
+            append_u64(apps, sizeof(apps), static_cast<std::uint64_t>(count));
+            append(apps, sizeof(apps), count == 1 ? " app" : " apps");
+        }
+    }
+    Row* notifications = row("bell", "Notifications", banners ? apps : "No banners: they wait in the notification centre");
+    toggle(notifications, banners)->on_change = [this](bool on) {
+        char k[96];
+        user_key(k, sizeof(k), "notifications.banners");
+        is_set_int(k, on ? 1 : 0);
+        rebuild();
+    };
+    end_card();
+
+    heading("Recent access");
+    begin_card();
+    Row* none = row("eye", "Nothing to show", "No app has used the camera, microphone or location");
+    none->set_unavailable(true);
+    end_card();
+
 }
 
 void SettingsApp::build_unavailable() {
@@ -617,30 +1018,132 @@ void SettingsApp::build_unavailable() {
 
 // ---- System › Display --------------------------------------------------------------------
 
+namespace {
+// Figma Settings 02: the displays as tiles on a stage, the one chosen in the
+// accent; Identify puts each display's number large on it for a moment.
+class DisplayStage : public ui::Control {
+public:
+    DisplayStage(ui::Control* parent, int w, int h) : ui::Control(parent), modeW_(w), modeH_(h) {}
+    void set_flash(bool on) {
+        flash_ = on;
+        invalidate();
+    }
+
+protected:
+    void paint(ui::Canvas& c) override {
+        const ui::Theme& t = ui::theme();
+        const Rect all = { 0, 0, bounds().width, bounds().height };
+        c.fill_rounded(all, 8, t.canvas);
+        int w = 200;
+        int h = modeW_ > 0 ? w * modeH_ / modeW_ : 124;
+        if (h > 124) {
+            h = 124;
+            w = modeH_ > 0 ? h * modeW_ / modeH_ : 200;
+        }
+        const Rect m = { (all.width - w) / 2, (all.height - h) / 2, w, h };
+        c.fill_rounded(m, 6, t.accentSoft);
+        c.frame(m, t.accent, 2, 6);
+        const Color ink = t.color("accent/soft-text", t.accent);
+        if (flash_) {
+            c.text(m, "1", heading48(), ink, ui::AlignCenter | ui::AlignMiddle);
+            return;
+        }
+        c.text({ m.x, m.y + m.height / 2 - 21, m.width, 20 }, "1", t.fontTitle(), ink, ui::AlignCenter | ui::AlignMiddle);
+        c.text({ m.x, m.y + m.height / 2 + 1, m.width, 16 }, "Built-in", t.fontSmall(), t.textDim,
+               ui::AlignCenter | ui::AlignMiddle);
+    }
+
+private:
+    int modeW_;
+    int modeH_;
+    bool flash_ = false;
+};
+
+void user_display_key(char* out, std::size_t size, const char* key) { user_setting_key(out, size, key); }
+}  // namespace
+
 void SettingsApp::build_display() {
     const ui::Theme& t = ui::theme();
     std::FBInfo fb = {};
     std::fb_info(&fb);
-    char headline[64] = "Display \xC2\xB7 ";
-    append_u64(headline, sizeof(headline), fb.width);
-    append(headline, sizeof(headline), " \xC3\x97 ");
-    append_u64(headline, sizeof(headline), fb.height);
-    status("monitor", t.accentSoft, t.accent, headline, "The firmware's display mode (UEFI GOP)", 96);
-
-    heading("Scale & layout");
-    begin_card();
-    Row* scale = row("monitor", "Scale");
-    unavailable(scale, "Coming in a future update: apps draw at 100 % for now");
-    scale->set_value("100%");
-    Row* resolution = row("monitor", "Display resolution");
-    unavailable(resolution, "Not available on this system: the firmware's display mode is in use");
     char mode[32] = {};
     append_u64(mode, sizeof(mode), fb.width);
     append(mode, sizeof(mode), " \xC3\x97 ");
     append_u64(mode, sizeof(mode), fb.height);
-    resolution->set_value(mode);
-    Row* night = row("moon", "Night light");
-    unavailable(night, "Coming in a future update: it needs a gamma ramp in the compositor");
+
+    // The arrangement: the stage, Identify, how the displays are used.
+    Card* arrangement = own(new Card(content()));
+    arrangement->set_bounds({ columnX_, y_, columnWidth_, 240 });
+    DisplayStage* stage = own(new DisplayStage(arrangement, static_cast<int>(fb.width), static_cast<int>(fb.height)));
+    stage->set_bounds({ 21, 21, columnWidth_ - 42, 150 });
+    ui::Button* identify = own(new ui::Button(arrangement, "Identify"));
+    identify->set_bounds({ 21, 187, 74, 32 });
+    identify->on_click = [this, stage] {
+        stage->set_flash(true);
+        identifyStage_ = stage;
+        if (identifyTimer_) kill_timer(identifyTimer_);
+        identifyTimer_ = set_timer(2000, false);
+    };
+    ui::Select* use = own(new ui::Select(arrangement));
+    use->add("Show only on 1").set_selected(0);
+    use->set_enabled(false);   // one display: nothing to extend or duplicate
+    use->set_bounds({ 103, 187, 240, 32 });
+    y_ += 240 + 6;
+
+    heading("Display 1 \xC2\xB7 Built-in");
+    begin_card();
+    // Brightness: the desktop dims what it draws (no backlight control yet).
+    Row* brightness = row("sun", "Brightness");
+    char key[96] = {};
+    user_display_key(key, sizeof(key), "display.brightness");
+    long b = is_get_int(key, 100);
+    b = b < 30 ? 30 : b > 100 ? 100 : b;
+    ui::Label* pct = own(new ui::Label(brightness));
+    pct->set_font(&t.fontSmall());
+    pct->set_color(t.color("text/strong", t.text));
+    pct->set_align(ui::AlignRight | ui::AlignMiddle);
+    place_right(brightness, pct, 34, 16);
+    char text[8] = {};
+    append_u64(text, sizeof(text), static_cast<std::uint64_t>(b));
+    append(text, sizeof(text), "%");
+    pct->set_text(text);
+    ui::Slider* level = own(new ui::Slider(brightness));
+    level->set_range(30, 100).set_value(static_cast<int>(b));
+    place_right(brightness, level, 236, 20);
+    level->on_change = [pct](int v) {
+        char k[96] = {};
+        user_display_key(k, sizeof(k), "display.brightness");
+        is_set_int(k, v);
+        char s[8] = {};
+        append_u64(s, sizeof(s), static_cast<std::uint64_t>(v));
+        append(s, sizeof(s), "%");
+        pct->set_text(s);
+    };
+    Row* resolution = row("monitor", "Resolution", "The mode the system started in");
+    ui::Select* res = select(resolution, 200);
+    res->add(mode).set_selected(0);
+    Row* scale = row("zoom-in", "Scale", "Text, apps and other items");
+    ui::Select* sc = select(scale, 200);
+    sc->add("100%").set_selected(0);
+    Row* refresh = row("activity", "Refresh rate");
+    ui::Select* hz = select(refresh, 200);
+    hz->add("60 Hz").set_selected(0);
+    // Night light: warmer colours, as Quick settings turns it on.
+    key[0] = '\0';
+    user_display_key(key, sizeof(key), "display.night-light");
+    const bool night = is_get_int(key, 0) != 0;
+    Row* nl = row("moon", "Night light", night ? "On until you turn it off" : "Warmer colours on the screen");
+    ui::Switch* sw = toggle(nl, night);
+    sw->on_change = [this](bool on) {
+        char k[96] = {};
+        user_display_key(k, sizeof(k), "display.night-light");
+        is_set_int(k, on ? 1 : 0);
+        rebuild();
+    };
+    Row* hdr = row("contrast", "HDR", "This display does not support HDR");
+    hdr->set_unavailable(true);
+    ui::Switch* off = toggle(hdr, false);
+    off->set_enabled(false);
     end_card();
 
     heading("Graphics");
@@ -670,87 +1173,171 @@ void SettingsApp::build_display() {
 
 // ---- System › Sound -------------------------------------------------------------------------
 
+namespace {
+// The volume mixer's name and tile for a program that plays.
+struct MixerApp {
+    const char* program;
+    const char* name;
+    const char* icon;
+    std::uint32_t color;
+};
+const MixerApp kMixerApps[] = {
+    { "music", "Music", "music", 0xc0473d },
+    { "netsurf", "Browser", "globe", 0x13848a },
+    { "browser", "Browser", "globe", 0x13848a },
+    { "play", "Player", "speaker", 0x3c4454 },
+    { "terminal", "Terminal", "terminal", 0x3c4454 },
+};
+
+struct ProgramName {
+    char s[32];
+};
+
+void mixer_key(char* out, std::size_t size, const char* app) {
+    copy(out, size, "audio.app.");
+    append(out, size, app);
+}
+}  // namespace
+
 void SettingsApp::build_sound() {
     const ui::Theme& t = ui::theme();
+    const Color strong = t.color("text/strong", t.text);
     read_sound();
-    if (!sound_.ok) {
-        status("volume-x", t.subtle, t.textDim, "No sound output found",
-               "Plug in speakers or headphones, or check that audio-manager runs", 96);
-    } else {
+
+    // Output: each device, the one in use with its volume.
+    heading("Output");
+    begin_card();
+    if (sound_.count == 0) {
+        Row* none = row("volume-x", "No sound output found", "Plug in speakers or headphones, or check that audio-manager runs");
+        none->set_unavailable(true);
+    }
+    for (int i = 0; i < sound_.count; ++i) {
+        const bool current = sound_.ok && sound_.reply.device == sound_.slots[i];
         char detail[96] = {};
-        if (sound_.reply.streams) {
-            copy(detail, sizeof(detail), "Playing \xC2\xB7 48 kHz stereo \xC2\xB7 ");
-            append_u64(detail, sizeof(detail), sound_.reply.streams);
-            append(detail, sizeof(detail), sound_.reply.streams == 1 ? " stream" : " streams");
+        if (current) {
+            copy(detail, sizeof(detail), sound_.reply.device_auto ? "Automatic \xC2\xB7 " : "Chosen \xC2\xB7 ");
+            append(detail, sizeof(detail), sound_.reply.streams ? "playing" : sound_.reply.master_mute ? "muted" : "idle");
         } else {
-            copy(detail, sizeof(detail), sound_.reply.master_mute ? "Muted \xC2\xB7 48 kHz stereo" : "Idle \xC2\xB7 48 kHz stereo");
+            copy(detail, sizeof(detail), "Not in use");
         }
-        StatusCard* card = status(sound_.reply.master_mute ? "volume-x" : "volume-2", t.accentSoft, t.accent,
-                                  sound_.label, detail, 96);
-        const int w = columnWidth_;
+        Row* r = row(nullptr, sound_.names[i], detail);
+        r->set_radio(current ? 1 : 0);
+        const std::uint32_t slot = sound_.slots[i];
+        r->on_click = [this, slot] {
+            ia_reply reply = {};
+            ia_set_device(slot, &reply);
+            rebuild();
+        };
+        if (!current) continue;
+        ui::Label* pct = own(new ui::Label(r));
+        pct->set_font(&t.fontSmall());
+        pct->set_color(strong);
+        pct->set_align(ui::AlignRight | ui::AlignMiddle);
+        place_right(r, pct, 34, 16);
+        char text[8] = {};
+        append_u64(text, sizeof(text), sound_.reply.master_volume);
+        append(text, sizeof(text), "%");
+        pct->set_text(text);
+        volumeText_ = pct;
+        volume_ = own(new ui::Slider(r));
+        volume_->set_range(0, 100).set_value(static_cast<int>(sound_.reply.master_volume));
+        place_right(r, volume_, 216, 20);
+        volume_->on_change = [this](int v) {
+            set_volume(v, v > 0 && sound_.reply.master_mute ? 0 : -1);
+            char s2[8] = {};
+            append_u64(s2, sizeof(s2), static_cast<std::uint64_t>(v));
+            append(s2, sizeof(s2), "%");
+            if (volumeText_) volumeText_->set_text(s2);
+        };
+        volume_->on_release = [this](int) { rebuild(); };
         const bool muted = sound_.reply.master_mute != 0;
-        ui::Button* mute = own(new ui::Button(card, muted ? "Unmute" : "Mute"));
-        mute->set_icon(icon(muted ? "volume-x" : "volume-2", t.text, 16));
-        mute->set_bounds({ w - 20 - 104, 32, 104, 32 });
+        ui::Button* mute = own(new ui::Button(r, ""));
+        mute->set_style(ui::Button::Style::Ghost);
+        mute->set_icon(icon(muted ? "volume-x" : "volume", strong, 16));
+        place_right(r, mute, 32, 32);
         mute->on_click = [this, muted] {
             set_volume(-1, muted ? 0 : 1);
             rebuild();
         };
-        volumeText_ = own(new ui::Label(card));
-        volumeText_->set_font(&t.fontMedium());
-        volumeText_->set_align(ui::AlignRight | ui::AlignMiddle);
-        volumeText_->set_bounds({ w - 20 - 104 - 56, 32, 44, 32 });
-        char pct[8] = {};
-        append_u64(pct, sizeof(pct), sound_.reply.master_volume);
-        append(pct, sizeof(pct), "%");
-        volumeText_->set_text(pct);
-        const int sliderWidth = w > 700 ? 220 : 140;
-        volume_ = own(new ui::Slider(card));
-        volume_->set_range(0, 100).set_value(static_cast<int>(sound_.reply.master_volume));
-        volume_->set_bounds({ w - 20 - 104 - 64 - sliderWidth, 32, sliderWidth, 32 });
-        volume_->on_change = [this](int v) {
-            set_volume(v, v > 0 && sound_.reply.master_mute ? 0 : -1);
-            char text[8] = {};
-            append_u64(text, sizeof(text), static_cast<std::uint64_t>(v));
-            append(text, sizeof(text), "%");
-            if (volumeText_) volumeText_->set_text(text);
-        };
-        volume_->on_release = [this](int) { rebuild(); };
-        card->set_text_right(w - 20 - 104 - 64 - sliderWidth - 12);
     }
-
-    heading("Output");
-    begin_card();
-    Row* output = row("speaker", "Choose where to play sound", "Auto picks the device you plugged in last");
-    ui::Select* devices = select(output, 280);
-    char autoText[96] = "Auto";
-    if (sound_.ok && sound_.reply.device_auto && sound_.label[0]) {
-        append(autoText, sizeof(autoText), " \xC2\xB7 ");
-        append(autoText, sizeof(autoText), sound_.label);
-    }
-    devices->add(autoText);
-    int chosen = 0;
-    for (int i = 0; i < sound_.count; ++i) {
-        devices->add(sound_.names[i]);
-        if (sound_.ok && !sound_.reply.device_auto && sound_.reply.device == sound_.slots[i]) chosen = i + 1;
-    }
-    devices->set_selected(chosen);
-    devices->set_enabled(sound_.count > 0);
-    devices->on_change = [this](int i) {
-        ia_reply reply = {};
-        ia_set_device(i == 0 ? IA_KEEP : sound_.slots[i - 1], &reply);
-        rebuild();
-    };
-    if (sound_.count == 0) unavailable(output, "No sound output found");
     end_card();
 
+    // Input: no capture path yet.
     heading("Input");
     begin_card();
-    Row* input = row("mic", "Choose a device for speaking or recording");
-    unavailable(input, "Coming in a future update: recording needs the capture path");
-    ui::Select* none = select(input, 280);
+    Row* mic = row("mic", "Microphone", "Recording isn't supported yet");
+    mic->set_unavailable(true);
+    ui::Select* none = select(mic, 180);
     none->add("None").set_selected(0);
     none->set_enabled(false);
+    Row* noise = row("headphones", "Noise suppression", "Filters fans and keyboard clicks");
+    noise->set_unavailable(true);
+    toggle(noise, false)->set_enabled(false);
+    end_card();
+
+    // The volume mixer: every app that plays, at its own level.
+    heading_link("Volume mixer", "Reset")->on_click = [this] {
+        is_delete_prefix("audio.app.");
+        rebuild();
+    };
+    begin_card();
+    char playing[256] = {};
+    is_get("audio.playing", playing, sizeof(playing));
+    int apps = 0;
+    for (char* p = playing; *p;) {
+        char* comma = p;
+        while (*comma && *comma != ',') ++comma;
+        const bool last = !*comma;
+        *comma = '\0';
+        if (*p) {
+            const MixerApp* known = nullptr;
+            for (const MixerApp& m : kMixerApps) {
+                if (std::strcmp(m.program, p) == 0) known = &m;
+            }
+            char name[40] = {};
+            if (known) {
+                copy(name, sizeof(name), known->name);
+            } else {
+                copy(name, sizeof(name), p);
+                if (name[0] >= 'a' && name[0] <= 'z') name[0] = static_cast<char>(name[0] - 'a' + 'A');
+            }
+            Row* r = row(nullptr, name, nullptr, 48);
+            r->set_tile(known ? known->icon : "volume", known ? ui::rgb(known->color) : strong);
+            char key[64] = {};
+            mixer_key(key, sizeof(key), p);
+            const long level = is_get_int(key, 100);
+            ui::Label* pct = own(new ui::Label(r));
+            pct->set_font(&t.fontSmall());
+            pct->set_color(strong);
+            pct->set_align(ui::AlignRight | ui::AlignMiddle);
+            place_right(r, pct, 34, 16);
+            char text[8] = {};
+            append_u64(text, sizeof(text), static_cast<std::uint64_t>(level));
+            append(text, sizeof(text), "%");
+            pct->set_text(text);
+            ui::Slider* slider = own(new ui::Slider(r));
+            slider->set_range(0, 100).set_value(static_cast<int>(level));
+            place_right(r, slider, 276, 20);
+            ProgramName program = {};
+            copy(program.s, sizeof(program.s), p);
+            slider->on_change = [pct, program](int v) {
+                char k[64] = {};
+                mixer_key(k, sizeof(k), program.s);
+                is_set_int(k, v);
+                char s2[8] = {};
+                append_u64(s2, sizeof(s2), static_cast<std::uint64_t>(v));
+                append(s2, sizeof(s2), "%");
+                pct->set_text(s2);
+            };
+            ++apps;
+        }
+        if (last) break;
+        p = comma + 1;
+    }
+    if (!apps) {
+        Row* quiet = row("volume", "Nothing is playing", "Apps appear here while they play sound");
+        quiet->set_unavailable(true);
+    }
     end_card();
 
     heading("Advanced");
@@ -782,7 +1369,7 @@ void SettingsApp::build_sound() {
 
 void SettingsApp::build_power() {
     begin_card();
-    Row* restart = row("reload", "Restart", "Closes every app and starts InstantOS again");
+    Row* restart = row("reload", "Restart", "Closes every app and starts Zandex again");
     button(restart, "Restart")->on_click = [this] {
         ask("Restart now?", live_system() ? "Changes on the live system are lost when you restart." : "Every app closes.",
             "Restart", "Cancel", [](int choice) {
@@ -801,7 +1388,7 @@ void SettingsApp::build_power() {
     begin_card();
     unavailable(row("power", "Power mode"), "Coming in a future update: it needs CPU and GPU power states");
     unavailable(row("monitor", "Screen off after"), "Coming in a future update");
-    unavailable(row("moon", "Sleep after"), "Coming in a future update: InstantOS doesn't sleep yet");
+    unavailable(row("moon", "Sleep after"), "Coming in a future update: Zandex doesn't sleep yet");
     end_card();
 }
 
@@ -819,7 +1406,7 @@ void SettingsApp::build_storage() {
         card->set_bar(static_cast<int>((root.totalBlocks - root.freeBlocks) * 1000 / root.totalBlocks));
     } else {
         status("hard-drive", t.subtle, t.textDim, "Running from the live image",
-               "Nothing is kept on a disk: install InstantOS to keep your files", 96);
+               "Nothing is kept on a disk: install Zandex to keep your files", 96);
     }
     heading("Disks & volumes");
     static char mtab[4096];
@@ -925,7 +1512,7 @@ void SettingsApp::build_screen_capture() {
     user_key(prefix, sizeof(prefix), "capture.allow.");
     static char lines[4096];
     const int listed = is_list(prefix, lines, sizeof(lines));
-    note("The first time an app wants to see your screen (to share or record it), InstantOS asks you. "
+    note("The first time an app wants to see your screen (to share or record it), Zandex asks you. "
          "Your answers are kept here; an app you remove is asked again next time.", t.textDim);
     begin_card();
     int count = 0;
@@ -1005,7 +1592,7 @@ void SettingsApp::build_about() {
     std::sys_stats(&stats);
     std::FBInfo fb = {};
     std::fb_info(&fb);
-    status("info", t.accentSoft, t.accent, "InstantOS", "Development build", 96);
+    status("info", t.accentSoft, t.accent, "Zandex", "Development build", 96);
     heading("Device specifications");
     begin_card();
     char cpu[96] = {};
@@ -1041,7 +1628,7 @@ void SettingsApp::build_about() {
         std::sys_stats(&s);
         std::FBInfo f = {};
         std::fb_info(&f);
-        char text[512] = "InstantOS (development build)\nProcessor: ";
+        char text[512] = "Zandex (development build)\nProcessor: ";
         append(text, sizeof(text), s.cpuName);
         append(text, sizeof(text), "\nCPUs: ");
         append_u64(text, sizeof(text), s.cpuCount);
@@ -1072,7 +1659,7 @@ void network_status(char* headline, std::size_t hs, char* detail, std::size_t ds
     detail[0] = '\0';
     if (!ok) {
         copy(headline, hs, "No network adapter found");
-        copy(detail, ds, "InstantOS knows e1000, rtl8169, virtio-net, vmxnet3, PCnet and USB CDC-ECM");
+        copy(detail, ds, "Zandex knows e1000, rtl8169, virtio-net, vmxnet3, PCnet and USB CDC-ECM");
     } else if (!n.linkUp) {
         copy(headline, hs, "Not connected");
         copy(detail, ds, "The cable is unplugged");
@@ -1094,15 +1681,47 @@ void SettingsApp::build_network() {
     char headline[96], detail[128];
     bool connected = false;
     network_status(headline, sizeof(headline), detail, sizeof(detail), netOk_, net_, &connected);
-    status("network", connected ? t.successSoft : t.subtle, connected ? t.success : t.textDim, headline, detail, 96);
+    status("network", connected ? t.successSoft : t.subtle, connected ? t.success : t.textDim, headline, detail, 78);
     begin_card();
     Row* ethernet = row("network", "Ethernet", "Address, DNS, adapter");
     link(ethernet, "ethernet");
     ethernet->set_value(!netOk_ ? "No adapter" : connected ? "Connected" : "Not connected");
-    unavailable(row("wifi", "Wi-Fi"), "No Wi-Fi adapter found: InstantOS has no Wi-Fi driver yet");
+    Row* wifi = row("wifi", "Wi-Fi", "No adapter: Zandex has no Wi-Fi driver yet");
+    link(wifi, "wifi");
     unavailable(row("shield", "VPN"), "Coming in a future update");
     unavailable(row("globe", "Proxy"), "Coming in a future update");
     link(row("sliders", "Advanced network settings", "Properties, data usage, network reset"), "network-advanced");
+    end_card();
+}
+
+// Network › Wi-Fi (Figma Settings 04): the network in use with its chip, the
+// networks around, known networks. Zandex has no Wi-Fi driver yet: the page
+// says so in the same places.
+void SettingsApp::build_wifi() {
+    const ui::Theme& t = ui::theme();
+    header_toggle(false, false);
+    StatusCard* card = status("wifi-off", t.subtle, t.color("text/strong", t.text), "No Wi-Fi adapter",
+                              "Zandex has no Wi-Fi driver yet", 78);
+    card->set_chip("minus-circle", "Unavailable", t.subtle, t.textDim);
+    card->set_detail_mono(true);
+    ui::Button* ethernet = own(new ui::Button(card, "Use Ethernet"));
+    const int w = t.fontMedium().width("Use Ethernet") + 26;
+    ethernet->set_bounds({ columnWidth_ - 17 - w, 23, w, 32 });
+    ethernet->on_click = [this] { navigate("ethernet"); };
+    card->set_text_right(columnWidth_ - 17 - w - 16);
+
+    ui::Button* rescan = heading_link("Other networks", "Rescan", "refresh");
+    rescan->set_enabled(false);
+    begin_card();
+    Row* none = row("wifi-off", "No networks found", "Networks appear here once there's an adapter to scan with");
+    none->set_unavailable(true);
+    end_card();
+    y_ += 14;
+    begin_card();
+    Row* known = row("key", "Known networks", "0 saved");
+    known->set_unavailable(true);
+    Row* hidden = row("plus", "Add a hidden network");
+    hidden->set_unavailable(true);
     end_card();
 }
 
@@ -1133,11 +1752,16 @@ void SettingsApp::build_ethernet() {
         if (!net_.linkUp) append(detail, sizeof(detail), " \xC2\xB7 cable unplugged");
     }
     StatusCard* card = status("network", connected ? t.successSoft : t.subtle, connected ? t.success : t.textDim,
-                              headline, detail, 96);
+                              netOk_ ? "Ethernet" : headline, detail, 78);
+    if (netOk_) {
+        card->set_detail_mono(true);
+        if (connected) card->set_chip("circle-check", "Connected", t.successSoft, t.success);
+        else card->set_chip("alert", net_.linkUp ? "Getting an address" : "Not connected", t.warningSoft, t.warning);
+    }
     if (!netOk_) return;
     ui::Button* copyDetails = own(new ui::Button(card, "Copy details"));
     copyDetails->set_icon(icon("copy", t.text, 16));
-    copyDetails->set_bounds({ columnWidth_ - 20 - 132, 32, 132, 32 });
+    copyDetails->set_bounds({ columnWidth_ - 17 - 132, 23, 132, 32 });
     copyDetails->on_click = [this] {
         char text[512] = "Ethernet\nDriver: ";
         append(text, sizeof(text), net_.device);
@@ -1617,6 +2241,300 @@ bool save_theme_choice(const ThemeChoice& choice) {
 
 }  // namespace
 
+namespace {
+bool theme_is_dark() { return read_theme_choice().dark; }
+void set_theme_dark(bool dark) {
+    ThemeChoice choice = read_theme_choice();
+    choice.dark = dark;
+    if (save_theme_choice(choice)) {
+        char key[96];
+        user_setting_key(key, sizeof(key), "theme.mode");
+        is_set(key, dark ? "dark" : "light");
+    }
+}
+
+// Corners outside a rounded rect painted in `outside` (a picture drawn into
+// a rounded frame).
+void round_corners(ui::Canvas& c, const Rect& r, int radius, Color outside) {
+    for (int dy = 0; dy < radius; ++dy) {
+        for (int dx = 0; dx < radius; ++dx) {
+            const int xs[2] = { r.x + dx, r.right() - 1 - dx };
+            const int ys[2] = { r.y + dy, r.bottom() - 1 - dy };
+            for (int x : xs) {
+                for (int y : ys) {
+                    if (!ui::in_rounded_rect(r, radius, x, y)) c.fill({ x, y, 1, 1 }, outside);
+                }
+            }
+        }
+    }
+}
+
+// The wallpapers Appearance offers: the theme's own, then the pictures in
+// /System/Assets/backgrounds, as 132 x 84 thumbnails.
+struct Wallpapers {
+    int count = 0;
+    char paths[8][160] = {};
+    ui::Image thumbs[8];
+};
+Wallpapers& wallpapers() {
+    static Wallpapers w;
+    if (w.count) return w;
+    copy(w.paths[w.count++], sizeof(w.paths[0]), "theme:");
+    static std::DirEntry found[24];
+    const std::uint64_t n = std::readdir(INSTANTOS_BACKGROUNDS_DIR, found, 24);
+    for (std::uint64_t i = 0; n != fail && i < n && w.count < 8; ++i) {
+        const char* name = found[i].name;
+        const std::size_t len = std::strlen(name);
+        if (len < 5 || find_ci(name + len - 4, ".png") != 0) continue;
+        char path[160] = INSTANTOS_BACKGROUNDS_DIR "/";
+        append(path, sizeof(path), name);
+        if (w.thumbs[w.count].load(path) && w.thumbs[w.count].resize(132, 84)) copy(w.paths[w.count++], sizeof(w.paths[0]), path);
+    }
+    return w;
+}
+
+// The theme's own wallpaper (as the desktop draws it) at a thumbnail's size.
+void theme_wallpaper(ui::Image& image, int w, int h) {
+    const ui::Theme& t = ui::theme();
+    if (!image.create(w, h, t.color("wallpaper/base", t.canvas))) return;
+    ui::Canvas c = image.canvas();
+    ui::draw_mark_wallpaper(c);
+    // As on the screen: opaque (the renderer leaves its own alpha).
+    ui::Color* px = image.pixels();
+    for (int i = 0; i < w * h; ++i) px[i].a = 255;
+}
+
+// Appearance's preview: the wallpaper in use with a window and the taskbar.
+class ThemePreview : public ui::Control {
+public:
+    ThemePreview(ui::Control* parent, const char* wallpaper) : ui::Control(parent) {
+        if (wallpaper[0] && std::strcmp(wallpaper, "theme:") != 0 && picture_.load(wallpaper)) picture_.resize(240, 150);
+        if (!picture_.valid()) theme_wallpaper(picture_, 240, 150);
+    }
+
+protected:
+    void paint(ui::Canvas& c) override {
+        const ui::Theme& t = ui::theme();
+        const Rect all = { 0, 0, 240, 150 };
+        if (picture_.valid()) c.image(picture_, ui::Point { 0, 0 });
+        else c.fill(all, t.color("wallpaper/base", t.canvas));
+        const Rect w = { 14, 15, 139, 84 };
+        c.fill_rounded(w, 4, t.window);
+        c.frame(w, t.border, 1, 4);
+        c.fill({ w.x + 1, w.y + 1, w.width - 2, 11 }, t.color("bg/chrome", t.canvas));
+        c.fill_rounded({ w.x + 8, w.y + 27, 83, 4 }, 2, t.textDisabled);
+        c.fill_rounded({ w.x + 8, w.y + 60, 31, 12 }, 2, t.accent);
+        c.fill({ 0, 133, 240, 17 }, t.color("bg/chrome", t.canvas));
+        c.fill({ 0, 133, 240, 1 }, t.border);
+        round_corners(c, all, 8, t.window);
+    }
+
+private:
+    ui::Image picture_;
+};
+
+// Figma's segmented control: a raised track, the chosen item white (r6).
+class Segmented : public ui::Control {
+public:
+    explicit Segmented(ui::Control* parent) : ui::Control(parent) {}
+    Segmented& add(const char* text, bool enabled = true) {
+        if (count_ < 4) {
+            items_[count_] = text;
+            enabled_[count_++] = enabled;
+        }
+        return *this;
+    }
+    Segmented& set_selected(int i) { selected_ = i; invalidate(); return *this; }
+    int width_needed() const {
+        int w = 4;
+        for (int i = 0; i < count_; ++i) w += item_width(i);
+        return w;
+    }
+    ui::Callback<void(int)> on_choose;
+
+protected:
+    int item_width(int i) const { return ui::theme().font().width(items_[i]) + 26; }
+    void paint(ui::Canvas& c) override {
+        const ui::Theme& t = ui::theme();
+        c.fill_rounded({ 0, 0, bounds().width, bounds().height }, 8, t.subtle);
+        int x = 2;
+        for (int i = 0; i < count_; ++i) {
+            const int w = item_width(i);
+            const Rect r = { x, 2, w, bounds().height - 4 };
+            if (i == selected_) c.fill_rounded(r, 6, t.window);
+            else if (i == hover_ && enabled_[i]) c.fill_rounded(r, 6, t.controlHover);
+            c.text(r, items_[i], i == selected_ ? t.fontMedium() : t.font(), enabled_[i] ? t.text : t.textDisabled,
+                   ui::AlignCenter | ui::AlignMiddle);
+            x += w;
+        }
+    }
+    int at(int px) const {
+        int x = 2;
+        for (int i = 0; i < count_; ++i) {
+            const int w = item_width(i);
+            if (px >= x && px < x + w) return i;
+            x += w;
+        }
+        return -1;
+    }
+    void mouse_move(const ui::MouseEvent& m) override {
+        const int h = at(m.x);
+        if (h != hover_) {
+            hover_ = h;
+            invalidate();
+        }
+    }
+    void mouse_leave() override {
+        hover_ = -1;
+        invalidate();
+    }
+    void mouse_up(const ui::MouseEvent& m) override {
+        const int i = at(m.x);
+        if (m.button == ui::MouseLeft && i >= 0 && enabled_[i] && i != selected_) {
+            selected_ = i;
+            invalidate();
+            if (on_choose) on_choose(i);
+        }
+    }
+
+private:
+    const char* items_[4] = {};
+    bool enabled_[4] = {};
+    int count_ = 0;
+    int selected_ = 0;
+    int hover_ = -1;
+};
+
+// The wallpapers in a row: 132 x 84, the one in use with an accent ring.
+class WallpaperStrip : public ui::Control {
+public:
+    WallpaperStrip(ui::Control* parent, const char* current) : ui::Control(parent) {
+        copy(current_, sizeof(current_), current);
+        theme_wallpaper(theme_, 132, 84);
+    }
+    ui::Callback<void(const char*)> on_choose;
+
+protected:
+    int shown() const {
+        const int fit = (bounds().width + 12) / 144;
+        return fit < wallpapers().count ? fit : wallpapers().count;
+    }
+    Rect thumb(int i) const { return { i * 144, 0, 132, 84 }; }
+    void paint(ui::Canvas& c) override {
+        const ui::Theme& t = ui::theme();
+        Wallpapers& w = wallpapers();
+        for (int i = 0; i < shown(); ++i) {
+            const Rect r = thumb(i);
+            if (i == 0 && theme_.valid()) c.image(theme_, ui::Point { r.x, r.y });
+            else if (i == 0) c.fill(r, t.color("wallpaper/base", t.canvas));
+            else c.image(w.thumbs[i], ui::Point { r.x, r.y });
+            round_corners(c, r, 8, t.window);
+            const bool on = current_[0] ? std::strcmp(current_, w.paths[i]) == 0 : i == 0;
+            if (on) c.frame(r, t.accent, 2, 8);
+            else c.frame(r, i == hover_ ? t.borderControl : t.border, 1, 8);
+        }
+    }
+    void mouse_move(const ui::MouseEvent& m) override {
+        int h = -1;
+        for (int i = 0; i < shown(); ++i) {
+            if (thumb(i).contains(m.x, m.y)) h = i;
+        }
+        if (h != hover_) {
+            hover_ = h;
+            invalidate();
+        }
+    }
+    void mouse_up(const ui::MouseEvent& m) override {
+        for (int i = 0; i < shown(); ++i) {
+            if (m.button == ui::MouseLeft && thumb(i).contains(m.x, m.y) && on_choose) on_choose(wallpapers().paths[i]);
+        }
+    }
+
+private:
+    char current_[160] = {};
+    int hover_ = -1;
+    ui::Image theme_;
+};
+}  // namespace
+
+// Appearance (Figma Settings 06): the theme with a preview, the wallpaper,
+// text.
+void SettingsApp::build_appearance() {
+    const ui::Theme& t = ui::theme();
+    char wallKey[96];
+    user_key(wallKey, sizeof(wallKey), "desktop.wallpaper");
+    if (!wallpaper_[0]) is_get(wallKey, wallpaper_, sizeof(wallpaper_));
+
+    Card* current = own(new Card(content()));
+    current->set_bounds({ columnX_, y_, columnWidth_, 184 });
+    ThemePreview* preview = own(new ThemePreview(current, wallpaper_));
+    preview->set_bounds({ 17, 17, 240, 150 });
+    ui::Label* themeLabel = own(new ui::Label(current, "Theme"));
+    themeLabel->set_font(&t.fontSmallMedium());
+    themeLabel->set_color(t.textDim);
+    themeLabel->set_bounds({ 277, 17, 200, 16 });
+    Segmented* mode = own(new Segmented(current));
+    mode->add("Light").add("Dark").add("Match sunset", false);
+    mode->set_selected(read_theme_choice().dark ? 1 : 0);
+    mode->set_bounds({ 277, 41, mode->width_needed(), 32 });
+    mode->on_choose = [this](int i) {
+        set_theme_dark(i == 1);
+        rebuild();
+    };
+    ui::Label* modeNote = own(new ui::Label(current, "Apps and the desktop change at once. Match sunset comes later."));
+    modeNote->set_font(&t.fontSmall());
+    modeNote->set_color(t.textDim);
+    modeNote->set_bounds({ 277, 81, columnWidth_ - 277 - 17, 16 });
+    y_ += 184 + 6;
+
+    heading_link("Wallpaper", "Browse\xE2\x80\xA6")->on_click = [this] { navigate("background"); };
+    begin_card();
+    Row* strip = row(nullptr, "", nullptr, 116);
+    WallpaperStrip* thumbs = own(new WallpaperStrip(strip, wallpaper_));
+    thumbs->set_bounds({ 16, 16, columnWidth_ - 32, 84 });
+    thumbs->on_choose = [this](const char* path) {
+        char chosen[160] = {};
+        copy(chosen, sizeof(chosen), path);
+        if (apply_background(chosen)) {
+            copy(wallpaper_, sizeof(wallpaper_), chosen);
+            saveError_[0] = '\0';
+        } else {
+            copy(saveError_, sizeof(saveError_), "The desktop didn't take the picture");
+        }
+        rebuild();
+    };
+    Row* fit = row("image", "Fit");
+    select(fit, 180)->add("Fill screen").set_selected(0);
+    Row* daily = row("clock", "Change every day", "Coming in a future update");
+    daily->set_unavailable(true);
+    toggle(daily, false)->set_enabled(false);
+    end_card();
+    if (saveError_[0]) note(saveError_, t.danger);
+
+    heading("Text");
+    begin_card();
+    Row* size = row("type", "Text size", "The UI draws at one scale for now");
+    size->set_unavailable(true);
+    ui::Label* pct = own(new ui::Label(size, "100%"));
+    pct->set_font(&mono12());
+    pct->set_color(t.textDisabled);
+    pct->set_align(ui::AlignRight | ui::AlignMiddle);
+    place_right(size, pct, 34, 16);
+    ui::Slider* slider = own(new ui::Slider(size));
+    slider->set_range(80, 150).set_value(100);
+    slider->set_enabled(false);
+    place_right(size, slider, 200, 20);
+    Row* font = row("type", "Font");
+    select(font, 180)->add("Inter").set_selected(0);
+    end_card();
+
+    heading("More");
+    begin_card();
+    link(row("palette", "Accent colour", "Buttons, selection, focus"), "colors");
+    link(row("layout-grid", "Start", "Pinned apps, recent files"), "start");
+    end_card();
+}
+
 void SettingsApp::build_colors() {
     const ui::Theme& t = ui::theme();
     // What the file says now (the running apps may be a moment behind).
@@ -1785,55 +2703,330 @@ void SettingsApp::build_start() {
 
 // ---- Apps ------------------------------------------------------------------------------------
 
-void SettingsApp::build_apps() {
-    static ui::AppManifest manifests[32];
-    int count = 0;
-    char userApps[160];
-    copy(userApps, sizeof(userApps), home_dir());
-    append(userApps, sizeof(userApps), "/Apps");
-    const char* roots[] = { INSTANTOS_APPS_DIR, userApps };
-    for (const char* rootDir : roots) {
-        static std::DirEntry found[32];
-        const std::uint64_t n = std::readdir(rootDir, found, 32);
-        for (std::uint64_t i = 0; n != fail && i < n && count < 32; ++i) {
-            if (found[i].name[0] == '.') continue;
-            char dir[256];
-            copy(dir, sizeof(dir), rootDir);
-            append(dir, sizeof(dir), "/");
-            append(dir, sizeof(dir), found[i].name);
-            if (manifests[count].load(dir)) ++count;
+namespace {
+// Bytes in a folder and everything under it (at most 6 levels).
+std::uint64_t folder_bytes(const char* dir, int depth = 0) {
+    if (depth > 6) return 0;
+    static std::DirEntry found[7][64];
+    const std::uint64_t n = std::readdir(dir, found[depth], 64);
+    std::uint64_t total = 0;
+    for (std::uint64_t i = 0; n != fail && i < n && i < 64; ++i) {
+        const std::DirEntry& e = found[depth][i];
+        if (e.name[0] == '.' && (!e.name[1] || (e.name[1] == '.' && !e.name[2]))) continue;
+        char path[512];
+        copy(path, sizeof(path), dir);
+        append(path, sizeof(path), "/");
+        append(path, sizeof(path), e.name);
+        if (e.type == std::FileType::Directory) {
+            total += folder_bytes(path, depth + 1);
+        } else {
+            std::Stat st = {};
+            if (std::stat(path, &st) != fail) total += st.st_size;
         }
     }
-    // By name.
+    return total;
+}
+
+// Removes a folder and everything in it.
+bool remove_tree(const char* dir, int depth = 0) {
+    if (depth > 8) return false;
+    std::DirEntry found[32];
+    for (;;) {
+        const std::uint64_t n = std::readdir(dir, found, 32);
+        if (n == fail) return false;
+        int removed = 0;
+        for (std::uint64_t i = 0; i < n && i < 32; ++i) {
+            const std::DirEntry& e = found[i];
+            if (e.name[0] == '.' && (!e.name[1] || (e.name[1] == '.' && !e.name[2]))) continue;
+            char path[512];
+            copy(path, sizeof(path), dir);
+            append(path, sizeof(path), "/");
+            append(path, sizeof(path), e.name);
+            if (e.type == std::FileType::Directory) {
+                if (!remove_tree(path, depth + 1)) return false;
+            } else if (std::unlink(path) == fail) {
+                return false;
+            }
+            ++removed;
+        }
+        if (removed == 0) break;
+    }
+    return std::rmdir(dir) != fail;
+}
+
+struct InstalledApp {
+    ui::AppManifest manifest;
+    std::uint64_t bytes;
+    bool user;          // in ~/Apps (yours to remove)
+    ui::Image icon;
+};
+InstalledApp gApps[32];
+int gAppCount = 0;
+
+// An installed app: its icon in a 32 px tile, the name, where it came from,
+// its size, a ⋮ button (the page opens the menu).
+class AppRow : public ui::Control {
+public:
+    AppRow(ui::Control* parent, int index, bool divider) : ui::Control(parent), index_(index), divider_(divider) {}
+    ui::Callback<void(ui::Point)> on_more;
+    ui::Callback<void()> on_open;
+
+protected:
+    Rect more() const { return { bounds().width - 16 - 32, (bounds().height - 32) / 2, 32, 32 }; }
+    void paint(ui::Canvas& c) override {
+        const ui::Theme& t = ui::theme();
+        const InstalledApp& a = gApps[index_];
+        const int h = bounds().height;
+        if (divider_) c.fill({ 0, 0, bounds().width, 1 }, t.divider);
+        if (hovered()) c.fill_rounded({ 4, 4, bounds().width - 8, h - 8 }, t.rowRadius, t.subtle);
+        c.fill_rounded({ 16, (h - 32) / 2, 32, 32 }, 8, t.subtle);
+        if (a.icon.valid()) c.image(a.icon, ui::Point { 24, (h - 16) / 2 });
+        c.text({ 60, h / 2 - 19, bounds().width - 300, 20 }, a.manifest.name, t.font(), t.text);
+        char desc[96] = {};
+        copy(desc, sizeof(desc), a.user ? "Installed by you" : "Built-in");
+        if (a.manifest.description[0]) {
+            append(desc, sizeof(desc), " \xC2\xB7 ");
+            append(desc, sizeof(desc), a.manifest.description);
+        }
+        c.text({ 60, h / 2 + 3, bounds().width - 300, 16 }, desc, t.fontSmall(), t.textDim);
+        char size[24] = {};
+        append_bytes(size, sizeof(size), a.bytes);
+        c.text({ bounds().width - 60 - 120, 0, 120, h }, size, mono12(), t.color("text/strong", t.text),
+               ui::AlignRight | ui::AlignMiddle);
+        const Rect m = more();
+        if (overMore_) c.fill_rounded(m, 8, t.controlHover);
+        if (const ui::Image* i = icon("more-v", t.color("text/strong", t.text), 16)) c.image(*i, ui::Point { m.x + 8, m.y + 8 });
+    }
+    void mouse_move(const ui::MouseEvent& m) override {
+        const bool over = more().contains(m.x, m.y);
+        if (over != overMore_) {
+            overMore_ = over;
+            invalidate();
+        }
+    }
+    void mouse_enter() override { invalidate(); }
+    void mouse_leave() override {
+        overMore_ = false;
+        invalidate();
+    }
+    void mouse_up(const ui::MouseEvent& m) override {
+        if (m.button != ui::MouseLeft) return;
+        if (more().contains(m.x, m.y)) {
+            if (on_more) on_more(ui::Point { more().right(), more().bottom() + 4 });
+        } else if (on_open) {
+            on_open();
+        }
+    }
+
+private:
+    int index_;
+    bool divider_;
+    bool overMore_ = false;
+};
+
+// The grid's tile: the icon large, the name, the size.
+class AppTile : public Card {
+public:
+    AppTile(ui::Control* parent, int index) : Card(parent), index_(index) {}
+    ui::Callback<void()> on_open;
+
+protected:
+    void paint(ui::Canvas& c) override {
+        Card::paint(c);
+        const ui::Theme& t = ui::theme();
+        const InstalledApp& a = gApps[index_];
+        if (hovered()) c.frame({ 0, 0, bounds().width, bounds().height }, t.borderControl, 1, t.cardRadius);
+        c.fill_rounded({ 17, 17, 40, 40 }, 10, t.subtle);
+        if (a.icon.valid()) c.image(a.icon, ui::Point { 29, 29 });
+        c.text({ 17, 69, bounds().width - 34, 20 }, a.manifest.name, semi13(), t.text);
+        char size[24] = {};
+        append_bytes(size, sizeof(size), a.bytes);
+        c.text({ 17, 91, bounds().width - 34, 16 }, size, mono12(), t.textDim);
+    }
+    void mouse_enter() override { invalidate(); }
+    void mouse_leave() override { invalidate(); }
+    void mouse_up(const ui::MouseEvent& m) override {
+        if (m.button == ui::MouseLeft && on_open) on_open();
+    }
+
+private:
+    int index_;
+};
+}  // namespace
+
+// Apps › Installed apps (Figma Settings 11): find, sort, list or grid; each
+// app's ⋮ menu opens it, finds it in Store or uninstalls one of yours.
+void SettingsApp::build_apps() {
+    const ui::Theme& t = ui::theme();
+    if (gAppCount == 0) {
+        char userApps[160];
+        copy(userApps, sizeof(userApps), home_dir());
+        append(userApps, sizeof(userApps), "/Apps");
+        const char* roots[] = { INSTANTOS_APPS_DIR, userApps };
+        for (int r = 0; r < 2; ++r) {
+            static std::DirEntry found[32];
+            const std::uint64_t n = std::readdir(roots[r], found, 32);
+            for (std::uint64_t i = 0; n != fail && i < n && gAppCount < 32; ++i) {
+                if (found[i].name[0] == '.') continue;
+                char dir[256];
+                copy(dir, sizeof(dir), roots[r]);
+                append(dir, sizeof(dir), "/");
+                append(dir, sizeof(dir), found[i].name);
+                InstalledApp& a = gApps[gAppCount];
+                if (!a.manifest.load(dir)) continue;
+                a.user = r == 1;
+                a.bytes = folder_bytes(dir);
+                a.icon.reset();
+                // The icons are white line drawings: each app's colour (as the
+                // design gives them), else the strong ink.
+                if (a.manifest.icon[0] && a.icon.load_svg(a.manifest.icon, 16, 16)) {
+                    static const struct { const char* name; std::uint32_t color; } kTints[] = {
+                        { "NetSurf", 0x13848a }, { "Browser", 0x13848a }, { "Music", 0xc0473d }, { "Photos", 0xb0621c },
+                        { "Notepad", 0x8a7612 }, { "Notes", 0x8a7612 }, { "Store", 0x6a55c9 }, { "Terminal", 0x2f8a52 },
+                        { "Files", 0x2559e0 }, { "Task Manager", 0x2f8a52 }, { "Install Zandex", 0x2559e0 },
+                    };
+                    ui::Color tint = t.color("text/strong", t.text);
+                    for (const auto& k : kTints) {
+                        if (std::strcmp(k.name, a.manifest.name) == 0) tint = ui::rgb(k.color);
+                    }
+                    a.icon.tint(tint);
+                }
+                ++gAppCount;
+            }
+        }
+    }
+    // The tools: search, sort, list or grid.
+    ui::TextBox* search = own(new ui::TextBox(content()));
+    char placeholder[48] = "Search ";
+    append_u64(placeholder, sizeof(placeholder), static_cast<std::uint64_t>(gAppCount));
+    append(placeholder, sizeof(placeholder), " apps");
+    static char placeholderText[48];
+    copy(placeholderText, sizeof(placeholderText), placeholder);
+    search->set_placeholder(placeholderText);
+    search->set_icon(icon("search", t.textDim, 16));
+    search->set_bounds({ columnX_, y_, 320, 32 });
+    search->set_text(appFilter_);
+    search->on_change = [this](const char* text) {
+        copy(appFilter_, sizeof(appFilter_), text);
+        rebuild();
+        if (appSearch_) appSearch_->focus();
+    };
+    appSearch_ = search;
+    Segmented* view = own(new Segmented(content()));
+    view->add("List").add("Grid").set_selected(appGrid_ ? 1 : 0);
+    const int vw = view->width_needed();
+    view->set_bounds({ columnX_ + columnWidth_ - vw, y_, vw, 32 });
+    view->on_choose = [this](int i) {
+        appGrid_ = i == 1;
+        rebuild();
+    };
+    ui::Select* sort = own(new ui::Select(content()));
+    sort->add("Sort by name").add("Sort by size").set_selected(appSort_);
+    sort->set_bounds({ columnX_ + columnWidth_ - vw - 8 - 170, y_, 170, 32 });
+    sort->on_change = [this](int i) {
+        appSort_ = i;
+        rebuild();
+    };
+    y_ += 32 + 20;
+
+    // Which apps, in which order.
     int order[32];
-    for (int i = 0; i < count; ++i) order[i] = i;
-    for (int i = 1; i < count; ++i) {
+    int shown = 0;
+    for (int i = 0; i < gAppCount; ++i) {
+        if (appFilter_[0] && find_ci(gApps[i].manifest.name, appFilter_) < 0 &&
+            find_ci(gApps[i].manifest.description, appFilter_) < 0) continue;
+        order[shown++] = i;
+    }
+    for (int i = 1; i < shown; ++i) {
         const int v = order[i];
         int j = i;
         while (j > 0) {
-            const char* a = manifests[order[j - 1]].name;
-            const char* b = manifests[v].name;
-            int k = 0;
-            while (a[k] && lower(a[k]) == lower(b[k])) ++k;
-            if (lower(a[k]) <= lower(b[k])) break;
+            const InstalledApp& a = gApps[order[j - 1]];
+            const InstalledApp& b = gApps[v];
+            bool before;
+            if (appSort_ == 1) {
+                before = a.bytes >= b.bytes;
+            } else {
+                const char* x = a.manifest.name;
+                const char* y = b.manifest.name;
+                int k = 0;
+                while (x[k] && lower(x[k]) == lower(y[k])) ++k;
+                before = lower(x[k]) <= lower(y[k]);
+            }
+            if (before) break;
             order[j] = order[j - 1];
             --j;
         }
         order[j] = v;
     }
-    char headline[48] = {};
-    append_u64(headline, sizeof(headline), static_cast<std::uint64_t>(count));
-    append(headline, sizeof(headline), count == 1 ? " app" : " apps");
-    note(headline, ui::theme().textDim);
-    begin_card();
-    for (int i = 0; i < count; ++i) {
-        const ui::AppManifest& m = manifests[order[i]];
-        Row* r = row(m.icon[0] ? m.icon : "app", m.name, m.description[0] ? m.description : m.dir);
-        const char* launch = m.launch;
-        button(r, "Open")->on_click = [launch] { spawn(launch); };
+    if (!appMenu_) appMenu_ = new ui::Menu(this);
+    auto open_menu = [this](int index, ui::Point at) {
+        const InstalledApp& a = gApps[index];
+        appMenu_->clear();
+        appMenu_->add("Open", icon("external-link", ui::theme().text, 16));
+        appMenu_->add("App settings", icon("settings", ui::theme().textDisabled, 16), false, false);
+        appMenu_->add("Find in Store", icon("refresh", ui::theme().text, 16));
+        appMenu_->add("Reset app data", icon("rotate-ccw", ui::theme().textDisabled, 16), false, false);
+        appMenu_->add_separator();
+        appMenu_->add("Uninstall", icon("trash", a.user ? ui::theme().danger : ui::theme().textDisabled, 16), true, a.user);
+        appMenu_->on_choose = [this, index](int choice) {
+            InstalledApp& app = gApps[index];
+            if (choice == 0) {
+                spawn(app.manifest.launch);
+            } else if (choice == 2) {
+                ui::AppManifest store = {};
+                if (ui::find_app("Store", store)) spawn(store.launch);
+            } else if (choice == 5) {
+                char question[96] = "Uninstall ";
+                append(question, sizeof(question), app.manifest.name);
+                append(question, sizeof(question), "?");
+                ask(question, "It goes from ~/Apps with everything in its folder.", "Uninstall", "Cancel", [this, index](int c) {
+                    if (c == 0) {
+                        if (!remove_tree(gApps[index].manifest.dir)) {
+                            copy(saveError_, sizeof(saveError_), "Couldn't remove the app's folder");
+                        }
+                        gAppCount = 0;   // list them again
+                    }
+                    rebuild();
+                });
+            }
+        };
+        appMenu_->open_at(at, true);
+    };
+    if (appGrid_) {
+        const int cols = 4;
+        const int w = (columnWidth_ - 12 * (cols - 1)) / cols;
+        for (int i = 0; i < shown; ++i) {
+            AppTile* tile = own(new AppTile(content(), order[i]));
+            tile->set_bounds({ columnX_ + (i % cols) * (w + 12), y_ + (i / cols) * (124 + 12), w, 124 });
+            const char* launch = gApps[order[i]].manifest.launch;
+            tile->on_open = [launch] { spawn(launch); };
+        }
+        y_ += ((shown + cols - 1) / cols) * (124 + 12);
+    } else {
+        Card* list = own(new Card(content()));
+        int h = 0;
+        for (int i = 0; i < shown; ++i) {
+            AppRow* r = own(new AppRow(list, order[i], i > 0));
+            r->set_bounds({ 1, 1 + h, columnWidth_ - 2, i == 0 ? 58 : 59 });
+            const int index = order[i];
+            r->on_more = [this, r, index, open_menu](ui::Point at) {
+                ui::Point p = at;
+                for (ui::Control* c = r; c; c = c->parent()) {
+                    p.x += c->bounds().x;
+                    p.y += c->bounds().y;
+                }
+                open_menu(index, p);
+            };
+            const char* launch = gApps[index].manifest.launch;
+            r->on_open = [launch] { spawn(launch); };
+            h += i == 0 ? 58 : 59;
+        }
+        list->set_bounds({ columnX_, y_, columnWidth_, h + 2 });
+        y_ += h + 2 + 8;
     }
-    if (count == 0) unavailable(row("layout-grid", "No apps"), "There are no bundles in /Apps");
-    end_card();
+    if (shown == 0) note(appFilter_[0] ? "No app matches." : "There are no bundles in /Apps", t.textDim);
+    if (saveError_[0]) note(saveError_, t.danger);
 }
 
 void SettingsApp::user_key(char* out, std::size_t size, const char* key) {
@@ -1855,7 +3048,10 @@ void SettingsApp::start_sync() {
         copy(syncStatus_, sizeof(syncStatus_), "There's no time client (/bin/sntp) on this system");
         return;
     }
-    const char* const argv[] = { "/bin/sntp", "-s", nullptr };
+    static char server[64];
+    server[0] = '\0';
+    is_get("time.server", server, sizeof(server));
+    const char* const argv[] = { "/bin/sntp", "-s", server[0] ? server : nullptr, nullptr };
     const std::uint64_t pid = std::spawn("/bin/sntp", argv);
     if (pid == fail) {
         copy(syncStatus_, sizeof(syncStatus_), "Couldn't start /bin/sntp");
@@ -1873,11 +3069,8 @@ void SettingsApp::check_sync() {
         syncPid_ = 0;
         const bool ok = (status & 0x7F) == 0 && ((status >> 8) & 0xFF) == 0;
         if (ok) {
-            char text[96] = "Last synced: today ";
-            char clock[16];
-            time_text(clock, sizeof(clock), civil(unix_ns()), false);
-            append(text, sizeof(text), clock);
-            copy(syncStatus_, sizeof(syncStatus_), text);
+            is_set_int("time.last-sync", static_cast<long>(unix_ns() / 1000000000ull));
+            copy(syncStatus_, sizeof(syncStatus_), "Synced just now");
         } else {
             copy(syncStatus_, sizeof(syncStatus_), "Couldn't reach the time server");
         }
@@ -1891,47 +3084,329 @@ void SettingsApp::check_sync() {
     }
 }
 
-void SettingsApp::build_datetime() {
-    const ui::Theme& t = ui::theme();
-    read_network();
-    StatusCard* card = own(new StatusCard(content()));
-    card->set_bounds({ columnX_, y_, columnWidth_, 108 });
-    clock_ = own(new ui::Label(card));
-    clock_->set_font(clockFont_.valid() ? &clockFont_ : &t.fontHeading());
-    clock_->set_bounds({ 24, 14, columnWidth_ - 48, 56 });
-    clockDate_ = own(new ui::Label(card));
-    clockDate_->set_font(&t.fontSmall());
-    clockDate_->set_color(&ui::Theme::textDim);
-    clockDate_->set_bounds({ 24, 72, columnWidth_ - 48, 20 });
-    y_ += 108 + 16;
-    page_tick();
+namespace {
+// Date & time's clock (Figma Settings 08): the time in JetBrains Mono Medium
+// 40 (-2 tracking), the date and the zone under it, how the clock was set.
+class ClockCard : public Card {
+public:
+    explicit ClockCard(ui::Control* parent, const SettingsApp* app) : Card(parent), app_(app) {}
 
-    char server[48] = {};
-    if (net_.ntpServer) append_ip(server, sizeof(server), net_.ntpServer);
-    else copy(server, sizeof(server), "pool.ntp.org");
+protected:
+    void paint(ui::Canvas& c) override {
+        Card::paint(c);
+        const ui::Theme& t = ui::theme();
+        const std::int64_t utc = static_cast<std::int64_t>(unix_ns() / 1000000000ull);
+        const std::int64_t local = std::tz::local(utc);
+        char time[24] = {};
+        std::tz::clock_text(time, sizeof(time), local, true);
+        c.text({ 21, 21, bounds().width - 220, 48 }, time, mono_clock(), t.text, ui::AlignLeft | ui::AlignMiddle, -2.0f);
+        char line[128] = {};
+        date_text(line, sizeof(line), civil(static_cast<std::uint64_t>(local) * 1000000000ull));
+        const std::tz::Zone& z = *std::tz::prefs().zone;
+        append(line, sizeof(line), " \xC2\xB7 ");
+        append(line, sizeof(line), z.name);
+        if (std::strcmp(z.name, "UTC") != 0) {
+            char off[16] = {};
+            std::tz::offset_text(off, sizeof(off), z, utc);
+            append(line, sizeof(line), " (");
+            append(line, sizeof(line), off);
+            append(line, sizeof(line), ")");
+        }
+        c.text({ 21, 73, bounds().width - 220, 16 }, line, t.fontSmall(), t.color("text/strong", t.text));
+        // How the clock was set: synced (when), syncing, or not.
+        char chip[48] = {};
+        const char* chipIcon = "circle-check";
+        Color fill = t.successSoft, ink = t.success;
+        const long last = is_get_int("time.last-sync", 0);
+        if (app_->syncPid_) {
+            copy(chip, sizeof(chip), "Syncing\xE2\x80\xA6");
+            chipIcon = "refresh";
+            fill = t.infoSoft;
+            ink = t.info;
+        } else if (last > 0) {
+            const std::int64_t ago = (utc - last) / 60;
+            copy(chip, sizeof(chip), "Synced ");
+            if (ago < 1) {
+                append(chip, sizeof(chip), "just now");
+            } else if (ago < 60) {
+                append_u64(chip, sizeof(chip), static_cast<std::uint64_t>(ago));
+                append(chip, sizeof(chip), " min ago");
+            } else if (ago < 48 * 60) {
+                append_u64(chip, sizeof(chip), static_cast<std::uint64_t>(ago / 60));
+                append(chip, sizeof(chip), ago / 60 == 1 ? " hour ago" : " hours ago");
+            } else {
+                append_u64(chip, sizeof(chip), static_cast<std::uint64_t>(ago / 1440));
+                append(chip, sizeof(chip), " days ago");
+            }
+        } else {
+            copy(chip, sizeof(chip), "Not synced");
+            chipIcon = "minus-circle";
+            fill = t.subtle;
+            ink = t.textDim;
+        }
+        draw_chip(c, bounds().width - 21 - chip_width(chipIcon, chip), 44, chipIcon, chip, fill, ink);
+    }
+
+private:
+    const SettingsApp* app_;
+};
+
+const char* const kTimeServers[] = { "", "pool.ntp.org", "time.cloudflare.com", "time.google.com" };
+}  // namespace
+
+// Time & language › Date & time (Figma Settings 08).
+void SettingsApp::build_datetime() {
+    read_network();
+    ClockCard* card = own(new ClockCard(content(), this));
+    card->set_bounds({ columnX_, y_, columnWidth_, 110 });
+    clock_ = card;
+    y_ += 110 + 20;
+
     begin_card();
-    Row* automatic = row("reload", "Set time automatically", "Asks a time server when the network comes up");
-    automatic->set_value("On");
-    Row* sync = row("clock", "Sync now", syncStatus_[0] ? syncStatus_ : "Asks the time server now and sets the clock");
-    ui::Button* b = button(sync, syncPid_ ? "Syncing\xE2\x80\xA6" : "Sync now");
-    b->set_enabled(syncPid_ == 0);
-    b->on_click = [this] {
-        start_sync();
+    const bool automatic = is_get_int("time.auto-sync", 1) != 0;
+    char server[64] = {};
+    is_get("time.server", server, sizeof(server));
+    char desc[128] = "Uses ";
+    if (server[0]) {
+        append(desc, sizeof(desc), server);
+    } else if (net_.ntpServer) {
+        append_ip(desc, sizeof(desc), net_.ntpServer);
+        append(desc, sizeof(desc), " (from your network)");
+    } else {
+        append(desc, sizeof(desc), "pool.ntp.org");
+    }
+    append(desc, sizeof(desc), " when the network comes up");
+    Row* autoRow = row("refresh", "Set time automatically", syncStatus_[0] && !automatic ? syncStatus_ : desc);
+    toggle(autoRow, automatic)->on_change = [this](bool on) {
+        is_set_int("time.auto-sync", on ? 1 : 0);
+        if (on && !syncPid_) start_sync();
         rebuild();
     };
-    Row* timeServer = row("globe", "Time server", "Option 42 from your network, otherwise pool.ntp.org");
-    timeServer->set_value(server);
+    Row* serverRow = row("globe", "Time server");
+    ui::Select* servers = select(serverRow, 200);
+    servers->add("Automatic").add("pool.ntp.org").add("time.cloudflare.com").add("time.google.com");
+    int chosen = 0;
+    for (int i = 1; i < 4; ++i) {
+        if (std::strcmp(server, kTimeServers[i]) == 0) chosen = i;
+    }
+    servers->set_selected(chosen);
+    servers->on_change = [this](int i) {
+        is_set("time.server", kTimeServers[i]);
+        if (is_get_int("time.auto-sync", 1) != 0 && !syncPid_) start_sync();
+        rebuild();
+    };
+    // The zone: its cities and offset now under the title.
+    const std::tz::Zone* current = std::tz::prefs().zone;
+    const std::int64_t utc = static_cast<std::int64_t>(unix_ns() / 1000000000ull);
+    char zoneDesc[128] = {};
+    copy(zoneDesc, sizeof(zoneDesc), current->label);
+    append(zoneDesc, sizeof(zoneDesc), " \xC2\xB7 ");
+    char off[16] = {};
+    std::tz::offset_text(off, sizeof(off), *current, utc);
+    append(zoneDesc, sizeof(zoneDesc), off);
+    if (current->rule != std::tz::None) append(zoneDesc, sizeof(zoneDesc), std::tz::is_dst(*current, utc) ? " (summer time)" : " (winter time)");
+    Row* zoneRow = row("map-pin", "Time zone", zoneDesc);
+    ui::Select* zones = select(zoneRow, 200);
+    for (int i = 0; i < std::tz::kZoneCount; ++i) {
+        zones->add(std::tz::kZones[i].name);
+        if (&std::tz::kZones[i] == current) zones->set_selected(i);
+    }
+    zones->on_change = [this](int i) {
+        is_set("time.zone", std::tz::kZones[i].name);
+        rebuild();
+    };
+    Row* h24 = row("clock", "24-hour clock");
+    toggle(h24, std::tz::prefs().h24)->on_change = [this](bool on) {
+        is_set_int("time.24h", on ? 1 : 0);
+        rebuild();
+    };
     end_card();
 
-    heading("Time zone");
+    heading("Formats");
     begin_card();
-    Row* zone = row("globe", "Time zone");
-    unavailable(zone, "Coming in a future update: InstantOS keeps time in UTC for now");
-    zone->set_value("(UTC) Coordinated Universal Time");
-    Row* rtc = row("hard-drive", "Hardware clock keeps");
-    unavailable(rtc, "Coming in a future update: the clock is read as UTC at boot");
-    rtc->set_value("UTC");
+    Row* date = row("calendar", "Date");
+    ui::Label* sample = own(new ui::Label(date));
+    sample->set_font(&mono12());
+    sample->set_color(ui::theme().color("text/strong", ui::theme().text));
+    sample->set_align(ui::AlignRight | ui::AlignMiddle);
+    {
+        const Civil c = civil(static_cast<std::uint64_t>(std::tz::local(utc)) * 1000000000ull);
+        static const char* const kShort[] = { "Jan", "Feb", "Mar", "Apr", "May", "Jun",
+                                              "Jul", "Aug", "Sep", "Oct", "Nov", "Dec" };
+        static char text[24];
+        text[0] = '\0';
+        append_u64(text, sizeof(text), static_cast<std::uint64_t>(c.day));
+        append(text, sizeof(text), " ");
+        append(text, sizeof(text), kShort[c.month - 1]);
+        append(text, sizeof(text), " ");
+        append_u64(text, sizeof(text), static_cast<std::uint64_t>(c.year));
+        sample->set_text(text);
+    }
+    place_right(date, sample, 120, 16);
+    Row* week = row("calendar", "First day of week");
+    ui::Select* first = select(week, 160);
+    first->add("Monday").add("Sunday").set_selected(std::tz::prefs().sundayFirst ? 1 : 0);
+    first->on_change = [this](int i) {
+        is_set("time.week-start", i == 1 ? "sunday" : "monday");
+        rebuild();
+    };
     end_card();
+}
+
+ui::Switch* SettingsApp::user_toggle(Row* r, const char* key, bool fallback, bool invert) {
+    char k[96];
+    user_key(k, sizeof(k), key);
+    const bool value = is_get_int(k, fallback ? 1 : 0) != 0;
+    ui::Switch* sw = toggle(r, invert ? !value : value);
+    sw->on_change = [this, key, invert](bool on) {
+        char k2[96];
+        user_key(k2, sizeof(k2), key);
+        is_set_int(k2, (invert ? !on : on) ? 1 : 0);
+        rebuild();
+    };
+    return sw;
+}
+
+// Accessibility (Figma Settings 12): vision, hearing, motion and interaction.
+void SettingsApp::build_accessibility() {
+    heading("Vision");
+    begin_card();
+    Row* size = row("type", "Text size", "The UI draws at one scale for now");
+    size->set_unavailable(true);
+    ui::Label* pct = own(new ui::Label(size, "100%"));
+    pct->set_font(&ui::theme().fontSmall());
+    pct->set_color(ui::theme().textDisabled);
+    pct->set_align(ui::AlignRight | ui::AlignMiddle);
+    place_right(size, pct, 34, 16);
+    ui::Slider* slider = own(new ui::Slider(size));
+    slider->set_range(80, 150).set_value(100);
+    slider->set_enabled(false);
+    place_right(size, slider, 200, 20);
+    Row* contrast = row("contrast", "High contrast", "Coming in a future update");
+    contrast->set_unavailable(true);
+    toggle(contrast, false)->set_enabled(false);
+    Row* magnifier = row("zoom-in", "Magnifier", "Coming in a future update");
+    magnifier->set_unavailable(true);
+    toggle(magnifier, false)->set_enabled(false);
+    Row* pointer = row("mouse", "Pointer size");
+    Segmented* sizes = own(new Segmented(pointer));
+    sizes->add("Small").add("Medium").add("Large");
+    char pk[96];
+    user_key(pk, sizeof(pk), "pointer.size");
+    long ps = is_get_int(pk, 1);
+    sizes->set_selected(ps < 0 ? 0 : ps > 2 ? 2 : static_cast<int>(ps));
+    place_right(pointer, sizes, sizes->width_needed(), 32);
+    sizes->on_choose = [this](int i) {
+        char k[96];
+        user_key(k, sizeof(k), "pointer.size");
+        is_set_int(k, i);
+    };
+    end_card();
+
+    heading("Hearing");
+    begin_card();
+    Row* mono = row("headphones", "Mono audio", "Play both channels in each ear");
+    toggle(mono, is_get_int("audio.mono", 0) != 0)->on_change = [this](bool on) {
+        is_set_int("audio.mono", on ? 1 : 0);
+        rebuild();
+    };
+    Row* flash = row("bell", "Flash the screen for alerts", "When a notification arrives");
+    user_toggle(flash, "accessibility.flash", false);
+    end_card();
+
+    heading("Motion and interaction");
+    begin_card();
+    Row* motion = row("activity", "Reduce motion", "Windows and menus appear without animation");
+    user_toggle(motion, "desktop.animations", true, true);
+    Row* sticky = row("keyboard", "Sticky keys", "Coming in a future update");
+    sticky->set_unavailable(true);
+    toggle(sticky, false)->set_enabled(false);
+    Row* reader = row("mic", "Screen reader", "Coming in a future update");
+    reader->set_unavailable(true);
+    toggle(reader, false)->set_enabled(false);
+    end_card();
+}
+
+// Search results (Figma Settings 13): every setting that matches, grouped
+// by where it lives; Enter opens the first.
+void SettingsApp::build_search() {
+    const ui::Theme& t = ui::theme();
+    int ranked[64];
+    const int found = rank_search(searchQuery_, ranked, 64);
+    char line[128] = {};
+    if (found == 0) {
+        copy(line, sizeof(line), "No settings match.");
+    } else {
+        append_u64(line, sizeof(line), static_cast<std::uint64_t>(found));
+        append(line, sizeof(line), found == 1 ? " setting matches. Press Enter to open it." : " settings match. Press Enter to open the first one.");
+    }
+    ui::Label* summary = own(new ui::Label(content(), line));
+    summary->set_color(t.color("text/strong", t.text));
+    summary->set_bounds({ columnX_, y_, columnWidth_, 20 });
+    y_ += 20 + 6;
+    int count = 0;
+    const SearchEntry* entries = search_entries(&count);
+    // The categories in the order their first result comes.
+    const char* groups[16] = {};
+    int groupCount = 0;
+    auto category_of = [](const SearchEntry& e) -> const char* {
+        const PageInfo* page = find_page(e.page);
+        while (page && page->parent) page = find_page(page->parent);
+        return page ? page->title : "Settings";
+    };
+    for (int i = 0; i < found; ++i) {
+        const char* c = category_of(entries[ranked[i]]);
+        bool have = false;
+        for (int g = 0; g < groupCount; ++g) have = have || groups[g] == c;
+        if (!have && groupCount < 16) groups[groupCount++] = c;
+    }
+    bool first = true;
+    for (int g = 0; g < groupCount; ++g) {
+        heading(groups[g]);
+        begin_card();
+        for (int i = 0; i < found; ++i) {
+            const SearchEntry& e = entries[ranked[i]];
+            if (category_of(e) != groups[g]) continue;
+            // Where it is: the path after "Settings › <category> › ", else its page.
+            char where[128] = {};
+            const char* path = e.path;
+            int arrows = 0;
+            for (const char* q = path; *q; ++q) {
+                if (q[0] == '\xE2' && q[1] == '\x80' && q[2] == '\xBA') {
+                    if (++arrows == 2) {
+                        path = q + 3;
+                        while (*path == ' ') ++path;
+                        break;
+                    }
+                }
+            }
+            if (arrows == 2 && *path) {
+                copy(where, sizeof(where), path);
+            } else {
+                const PageInfo* page = find_page(e.page);
+                copy(where, sizeof(where), page ? page->title : "");
+            }
+            Row* r = row(e.icon, e.title, where);
+            r->set_link(true);
+            const char* pageId = e.page;
+            const char* title = e.title;
+            r->on_click = [this, pageId, title] { navigate(pageId, true, title); };
+            if (first) {
+                r->set_highlight(true);
+                first = false;
+            }
+        }
+        end_card();
+    }
+    y_ += 12;
+    ui::Label* hint = own(new ui::Label(content(), "Can\xE2\x80\x99t find it? Search also looks inside setting descriptions."));
+    hint->set_font(&t.fontSmall());
+    hint->set_color(t.textDim);
+    hint->set_bounds({ columnX_ + 22, y_, columnWidth_ - 22, 16 });
+    ui::ImageView* info = own(new ui::ImageView(content()));
+    info->set_image(icon("info", t.textDim, 14));
+    info->set_bounds({ columnX_, y_ + 1, 14, 14 });
+    y_ += 24;
 }
 
 }  // namespace settings

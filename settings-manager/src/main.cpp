@@ -13,6 +13,7 @@
 #include <cstring.hpp>
 #include <syscall.hpp>   // before pthread.h (its signal macros)
 #include <fcntl.h>
+#include <instantos/accounts.h>
 #include <instantos/settings.h>
 #include <pthread.h>
 
@@ -258,6 +259,78 @@ bool root_is_writable_disk() {
     return false;
 }
 
+// ---- the boot screen's look ---------------------------------------------------------
+
+// The uid of process `pid` (the kernel's process list), or -1.
+long uid_of(std::uint32_t pid) {
+    static std::ProcInfoEntry entries[256];
+    std::uint64_t total = 0;
+    const std::uint64_t n = _syscall_impl(static_cast<std::uint64_t>(std::Syscall::ProcInfo),
+                                          reinterpret_cast<std::uint64_t>(entries), 256, reinterpret_cast<std::uint64_t>(&total));
+    if (n >= kFail - 4095) return -1;
+    for (std::uint64_t i = 0; i < n && i < 256; ++i) {
+        if (entries[i].pid == pid) return entries[i].uid;
+    }
+    return -1;
+}
+
+// The boot screen comes before anyone signs in, so it follows the last mode
+// an account chose: "user.NAME.theme.mode" ("light" or "dark"), set by NAME
+// itself (or root), goes to the firmware variable ZandexBootLook, which iboot
+// reads (iboot/splash.hpp). The firmware's flash wears, and any program may
+// set its own account's keys, so: only real changes of the store, never the
+// value last written (kept here, so a failed read writes nothing twice), and
+// at most kMaxWrites a boot. Nothing happens without UEFI runtime services.
+void follow_boot_look(std::uint32_t senderPid, const char* key, const char* value) {
+    constexpr int kMaxWrites = 16;
+    static char lastWritten[8] = {};
+    static int writes = 0;
+    if (std::strcmp(value, "light") != 0 && std::strcmp(value, "dark") != 0) return;
+    // Exactly user.NAME.theme.mode, NAME the sender's account (root: anyone's).
+    static const char kPrefix[] = "user.", kSuffix[] = ".theme.mode";
+    const std::size_t n = std::strlen(key), p = sizeof(kPrefix) - 1, s = sizeof(kSuffix) - 1;
+    if (n <= p + s || std::strncmp(key, kPrefix, p) != 0 || std::strcmp(key + n - s, kSuffix) != 0) return;
+    char name[32] = {};
+    if (n - p - s >= sizeof(name)) return;
+    std::memcpy(name, key + p, n - p - s);
+    const long uid = uid_of(senderPid);
+    if (uid < 0) return;
+    if (uid != 0) {
+        ac_account account = {};
+        if (ac_find_uid(static_cast<std::uint32_t>(uid), &account) != 0 || std::strcmp(account.name, name) != 0) return;
+    }
+    if (std::strcmp(lastWritten, value) == 0) return;
+    // The same vendor GUID as iboot's (EFI_GUID's layout: the first three fields little-endian).
+    static const std::uint8_t kGuid[16] = { 0x9c, 0x3e, 0x1d, 0x5a, 0x42, 0x7b, 0x8e, 0x4c,
+                                            0x9f, 0x16, 0x2a, 0x0d, 0x6e, 0x8b, 0x3c, 0x71 };
+    std::EfiVariableRequest request {};
+    const char* variable = "ZandexBootLook";
+    for (std::size_t i = 0; variable[i] && i + 1 < 128; ++i) request.name[i] = static_cast<std::uint16_t>(variable[i]);
+    std::memcpy(request.guid, kGuid, sizeof(kGuid));
+    char now[16] = {};
+    request.data = reinterpret_cast<std::uint64_t>(now);
+    request.size = sizeof(now) - 1;
+    const std::uint64_t got = _syscall_impl(static_cast<std::uint64_t>(std::Syscall::EfiVariable), std::EfiVarGet,
+                                            reinterpret_cast<std::uint64_t>(&request), 0);
+    if (got < kFail - 4095 && request.size == std::strlen(value) && std::strncmp(now, value, request.size) == 0) {
+        std::memcpy(lastWritten, value, std::strlen(value) + 1);
+        return;
+    }
+    if (writes >= kMaxWrites) {
+        log("boot screen: not written (16 changes this boot already)");
+        return;
+    }
+    ++writes;
+    std::memcpy(lastWritten, value, std::strlen(value) + 1);   // once tried, not again for the same value
+    request.attributes = 1 | 2 | 4;   // non-volatile, boot service, runtime
+    request.data = reinterpret_cast<std::uint64_t>(value);
+    request.size = std::strlen(value);
+    const std::uint64_t set = _syscall_impl(static_cast<std::uint64_t>(std::Syscall::EfiVariable), std::EfiVarSet,
+                                            reinterpret_cast<std::uint64_t>(&request), 0);
+    log(set < kFail - 4095 ? (value[0] == 'l' ? "boot screen: light" : "boot screen: dark")
+                           : "boot screen: the firmware variable could not be written");
+}
+
 // ---- requests -------------------------------------------------------------------
 
 void handle(const std::IPCMessage& message, is_reply& reply) {
@@ -280,6 +353,12 @@ void handle(const std::IPCMessage& message, is_reply& reply) {
         return;
     }
     pthread_mutex_lock(&g_lock);
+    // Whether a set changes the stored value (the boot screen follows only real changes).
+    bool changes = false;
+    if (request.op == IS_OP_SET) {
+        const int at = find(request.key);
+        changes = at < 0 || std::strcmp(g_entries[at].value, request.value) != 0;
+    }
     switch (request.op) {
     case IS_OP_SET:
         reply.status = set(request.key, request.value);
@@ -349,6 +428,7 @@ void handle(const std::IPCMessage& message, is_reply& reply) {
     }
     changed();
     pthread_mutex_unlock(&g_lock);
+    if (changes && reply.status == IS_OK) follow_boot_look(message.senderPID, request.key, request.value);
 }
 
 }  // namespace

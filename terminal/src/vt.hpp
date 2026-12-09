@@ -7,8 +7,8 @@
 // DEC line-drawing set, character attributes with 16, 256 and direct colours,
 // the modes programs set (application cursor keys, autowrap, origin, insert,
 // cursor visibility, bracketed paste) and the answers they ask for (cursor
-// position, device attributes). Strings it has no use for (window titles,
-// device control) are read to their end and dropped.
+// position, device attributes) and the window title (OSC 0 and 2). Other
+// strings (device control, the rest of OSC) are read to their end and dropped.
 //
 // A cell holds a code point, two colours and attributes; colours stay
 // symbolic (default, one of 256, or red/green/blue), so the window can paint
@@ -123,6 +123,8 @@ struct Terminal {
     unsigned scrolls;           // counts every scroll (a selection no longer points at its text)
     char out[128];              // answers for the program (the window writes them to it)
     int outLen;
+    char title[128];            // the window title the program set (OSC 0 or 2), UTF-8
+    unsigned titles;            // counts title changes
 
     const Cell& at(int row, int col) const { return screen().store[screen().line[row]][col]; }
 
@@ -451,6 +453,21 @@ private:
 
     // ---- the parser -----------------------------------------------------------
 
+    char osc_[160];
+    int oscLen_ = 0;
+    // An OSC string ended: "0;text" and "2;text" set the title.
+    void osc_end() {
+        if (oscLen_ >= 2 && (osc_[0] == '0' || osc_[0] == '2') && osc_[1] == ';') {
+            int n = 0;
+            for (int i = 2; i < oscLen_ && n + 1 < static_cast<int>(sizeof(title)); ++i) {
+                if (static_cast<unsigned char>(osc_[i]) >= 0x20) title[n++] = osc_[i];
+            }
+            title[n] = 0;
+            ++titles;
+        }
+        oscLen_ = 0;
+    }
+
     void byte(unsigned char ch) {
         // A string runs to its terminator whatever is in it.
         if (state_ == State::Osc || state_ == State::String) {
@@ -458,13 +475,19 @@ private:
                 stringReturn_ = state_;
                 state_ = State::StringEscape;
             } else if (ch == 0x07 || ch == 0x18 || ch == 0x1A) {
+                if (state_ == State::Osc && ch == 0x07) osc_end();
                 state_ = State::Ground;
+            } else if (state_ == State::Osc && oscLen_ + 1 < static_cast<int>(sizeof(osc_))) {
+                osc_[oscLen_++] = static_cast<char>(ch);
             }
             return;
         }
         if (state_ == State::StringEscape) {
             state_ = State::Ground;
-            if (ch == '\\') return;
+            if (ch == '\\') {
+                if (stringReturn_ == State::Osc) osc_end();
+                return;
+            }
             state_ = State::Escape;     // not a terminator: a new sequence
         }
 
@@ -546,7 +569,7 @@ private:
             marker_ = intermediate_ = 0;
             for (int i = 0; i < 16; ++i) params_[i] = -1;
             break;
-        case ']': state_ = State::Osc; break;
+        case ']': state_ = State::Osc; oscLen_ = 0; break;
         case 'P': case 'X': case '^': case '_': state_ = State::String; break;
         case '(': case ')': case '*': case '+': case '#': case ' ': case '%':
             intermediate_ = ch;

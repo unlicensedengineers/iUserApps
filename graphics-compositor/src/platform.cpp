@@ -69,22 +69,25 @@ void report_timing_if_needed() {
 namespace {
 struct PinnedChoice {
     const char* bundle;
-    const char* legacy;   // the program before bundles
+    const char* legacy;   // the program before bundles ("" none)
     const char* window;   // the title of its windows
     const char* icon;     // a line icon of /System/Assets/icons
 };
 struct PinnedSlot {
-    PinnedChoice choices[2];
+    PinnedChoice choices[3];
     int count;
+    int iconIndex;        // in the title-bar set (common.hpp, kTitleIconCount)
 };
 constexpr PinnedSlot kPinnedSlots[kPinnedCount] = {
-    { { { "Terminal", "/bin/terminal", "Terminal", "terminal" } }, 1 },
-    { { { "Files", "/bin/file-browser", "File Browser", "folder" } }, 1 },
-    { { { "Wallpapers", "/bin/background-switcher", "Background Switcher", "image" } }, 1 },
-    { { { "Cube", "/bin/cube", "Cube", "cube" } }, 1 },
-    // The Web slot: Ladybird when it is installed, else NetSurf (part of the system image).
+    { { { "Files", "/bin/file-browser", "Files", "folder" } }, 1, 1 },
+    { { { "Terminal", "/bin/terminal", "Terminal", "terminal" } }, 1, 0 },
+    // The browser: Ladybird when it is installed, else Browser (NetSurf,
+    // part of the system image).
     { { { "Ladybird", "/opt/ladybird/bin/ladybird", "Ladybird", "globe" },
-        { "NetSurf", "/bin/netsurf", "NetSurf", "globe" } }, 2 },
+        { "Browser", "/bin/netsurf", "Browser", "globe" } }, 2, 4 },
+    { { { "Store", "", "Store", "package" } }, 1, 9 },
+    { { { "Music", "", "Music", "music" } }, 1, 10 },
+    { { { "Settings", "", "Settings", "settings" } }, 1, 7 },
 };
 
 struct PinnedApp {
@@ -92,6 +95,7 @@ struct PinnedApp {
     char launch[256];
     char window[64];
     char icon[256];
+    bool present;
 };
 PinnedApp gPinned[kPinnedCount];
 bool gPinnedResolved = false;
@@ -117,11 +121,9 @@ void resolve_slot(int slot) {
             copy_text(app.label, sizeof(app.label), manifest.name);
             copy_text(app.launch, sizeof(app.launch), manifest.launch);
             copy_text(app.window, sizeof(app.window), manifest.window);
-            if (manifest.icon[0] != '\0') {
-                copy_text(app.icon, sizeof(app.icon), manifest.icon);
-            } else {
-                copy_text(app.icon, sizeof(app.icon), kIconDirectory, choice.icon, ".svg");
-            }
+            // The design's icon for the slot (its app.json may name another).
+            copy_text(app.icon, sizeof(app.icon), kIconDirectory, choice.icon, ".svg");
+            app.present = true;
             write_str("[graphics.compositor] pinned ");
             write_str(manifest.name);
             write_str(": ");
@@ -142,14 +144,23 @@ void resolve_slot(int slot) {
             write_str("\n");
         }
         std::Stat found = {};
-        if (std::stat(choice.legacy, &found) == 0 || i == choices.count - 1) {
+        if (choice.legacy[0] && std::stat(choice.legacy, &found) == 0) {
             copy_text(app.label, sizeof(app.label), choice.bundle);
             copy_text(app.launch, sizeof(app.launch), choice.legacy);
             copy_text(app.window, sizeof(app.window), choice.window);
             copy_text(app.icon, sizeof(app.icon), kIconDirectory, choice.icon, ".svg");
+            app.present = true;
             return;
         }
     }
+    // Not installed: the slot keeps its first choice's name and icon, and its
+    // tile is left out.
+    const PinnedChoice& first = choices.choices[0];
+    copy_text(app.label, sizeof(app.label), first.bundle);
+    copy_text(app.launch, sizeof(app.launch), first.legacy);
+    copy_text(app.window, sizeof(app.window), first.window);
+    copy_text(app.icon, sizeof(app.icon), kIconDirectory, first.icon, ".svg");
+    app.present = false;
 }
 
 void resolve_pinned() {
@@ -192,23 +203,47 @@ bool launch_taskbar_slot(int slot) {
 }
 
 bool launch_terminal() {
-    return launch_taskbar_slot(0);
+    return launch_taskbar_slot(SlotTerminal);
 }
 
 bool launch_file_browser() {
-    return launch_taskbar_slot(1);
+    return launch_taskbar_slot(SlotFiles);
+}
+
+bool launch_app_bundle(const char* name) {
+    return launch_app_bundle_with(name, nullptr, nullptr);
+}
+
+bool launch_app_bundle_with(const char* name, const char* first, const char* second) {
+    static ui::AppManifest manifest;
+    if (!ui::find_app(name, manifest) || manifest.launch[0] == '\0') {
+        return false;
+    }
+    const char* argv[] = { manifest.launch, first, first ? second : nullptr, nullptr };
+    return spawn_in_session(manifest.launch, argv);
 }
 
 bool launch_background_switcher() {
-    return launch_taskbar_slot(2);
+    static const char* const argv[] = { "/bin/background-switcher", nullptr };
+    return launch_app_bundle("Wallpapers") || spawn_in_session(argv[0], argv);
 }
 
 bool launch_cube() {
-    return launch_taskbar_slot(3);
+    static const char* const argv[] = { "/bin/cube", nullptr };
+    return launch_app_bundle("Cube") || spawn_in_session(argv[0], argv);
 }
 
 bool launch_browser() {
-    return launch_taskbar_slot(4);
+    return launch_taskbar_slot(SlotBrowser);
+}
+
+int taskbar_slot_icon_index(int slot) {
+    return slot >= 0 && slot < kPinnedCount ? kPinnedSlots[slot].iconIndex : kTitleIconCount - 1;
+}
+
+bool taskbar_slot_present(int slot) {
+    resolve_pinned();
+    return slot >= 0 && slot < kPinnedCount && gPinned[slot].present;
 }
 
 const char* taskbar_slot_label(int slot) {

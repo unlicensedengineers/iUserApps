@@ -23,15 +23,16 @@
 #include <ui/clipboard.hpp>
 #include <ui/theme.hpp>
 #include <ui/window.hpp>
+#include <ui/ui.hpp>
 
 #include "vt.hpp"
 
 namespace {
 constexpr std::uint64_t fail = static_cast<std::uint64_t>(-1);
 constexpr int kCursorBlinkMs = 500;
-constexpr int kPaddingX = 12;
+constexpr int kPaddingX = 16;
 constexpr int kPaddingY = 12;
-constexpr std::uint32_t kFontPixelHeight = 15;
+constexpr std::uint32_t kFontPixelHeight = 15;   // (unused: the design's 12 em, 20 px lines)
 constexpr char kFontPath[] = INSTANTOS_FONTS_DIR "JetBrainsMono-Regular.ttf";
 
 // The terminal's colours are the theme's ("terminal/bg", "terminal/fg",
@@ -138,8 +139,6 @@ CellPaint paint_of(const vt::Cell& cell) {
     return paint;
 }
 
-// The screen (two of 120 x 300 cells, so not on the stack).
-vt::Terminal gTerminal = {};
 
 // ---- characters the terminal draws itself ---------------------------------
 // Lines and blocks must meet their neighbours exactly, whatever the font's
@@ -385,11 +384,15 @@ const char* kShellCandidates[] = {
 // terminal is: an xterm with 256 and direct colours.
 const char* const* shell_environment() {
     static char vars[5][192];
-    static const char* env[10];
+    static const char* env[12];
     int n = 0;
     env[n++] = "PATH=/usr/local/bin:/usr/local/sbin:/usr/bin:/usr/sbin:/bin:/sbin";
     env[n++] = "TERM=xterm-256color";
     env[n++] = "COLORTERM=truecolor";
+    // The design's prompt: user@host: in green, the folder in blue, then $;
+    // it names the tab after the folder (the title, OSC 0). A ~/.bashrc
+    // that sets its own wins.
+    env[n++] = "PS1=\\[\\e]0;\\w\\a\\]\\[\\e[32m\\]\\u@\\h:\\[\\e[34m\\]\\w\\[\\e[0m\\] \\$ ";
     const char* const names[] = { "HOME", "USER", "LOGNAME", "SHELL", "LANG" };
     for (int i = 0; i < 5; ++i) {
         const char* value = getenv(names[i]);
@@ -448,93 +451,396 @@ void build_pts_path(char* out, std::uint32_t n) {
     out[i] = '\0';
 }
 
+// ---- the window: tabs of one or two panes (Figma Apps 09) -----------------
+
+constexpr int kStrip = 41;          // the tab strip, its line included
+constexpr int kMaxTabs = 8;
+constexpr int kTabGap = 4;
+
+struct CellPos { int row, col; };
+
+// One shell on its PTY, with its screen and selection, at its place in the
+// window.
+struct Pane {
+    vt::Terminal* t = nullptr;
+    std::Handle master = fail;
+    std::uint64_t pid = fail;
+    ui::Rect rect = {};
+    int paintedCursorRow = 0;
+    CellPos anchor = {}, end = {};
+    bool selecting = false;
+    bool hasSelection = false;
+    unsigned selectionScrolls = 0;
+};
+
+struct Tab {
+    Pane* panes[2] = {};
+    int count = 0;
+    int active = 0;
+    int split = 628;                // the left pane's share, per mille (the design's)
+};
+
+const ui::Image* line_icon(const char* name, ui::Color color, int size) {
+    struct Cached {
+        char name[24];
+        std::uint32_t color;
+        int size;
+        std::uint32_t generation;
+        ui::Image image;
+    };
+    static Cached cache[16];
+    static int next = 0;
+    const std::uint32_t key = static_cast<std::uint32_t>(color.r) << 16 | static_cast<std::uint32_t>(color.g) << 8 | color.b;
+    for (Cached& c : cache) {
+        if (c.size == size && c.color == key && c.generation == ui::theme_generation() && std::strcmp(c.name, name) == 0) {
+            return c.image.valid() ? &c.image : nullptr;
+        }
+    }
+    Cached& c = cache[next];
+    next = (next + 1) % 16;
+    std::snprintf(c.name, sizeof(c.name), "%s", name);
+    c.color = key;
+    c.size = size;
+    c.generation = ui::theme_generation();
+    char path[96];
+    std::snprintf(path, sizeof(path), "%s%s.svg", INSTANTOS_ICONS_DIR, name);
+    c.image.reset();
+    if (c.image.load_svg(path, size, size)) c.image.tint(color);
+    return c.image.valid() ? &c.image : nullptr;
+}
+
 class TerminalWindow : public ui::Window {
-    vt::Terminal* t_ = &gTerminal;
     ui::Font font_;
     int cellW_ = 8;
-    int lineH_ = 16;
-    std::Handle master_ = fail;
+    int lineH_ = 20;
+    int textTop_ = 0;                // the glyphs' top in a line
+    Tab tabs_[kMaxTabs];
+    int tabCount_ = 0;
+    int current_ = 0;
     bool cursorShown_ = true;
     int blinkTimer_ = 0;
-    // Where the cursor was last painted, so moving it repaints the old row.
-    int paintedCursorRow_ = 0;
-    // The selection, in cells: from the anchor (where the press was) to the
-    // end, either way round. A scroll of the screen ends it.
-    struct CellPos { int row, col; };
-    CellPos anchor_ = {}, end_ = {};
-    bool selecting_ = false;     // the left button is held
-    bool hasSelection_ = false;
-    unsigned selectionScrolls_ = 0;
+    bool dragging_ = false;          // the divider between the panes
+    int hoverTab_ = -1;
+    ui::TextBox* search_ = nullptr;
+    bool searchOpen_ = false;
+
+    Tab& tab() { return tabs_[current_]; }
+    Pane* pane() { return tabCount_ ? tab().panes[tab().active] : nullptr; }
+    bool visible(const Pane* p) {
+        if (!tabCount_) return false;
+        for (int i = 0; i < tab().count; ++i) {
+            if (tab().panes[i] == p) return true;
+        }
+        return false;
+    }
 
     // Light/dark changed: cells keep which colour they have, not its value,
     // so a repaint is all it takes.
     void on_theme_changed() override {
-        t_->touch_all();
+        for (int i = 0; i < tabCount_; ++i) {
+            for (int k = 0; k < tabs_[i].count; ++k) tabs_[i].panes[k]->t->touch_all();
+        }
+        invalidate();
     }
 
     void on_create() override {
-        if (font_.load(kFontPath, kFontPixelHeight)) {
+        if (font_.load_em(kFontPath, 12.0f)) {
             cellW_ = font_.width("M");
-            lineH_ = font_.line_height();
+            textTop_ = (lineH_ - font_.line_height()) / 2;
+            if (textTop_ < 0) {
+                lineH_ = font_.line_height();
+                textTop_ = 0;
+            }
         }
-        int rows, cols;
-        grid_for(client_size(), &rows, &cols);
-        t_->init(rows, cols);
-        log_grid();
-
-        if (!open_pty()) {
-            const char* message = "terminal: could not start a shell\r\n";
-            t_->feed(message, std::strlen(message));
-        }
+        search_ = new ui::TextBox(this);
+        search_->set_placeholder("Find in the screen");
+        search_->set_icon(line_icon("search", ui::theme().textDim, 14));
+        search_->set_visible(false);
+        search_->on_change = [this](const char*) {
+            if (Pane* p = pane()) p->t->touch_all();
+            flush_all();
+            invalidate({ 0, 0, client_size().width, kStrip });
+        };
+        search_->on_key = [this](const ui::KeyEvent& key) -> bool {
+            if (key.key == std::KeyEscape) {
+                close_search();
+                return true;
+            }
+            return false;
+        };
+        new_tab();
         blinkTimer_ = set_timer(kCursorBlinkMs);
-        flush();
     }
 
-    // Rows and columns that fit `size`.
-    void grid_for(ui::Size size, int* rows, int* cols) const {
-        *cols = (size.width - kPaddingX * 2) / cellW_;
-        *rows = (size.height - kPaddingY * 2) / lineH_;
-        if (*cols < 1) *cols = 1;
-        if (*rows < 1) *rows = 1;
+    // ---- tabs and panes ----------------------------------------------------
+
+    Pane* new_pane() {
+        Pane* p = new Pane;
+        p->t = new vt::Terminal();
+        p->t->init(24, 80);
+        if (!open_pty(p)) {
+            const char* message = "terminal: could not start a shell\r\n";
+            p->t->feed(message, std::strlen(message));
+        }
+        return p;
     }
 
-    void log_grid() const {
-        char line[96];
-        std::snprintf(line, sizeof(line), "[terminal] grid %dx%d, cells %dx%d\n", t_->cols, t_->rows, cellW_, lineH_);
-        std::serial_write(line, std::strlen(line));
+    void new_tab() {
+        if (tabCount_ >= kMaxTabs) return;
+        Tab& t = tabs_[tabCount_];
+        t = Tab {};
+        t.panes[0] = new_pane();
+        t.count = 1;
+        current_ = tabCount_++;
+        layout();
+        invalidate();
     }
 
-    void on_size(ui::Size size) override {
-        int rows, cols;
-        grid_for(size, &rows, &cols);
-        if (rows == t_->rows && cols == t_->cols) {
+    void free_pane(Pane* p) {
+        if (p->master != fail) {
+            unwatch(p->master);
+            std::close(p->master);
+        }
+        if (p->pid != fail) std::kill(p->pid, 1);   // SIGHUP, as a closed terminal does
+        delete p->t;
+        delete p;
+    }
+
+    void close_tab(int index) {
+        if (index < 0 || index >= tabCount_) return;
+        for (int k = 0; k < tabs_[index].count; ++k) free_pane(tabs_[index].panes[k]);
+        for (int i = index; i + 1 < tabCount_; ++i) tabs_[i] = tabs_[i + 1];
+        --tabCount_;
+        if (tabCount_ == 0) {
+            close();
             return;
         }
-        hasSelection_ = false;
-        t_->resize(rows, cols);
-        log_grid();
-        set_shell_size();
+        if (current_ >= tabCount_) current_ = tabCount_ - 1;
+        else if (current_ > index) --current_;
+        for (int k = 0; k < tab().count; ++k) tab().panes[k]->t->touch_all();
+        layout();
+        invalidate();
+    }
+
+    void close_pane(int tabIndex, int paneIndex) {
+        Tab& t = tabs_[tabIndex];
+        if (t.count == 1) {
+            close_tab(tabIndex);
+            return;
+        }
+        free_pane(t.panes[paneIndex]);
+        if (paneIndex == 0) t.panes[0] = t.panes[1];
+        t.panes[1] = nullptr;
+        t.count = 1;
+        t.active = 0;
+        t.panes[0]->t->touch_all();
+        layout();
+        invalidate();
+    }
+
+    // The split button: a second shell to the right, or (split already)
+    // closes the other one.
+    void split() {
+        if (!tabCount_) return;
+        Tab& t = tab();
+        if (t.count == 2) {
+            close_pane(current_, 1 - t.active);
+            return;
+        }
+        t.panes[1] = new_pane();
+        t.count = 2;
+        t.active = 1;
+        t.panes[0]->t->touch_all();
+        layout();
+        invalidate();
+    }
+
+    void select_tab(int index) {
+        if (index < 0 || index >= tabCount_ || index == current_) return;
+        current_ = index;
+        for (int k = 0; k < tab().count; ++k) tab().panes[k]->t->touch_all();
+        layout();
+        invalidate();
+    }
+
+    // Every pane's place, and its grid (the shell is told the new size).
+    void layout() {
+        const ui::Size size = client_size();
+        const int height = size.height - kStrip;
+        for (int i = 0; i < tabCount_; ++i) {
+            Tab& t = tabs_[i];
+            if (t.count == 1) {
+                t.panes[0]->rect = { 0, kStrip, size.width, height };
+            } else if (t.count == 2) {
+                const int left = size.width * t.split / 1000;
+                t.panes[0]->rect = { 0, kStrip, left, height };
+                t.panes[1]->rect = { left + 1, kStrip, size.width - left - 1, height };
+            }
+            for (int k = 0; k < t.count; ++k) fit(t.panes[k]);
+        }
+        if (searchOpen_) search_->set_bounds({ size.width - 84 - 240, 7, 240, 28 });
+    }
+
+    void fit(Pane* p) {
+        int cols = (p->rect.width - kPaddingX * 2) / cellW_;
+        int rows = (p->rect.height - kPaddingY * 2) / lineH_;
+        if (cols < 1) cols = 1;
+        if (rows < 1) rows = 1;
+        if (rows == p->t->rows && cols == p->t->cols) return;
+        p->hasSelection = false;
+        p->t->resize(rows, cols);
+        set_shell_size(p);
+    }
+
+    void on_size(ui::Size) override {
+        layout();
+        invalidate();
     }
 
     void on_destroy() override {
-        if (master_ != fail) {
-            std::close(master_);
-            master_ = fail;
+        for (int i = 0; i < tabCount_; ++i) {
+            for (int k = 0; k < tabs_[i].count; ++k) {
+                Pane* p = tabs_[i].panes[k];
+                if (p->master != fail) std::close(p->master);
+                p->master = fail;
+            }
         }
     }
+
+    // ---- the strip ---------------------------------------------------------
+
+    const char* tab_title(int index) const {
+        const Tab& t = tabs_[index];
+        const Pane* p = t.panes[t.active];
+        return p && p->t->title[0] ? p->t->title : "bash";
+    }
+    // A tab: the terminal icon, its title (at most 180), the close button.
+    ui::Rect tab_rect(int index) const {
+        int x = 8;
+        for (int i = 0; i <= index; ++i) {
+            int w = font_.width(tab_title(i));
+            if (w > 180) w = 180;
+            const int width = 10 + 14 + 8 + w + 12 + 12 + 8;
+            if (i == index) return { x, 8, width, 26 };
+            x += width + kTabGap;
+        }
+        return {};
+    }
+    ui::Rect tab_close(int index) const {
+        const ui::Rect r = tab_rect(index);
+        return { r.right() - 8 - 16, r.y + 5, 16, 16 };
+    }
+    ui::Rect plus_rect() const {
+        const ui::Rect last = tabCount_ ? tab_rect(tabCount_ - 1) : ui::Rect { 8, 8, 0, 26 };
+        return { last.right() + 6, 8, 26, 26 };
+    }
+    ui::Rect split_rect() const { return { client_size().width - 70, 7, 28, 28 }; }
+    ui::Rect find_rect() const { return { client_size().width - 36, 7, 28, 28 }; }
+
+    void paint_strip(ui::Canvas& c) {
+        const ui::Theme& th = ui::theme();
+        const ui::Size size = client_size();
+        const ui::Color strong = th.color("text/strong", th.text);
+        c.fill({ 0, 0, size.width, kStrip }, th.color("bg/chrome", th.canvas));
+        c.fill({ 0, kStrip - 1, size.width, 1 }, th.divider);
+        for (int i = 0; i < tabCount_; ++i) {
+            const ui::Rect r = tab_rect(i);
+            const bool on = i == current_;
+            if (on) {
+                c.fill_rounded(r, 6, th.window);
+            } else if (i == hoverTab_) {
+                c.fill_rounded(r, 6, th.controlHover);
+            }
+            if (const ui::Image* im = line_icon("terminal", on ? th.color("app/green", th.success) : th.textDim, 14)) {
+                c.image(*im, ui::Point { r.x + 10, r.y + 6 });
+            }
+            c.text({ r.x + 32, r.y, r.width - 32 - 32, r.height }, tab_title(i), font_.valid() ? font_ : th.font(),
+                   on ? th.text : th.textDim, ui::AlignLeft | ui::AlignMiddle);
+            const ui::Rect x = tab_close(i);
+            if (const ui::Image* im = line_icon("x", th.textDim, 12)) c.image(*im, ui::Point { x.x + 2, x.y + 2 });
+        }
+        const ui::Rect plus = plus_rect();
+        if (const ui::Image* im = line_icon("plus", strong, 16)) c.image(*im, ui::Point { plus.x + 5, plus.y + 5 });
+        const ui::Rect sp = split_rect();
+        if (tabCount_ && tab().count == 2) c.fill_rounded(sp, 6, th.subtle);
+        if (const ui::Image* im = line_icon("columns", strong, 16)) c.image(*im, ui::Point { sp.x + 6, sp.y + 6 });
+        const ui::Rect fr = find_rect();
+        if (searchOpen_) c.fill_rounded(fr, 6, th.subtle);
+        if (const ui::Image* im = line_icon("search", strong, 16)) c.image(*im, ui::Point { fr.x + 6, fr.y + 6 });
+        if (searchOpen_ && search_->text()[0]) {
+            char count[32];
+            const int n = matches_in(pane());
+            if (n == 0) std::snprintf(count, sizeof(count), "No matches");
+            else std::snprintf(count, sizeof(count), n == 1 ? "%d match" : "%d matches", n);
+            const ui::Rect box = search_->bounds();
+            c.text({ box.x - 112, 0, 104, kStrip - 1 }, count, th.fontSmall(), th.textDim, ui::AlignRight | ui::AlignMiddle);
+        }
+    }
+
+    // ---- find ------------------------------------------------------------------
+
+    void open_search() {
+        searchOpen_ = true;
+        search_->set_visible(true);
+        layout();
+        search_->focus();
+        if (Pane* p = pane()) p->t->touch_all();
+        flush_all();
+        invalidate({ 0, 0, client_size().width, kStrip });
+    }
+    void close_search() {
+        searchOpen_ = false;
+        search_->set_visible(false);
+        focus(nullptr);
+        if (Pane* p = pane()) p->t->touch_all();
+        flush_all();
+        invalidate({ 0, 0, client_size().width, kStrip });
+    }
+    static char fold(unsigned ch) {
+        if (ch >= 'A' && ch <= 'Z') return static_cast<char>(ch - 'A' + 'a');
+        return ch < 0x80 ? static_cast<char>(ch) : '\x01';
+    }
+    // Marks the cells of a row that are part of a match (ASCII, any case).
+    int mark_row(const Pane* p, int row, bool* marks) const {
+        const char* q = search_->text();
+        const int n = static_cast<int>(std::strlen(q));
+        int found = 0;
+        for (int c = 0; c < p->t->cols; ++c) marks[c] = false;
+        if (n == 0 || n > p->t->cols) return 0;
+        for (int c = 0; c + n <= p->t->cols; ++c) {
+            int k = 0;
+            while (k < n && fold(p->t->at(row, c + k).ch) == fold(static_cast<unsigned char>(q[k]))) ++k;
+            if (k == n) {
+                for (int j = 0; j < n; ++j) marks[c + j] = true;
+                ++found;
+                c += n - 1;
+            }
+        }
+        return found;
+    }
+    int matches_in(const Pane* p) const {
+        if (!p) return 0;
+        bool marks[vt::kMaxCols];
+        int total = 0;
+        for (int r = 0; r < p->t->rows; ++r) total += mark_row(p, r, marks);
+        return total;
+    }
+
+    // ---- painting ------------------------------------------------------------
 
     // One character in its cell (two cells for a wide one).
     void draw_character(ui::Canvas& canvas, const ui::Font& font, const vt::Cell& cell, int x, int y, int width,
                         const CellPaint& paint) {
         const unsigned cp = cell.ch;
+        const int baseline = y + textTop_ + font.ascent();
         if (cp != vt::kBlank && cp != 0xA0 && !draw_special(canvas, cp, x, y, width, lineH_, paint)) {
             if (cp < 0x7F || font.has(cp)) {
                 char text[5];
                 encode_utf8(cp, text);
-                canvas.text(x, y + font.ascent(), text, font, paint.fg);
+                canvas.text(x, baseline, text, font, paint.fg);
                 if (cell.attrs & vt::Bold) {
                     // There is one weight of the font: bold is struck twice.
-                    canvas.text(x + 1, y + font.ascent(), text, font, paint.fg);
+                    canvas.text(x + 1, baseline, text, font, paint.fg);
                 }
             } else {
                 // No glyph for it: a small box, so it is seen to be there.
@@ -542,7 +848,7 @@ class TerminalWindow : public ui::Window {
             }
         }
         if (cell.attrs & vt::Underline) {
-            const int line = y + font.ascent() + 2 < y + lineH_ ? y + font.ascent() + 2 : y + lineH_ - 1;
+            const int line = baseline + 2 < y + lineH_ ? baseline + 2 : y + lineH_ - 1;
             canvas.fill({ x, line, width, 1 }, paint.fg);
         }
         if (cell.attrs & vt::Strike) {
@@ -550,97 +856,168 @@ class TerminalWindow : public ui::Window {
         }
     }
 
-    void on_paint(ui::Canvas& canvas, const ui::Rect& dirty) override {
+    void paint_pane(ui::Canvas& full, Pane* p, const ui::Rect& dirty, bool active) {
+        ui::Canvas canvas = full.clipped(p->rect);
+        vt::Terminal* t = p->t;
         canvas.fill(dirty, palette().background);
         const ui::Font& font = font_.valid() ? font_ : ui::Font::ui();
-        int firstRow = (dirty.y - kPaddingY) / lineH_;
+        const int ox = p->rect.x + kPaddingX;
+        const int oy = p->rect.y + kPaddingY;
+        int firstRow = (dirty.y - oy) / lineH_;
         if (firstRow < 0) firstRow = 0;
-        const int lastRow = (dirty.bottom() - kPaddingY + lineH_ - 1) / lineH_;
+        const int lastRow = (dirty.bottom() - oy + lineH_ - 1) / lineH_;
+        const bool finding = searchOpen_ && active && search_->text()[0];
+        const ui::Color found = ui::theme().color("accent/soft", ui::theme().accentSoft);
+        bool marks[vt::kMaxCols];
 
-        for (int r = firstRow; r < lastRow && r < t_->rows; ++r) {
-            const int y = kPaddingY + r * lineH_;
+        for (int r = firstRow; r < lastRow && r < t->rows; ++r) {
+            const int y = oy + r * lineH_;
+            if (finding) mark_row(p, r, marks);
+            auto background = [&](int c) {
+                if (selected(p, r, c)) return palette().selection;
+                if (finding && marks[c]) return found;
+                return paint_of(t->at(r, c)).bg;
+            };
             // Backgrounds first, in runs of one colour, so a glyph that
             // reaches into the next cell is not painted over.
             int runStart = 0;
             ui::Color runColour = palette().background;
-            for (int c = 0; c <= t_->cols; ++c) {
-                ui::Color bg = palette().background;
-                if (c < t_->cols) {
-                    bg = selected(r, c) ? palette().selection : paint_of(t_->at(r, c)).bg;
-                }
-                if (c == t_->cols || !(bg == runColour)) {
+            for (int c = 0; c <= t->cols; ++c) {
+                const ui::Color bg = c < t->cols ? background(c) : palette().background;
+                if (c == t->cols || !(bg == runColour)) {
                     if (c > runStart && !(runColour == palette().background)) {
-                        canvas.fill({ kPaddingX + runStart * cellW_, y, (c - runStart) * cellW_, lineH_ }, runColour);
+                        canvas.fill({ ox + runStart * cellW_, y, (c - runStart) * cellW_, lineH_ }, runColour);
                     }
                     runStart = c;
                     runColour = bg;
                 }
             }
-            for (int c = 0; c < t_->cols; ++c) {
-                const vt::Cell& cell = t_->at(r, c);
+            for (int c = 0; c < t->cols; ++c) {
+                const vt::Cell& cell = t->at(r, c);
                 if (cell.ch == vt::kWideTail || (cell.ch == vt::kBlank && (cell.attrs & (vt::Underline | vt::Strike)) == 0)) {
                     continue;
                 }
                 CellPaint paint = paint_of(cell);
-                if (selected(r, c)) paint.bg = palette().selection;
-                const bool wide = c + 1 < t_->cols && t_->at(r, c + 1).ch == vt::kWideTail;
-                draw_character(canvas, font, cell, kPaddingX + c * cellW_, y, wide ? cellW_ * 2 : cellW_, paint);
+                paint.bg = background(c);
+                const bool wide = c + 1 < t->cols && t->at(r, c + 1).ch == vt::kWideTail;
+                draw_character(canvas, font, cell, ox + c * cellW_, y, wide ? cellW_ * 2 : cellW_, paint);
             }
         }
 
-        // The cursor, unless the program hid it: a block while the window has
-        // the focus (blinking), an outline while it does not.
-        paintedCursorRow_ = t_->cursorRow;
-        if (!t_->cursorVisible) {
-            return;
-        }
-        const int x = kPaddingX + t_->cursorCol * cellW_;
-        const int y = kPaddingY + t_->cursorRow * lineH_;
-        if (!focused()) {
-            canvas.frame({ x, y, cellW_, lineH_ }, palette().cursor);
-        } else if (cursorShown_) {
-            canvas.fill({ x, y, cellW_, lineH_ }, palette().cursor);
-            vt::Cell cell = t_->at(t_->cursorRow, t_->cursorCol);
-            if (cell.ch != vt::kWideTail) {
-                cell.attrs &= static_cast<unsigned char>(~(vt::Underline | vt::Strike));
-                draw_character(canvas, font, cell, x, y, cellW_, { palette().background, palette().cursor });
+        // The cursor, unless the program hid it: a block in the pane that
+        // has the keys (blinking), an outline in the other.
+        p->paintedCursorRow = t->cursorRow;
+        if (t->cursorVisible) {
+            const int x = ox + t->cursorCol * cellW_;
+            const int y = oy + t->cursorRow * lineH_;
+            if (!focused() || !active) {
+                canvas.frame({ x, y, cellW_, lineH_ }, palette().cursor);
+            } else if (cursorShown_) {
+                canvas.fill({ x, y, cellW_, lineH_ }, palette().cursor);
+                vt::Cell cell = t->at(t->cursorRow, t->cursorCol);
+                if (cell.ch != vt::kWideTail) {
+                    cell.attrs &= static_cast<unsigned char>(~(vt::Underline | vt::Strike));
+                    draw_character(canvas, font, cell, x, y, cellW_, { palette().background, palette().cursor });
+                }
             }
         }
     }
 
+    void on_paint(ui::Canvas& canvas, const ui::Rect& dirty) override {
+        if (dirty.y < kStrip) paint_strip(canvas);
+        if (!tabCount_) return;
+        Tab& t = tab();
+        for (int k = 0; k < t.count; ++k) {
+            Pane* p = t.panes[k];
+            const ui::Rect r = p->rect;
+            const int x0 = dirty.x > r.x ? dirty.x : r.x;
+            const int y0 = dirty.y > r.y ? dirty.y : r.y;
+            const int x1 = dirty.right() < r.right() ? dirty.right() : r.right();
+            const int y1 = dirty.bottom() < r.bottom() ? dirty.bottom() : r.bottom();
+            if (x1 > x0 && y1 > y0) paint_pane(canvas, p, { x0, y0, x1 - x0, y1 - y0 }, k == t.active);
+        }
+        if (t.count == 2) {
+            // The line between the panes; the one with the keys in the
+            // accent's line (Figma).
+            const ui::Rect l = t.panes[0]->rect;
+            canvas.fill({ l.right(), l.y, 1, l.height }, ui::theme().border);
+            canvas.frame(t.panes[t.active]->rect, ui::theme().accent, 1);
+        }
+    }
+
+    // ---- keys ----------------------------------------------------------------
+
     bool on_key_down(const ui::KeyEvent& key) override {
+        Pane* p = pane();
+        if (!p) return true;
+        // Typing in the find box: its keys are its own.
+        if (search_ && search_->focused()) return false;
+        // The window's own: Ctrl+Shift+T a tab, W closes the pane, D splits,
+        // F finds; Ctrl+Tab (with Shift: back) goes through the tabs.
+        if (key.ctrl() && key.shift() && !key.alt()) {
+            switch (key.key) {
+                case std::KeyT: new_tab(); return true;
+                case std::KeyW: close_pane(current_, tab().active); return true;
+                case std::KeyD: split(); return true;
+                case std::KeyF: open_search(); return true;
+                default: break;
+            }
+        }
+        if (key.ctrl() && key.key == std::KeyTab && tabCount_ > 1) {
+            select_tab((current_ + (key.shift() ? tabCount_ - 1 : 1)) % tabCount_);
+            return true;
+        }
         // Copy: Ctrl+Shift+C, Ctrl+Insert (Ctrl+C stays the shell's interrupt).
-        // Paste: Ctrl+V, Ctrl+Shift+V, Shift+Insert (Super+V's history pastes
-        // with Ctrl+V too).
+        // Paste: Ctrl+V, Ctrl+Shift+V, Shift+Insert.
         if (key.ctrl() && !key.alt() &&
             ((key.shift() && key.key == std::KeyC) || (!key.shift() && key.key == std::KeyInsert))) {
-            copy_selection();
+            copy_selection(p);
             return true;
         }
         if (!key.alt() && ((key.ctrl() && key.key == std::KeyV) || (key.shift() && !key.ctrl() && key.key == std::KeyInsert))) {
-            paste();
+            paste(p);
             return true;
         }
         char seq[8];
-        const int n = translate_key(key, t_->appCursor, seq);
-        if (n > 0 && master_ != fail) {
-            std::write(master_, seq, (std::uint64_t)n);
+        const int n = translate_key(key, p->t->appCursor, seq);
+        if (n > 0 && p->master != fail) {
+            std::write(p->master, seq, (std::uint64_t)n);
             restart_blink();
         }
-        // Every key belongs to the shell (Tab included).
+        // Every other key belongs to the shell (Tab included).
         return true;
     }
 
     // What the screen has to say to the program (it asked where the cursor
     // is, or what the terminal is).
-    void send_answers() {
-        if (t_->outLen > 0 && master_ != fail) {
-            std::write(master_, t_->out, static_cast<std::uint64_t>(t_->outLen));
+    void send_answers(Pane* p) {
+        if (p->t->outLen > 0 && p->master != fail) {
+            std::write(p->master, p->t->out, static_cast<std::uint64_t>(p->t->outLen));
         }
-        t_->outLen = 0;
+        p->t->outLen = 0;
+    }
+
+    bool find_pane(std::Handle handle, int* tabIndex, int* paneIndex) {
+        for (int i = 0; i < tabCount_; ++i) {
+            for (int k = 0; k < tabs_[i].count; ++k) {
+                if (tabs_[i].panes[k]->master == handle) {
+                    *tabIndex = i;
+                    *paneIndex = k;
+                    return true;
+                }
+            }
+        }
+        return false;
     }
 
     void on_readable(std::Handle handle) override {
+        int ti = 0, pi = 0;
+        if (!find_pane(handle, &ti, &pi)) {
+            unwatch(handle);
+            return;
+        }
+        Pane* p = tabs_[ti].panes[pi];
+        const unsigned titles = p->t->titles;
         char buf[4096];
         // A few reads at most, so a shell that prints without pause still
         // lets the window repaint and take keys.
@@ -651,132 +1028,222 @@ class TerminalWindow : public ui::Window {
             }
             const std::uint64_t n = std::read(handle, buf, sizeof(buf));
             if (n == fail || n == 0) {
-                // The shell is gone: say so, and stop watching a master
-                // that will now always read as ready.
                 if (i == 0) {
-                    unwatch(handle);
-                    const char* message = "\x1b[?1049l\x1b[m\x1b[?25h\r\n[shell exited]";
-                    t_->feed(message, std::strlen(message));
+                    // The shell is gone: its pane closes (the window with
+                    // the last one).
+                    p->pid = fail;
+                    close_pane(ti, pi);
+                    return;
                 }
                 break;
             }
-            t_->feed(buf, n);
-            send_answers();
+            p->t->feed(buf, n);
+            send_answers(p);
         }
-        if (hasSelection_ && t_->scrolls != selectionScrolls_) {
-            clear_selection();
+        if (p->hasSelection && p->t->scrolls != p->selectionScrolls) {
+            clear_selection(p);
         }
-        restart_blink();
-        flush();
+        if (p->t->titles != titles) invalidate({ 0, 0, client_size().width, kStrip });
+        if (visible(p)) {
+            if (p == pane()) restart_blink();
+            if (searchOpen_ && p == pane()) invalidate({ 0, 0, client_size().width, kStrip });
+            flush(p);
+        } else {
+            p->t->dirtyTop = p->t->dirtyBottom = 0;
+        }
     }
 
-    // ---- selection, copy and paste ---------------------------------------
-    CellPos cell_at(int x, int y) const {
-        int col = (x - kPaddingX) / cellW_;
-        int row = (y - kPaddingY) / lineH_;
-        if (x < kPaddingX) col = 0;
-        if (y < kPaddingY) row = 0;
-        if (col >= t_->cols) col = t_->cols - 1;
-        if (row >= t_->rows) row = t_->rows - 1;
+    // ---- the mouse ---------------------------------------------------------
+
+    CellPos cell_at(const Pane* p, int x, int y) const {
+        x -= p->rect.x + kPaddingX;
+        y -= p->rect.y + kPaddingY;
+        int col = x / cellW_;
+        int row = y / lineH_;
+        if (x < 0) col = 0;
+        if (y < 0) row = 0;
+        if (col >= p->t->cols) col = p->t->cols - 1;
+        if (row >= p->t->rows) row = p->t->rows - 1;
         return { row < 0 ? 0 : row, col < 0 ? 0 : col };
     }
-    void ordered(CellPos* from, CellPos* to) const {
-        const bool forward = anchor_.row < end_.row || (anchor_.row == end_.row && anchor_.col <= end_.col);
-        *from = forward ? anchor_ : end_;
-        *to = forward ? end_ : anchor_;
+    static void ordered(const Pane* p, CellPos* from, CellPos* to) {
+        const bool forward = p->anchor.row < p->end.row || (p->anchor.row == p->end.row && p->anchor.col <= p->end.col);
+        *from = forward ? p->anchor : p->end;
+        *to = forward ? p->end : p->anchor;
     }
-    bool selected(int row, int col) const {
-        if (!hasSelection_) return false;
+    static bool selected(const Pane* p, int row, int col) {
+        if (!p->hasSelection) return false;
         CellPos from, to;
-        ordered(&from, &to);
+        ordered(p, &from, &to);
         if (row < from.row || row > to.row) return false;
         if (row == from.row && col < from.col) return false;
         if (row == to.row && col > to.col) return false;
         return true;
     }
-    void touch_selection() {
-        if (!hasSelection_) return;
+    static void touch_selection(Pane* p) {
+        if (!p->hasSelection) return;
         CellPos from, to;
-        ordered(&from, &to);
-        t_->touch(from.row, to.row + 1);
+        ordered(p, &from, &to);
+        p->t->touch(from.row, to.row + 1);
     }
-    void clear_selection() {
-        touch_selection();
-        hasSelection_ = false;
-        flush();
+    void clear_selection(Pane* p) {
+        touch_selection(p);
+        p->hasSelection = false;
+        flush(p);
     }
     static bool is_word(unsigned ch) {
         return ch != ' ' && ch != 0 && ch != '\t' && ch != '"' && ch != '\'' && ch != '(' && ch != ')' &&
                ch != '[' && ch != ']' && ch != '<' && ch != '>' && ch != '|' && ch != ';' && ch != 0x2502;
     }
 
+    bool on_divider(int x) {
+        if (!tabCount_ || tab().count != 2) return false;
+        const int at = tab().panes[0]->rect.right();
+        return x >= at - 3 && x <= at + 4;
+    }
+
+    void click_strip(const ui::MouseEvent& mouse) {
+        for (int i = 0; i < tabCount_; ++i) {
+            if (tab_close(i).contains(mouse.x, mouse.y)) {
+                close_tab(i);
+                return;
+            }
+            if (tab_rect(i).contains(mouse.x, mouse.y)) {
+                select_tab(i);
+                return;
+            }
+        }
+        if (plus_rect().contains(mouse.x, mouse.y)) new_tab();
+        else if (split_rect().contains(mouse.x, mouse.y)) split();
+        else if (find_rect().contains(mouse.x, mouse.y)) {
+            if (searchOpen_) close_search();
+            else open_search();
+        }
+    }
+
     void on_mouse_down(const ui::MouseEvent& mouse) override {
-        if (mouse.button == ui::MouseRight) {
-            // As Windows Terminal: a selection is copied, else the clipboard pasted.
-            if (hasSelection_) {
-                copy_selection();
-                clear_selection();
-            } else {
-                paste();
+        if (mouse.y < kStrip) {
+            if (mouse.button == ui::MouseLeft) {
+                click_strip(mouse);
+            } else if (mouse.button == ui::MouseMiddle) {
+                for (int i = 0; i < tabCount_; ++i) {
+                    if (tab_rect(i).contains(mouse.x, mouse.y)) {
+                        close_tab(i);
+                        break;
+                    }
+                }
             }
             return;
         }
-        if (mouse.button != ui::MouseLeft || t_->rows == 0 || t_->cols == 0) return;
-        touch_selection();
-        const CellPos at = cell_at(mouse.x, mouse.y);
-        anchor_ = end_ = at;
-        selectionScrolls_ = t_->scrolls;
-        selecting_ = false;
+        if (!tabCount_) return;
+        if (search_->focused()) focus(nullptr);
+        if (mouse.button == ui::MouseLeft && on_divider(mouse.x)) {
+            dragging_ = true;
+            return;
+        }
+        // The pane under the pointer takes the keys.
+        Tab& t = tab();
+        for (int k = 0; k < t.count; ++k) {
+            if (t.panes[k]->rect.contains(mouse.x, mouse.y) && k != t.active) {
+                t.active = k;
+                for (int j = 0; j < t.count; ++j) t.panes[j]->t->touch_all();
+                invalidate();
+                restart_blink();
+                break;
+            }
+        }
+        Pane* p = pane();
+        if (mouse.button == ui::MouseRight) {
+            // As Windows Terminal: a selection is copied, else the clipboard pasted.
+            if (p->hasSelection) {
+                copy_selection(p);
+                clear_selection(p);
+            } else {
+                paste(p);
+            }
+            return;
+        }
+        if (mouse.button != ui::MouseLeft || p->t->rows == 0 || p->t->cols == 0) return;
+        touch_selection(p);
+        const CellPos at = cell_at(p, mouse.x, mouse.y);
+        p->anchor = p->end = at;
+        p->selectionScrolls = p->t->scrolls;
+        p->selecting = false;
         if (mouse.clicks == 2) {
             // A word: the run of word characters around the cell.
             int a = at.col, b = at.col;
-            if (is_word(t_->at(at.row, at.col).ch)) {
-                while (a > 0 && is_word(t_->at(at.row, a - 1).ch)) --a;
-                while (b + 1 < t_->cols && is_word(t_->at(at.row, b + 1).ch)) ++b;
+            if (is_word(p->t->at(at.row, at.col).ch)) {
+                while (a > 0 && is_word(p->t->at(at.row, a - 1).ch)) --a;
+                while (b + 1 < p->t->cols && is_word(p->t->at(at.row, b + 1).ch)) ++b;
             }
-            anchor_ = { at.row, a };
-            end_ = { at.row, b };
-            hasSelection_ = true;
+            p->anchor = { at.row, a };
+            p->end = { at.row, b };
+            p->hasSelection = true;
         } else if (mouse.clicks >= 3) {
-            anchor_ = { at.row, 0 };
-            end_ = { at.row, t_->cols - 1 };
-            hasSelection_ = true;
+            p->anchor = { at.row, 0 };
+            p->end = { at.row, p->t->cols - 1 };
+            p->hasSelection = true;
         } else {
-            hasSelection_ = false;
-            selecting_ = true;
+            p->hasSelection = false;
+            p->selecting = true;
         }
-        touch_selection();
-        flush();
+        touch_selection(p);
+        flush(p);
     }
     void on_mouse_move(const ui::MouseEvent& mouse) override {
-        if (!selecting_ || (mouse.buttons & ui::MouseLeft) == 0) return;
-        const CellPos at = cell_at(mouse.x, mouse.y);
-        if (hasSelection_ && at.row == end_.row && at.col == end_.col) return;
-        if (!hasSelection_ && at.row == anchor_.row && at.col == anchor_.col) return;
-        touch_selection();
-        end_ = at;
-        hasSelection_ = true;
-        touch_selection();
-        flush();
+        int hover = -1;
+        if (mouse.y < kStrip) {
+            for (int i = 0; i < tabCount_; ++i) {
+                if (tab_rect(i).contains(mouse.x, mouse.y)) hover = i;
+            }
+        }
+        if (hover != hoverTab_) {
+            hoverTab_ = hover;
+            invalidate({ 0, 0, client_size().width, kStrip });
+        }
+        if (dragging_ && (mouse.buttons & ui::MouseLeft)) {
+            const int w = client_size().width;
+            int share = w > 0 ? mouse.x * 1000 / w : 500;
+            share = share < 200 ? 200 : share > 800 ? 800 : share;
+            if (share != tab().split) {
+                tab().split = share;
+                layout();
+                for (int k = 0; k < tab().count; ++k) tab().panes[k]->t->touch_all();
+                invalidate();
+            }
+            return;
+        }
+        Pane* p = pane();
+        if (!p || !p->selecting || (mouse.buttons & ui::MouseLeft) == 0) return;
+        const CellPos at = cell_at(p, mouse.x, mouse.y);
+        if (p->hasSelection && at.row == p->end.row && at.col == p->end.col) return;
+        if (!p->hasSelection && at.row == p->anchor.row && at.col == p->anchor.col) return;
+        touch_selection(p);
+        p->end = at;
+        p->hasSelection = true;
+        touch_selection(p);
+        flush(p);
     }
     void on_mouse_up(const ui::MouseEvent& mouse) override {
-        if (mouse.button == ui::MouseLeft) selecting_ = false;
+        if (mouse.button != ui::MouseLeft) return;
+        dragging_ = false;
+        if (Pane* p = pane()) p->selecting = false;
     }
 
     // The selected text (UTF-8): rows joined by newlines, each without its
     // trailing blanks.
-    void copy_selection() {
-        if (!hasSelection_) return;
+    void copy_selection(Pane* p) {
+        if (!p->hasSelection) return;
         CellPos from, to;
-        ordered(&from, &to);
+        ordered(p, &from, &to);
         static char text[vt::kMaxRows * (vt::kMaxCols * 4 + 1) + 1];
         std::uint64_t n = 0;
-        for (int r = from.row; r <= to.row && r < t_->rows; ++r) {
+        for (int r = from.row; r <= to.row && r < p->t->rows; ++r) {
             const int first = r == from.row ? from.col : 0;
-            const int last = r == to.row ? to.col : t_->cols - 1;
+            const int last = r == to.row ? to.col : p->t->cols - 1;
             const std::uint64_t start = n;
-            for (int c = first; c <= last && c < t_->cols; ++c) {
-                const unsigned ch = t_->at(r, c).ch;
+            for (int c = first; c <= last && c < p->t->cols; ++c) {
+                const unsigned ch = p->t->at(r, c).ch;
                 if (ch == vt::kWideTail) continue;
                 n += static_cast<std::uint64_t>(encode_utf8(ch, text + n));
             }
@@ -787,14 +1254,13 @@ class TerminalWindow : public ui::Window {
     }
 
     // The clipboard's text to the shell, as typed (a newline is Enter); in
-    // brackets when the program asked for that (it then takes the text as
-    // text, newlines and all, and runs nothing).
-    void paste() {
-        if (master_ == fail) return;
+    // brackets when the program asked for that.
+    void paste(Pane* p) {
+        if (p->master == fail) return;
         std::size_t length = 0;
         const char* text = ui::clipboard_text(&length);
-        const bool bracketed = t_->bracketedPaste;
-        if (bracketed) std::write(master_, "\x1b[200~", 6);
+        const bool bracketed = p->t->bracketedPaste;
+        if (bracketed) std::write(p->master, "\x1b[200~", 6);
         char chunk[256];
         std::uint64_t n = 0;
         for (std::size_t i = 0; i < length; ++i) {
@@ -804,33 +1270,36 @@ class TerminalWindow : public ui::Window {
             if (bracketed && ch == 0x1B) continue;   // no end bracket smuggled in
             chunk[n++] = ch;
             if (n == sizeof(chunk)) {
-                std::write(master_, chunk, n);
+                std::write(p->master, chunk, n);
                 n = 0;
             }
         }
-        if (n) std::write(master_, chunk, n);
-        if (bracketed) std::write(master_, "\x1b[201~", 6);
-        if (hasSelection_) clear_selection();
+        if (n) std::write(p->master, chunk, n);
+        if (bracketed) std::write(p->master, "\x1b[201~", 6);
+        if (p->hasSelection) clear_selection(p);
         restart_blink();
-        flush();
     }
 
     void on_timer(int id) override {
         if (id == blinkTimer_) {
             cursorShown_ = !cursorShown_;
-            t_->touch(t_->cursorRow, t_->cursorRow + 1);
-            flush();
+            if (Pane* p = pane()) {
+                p->t->touch(p->t->cursorRow, p->t->cursorRow + 1);
+                flush(p);
+            }
         }
     }
 
     void on_focus(bool) override {
         restart_blink();
-        flush();
     }
 
     void restart_blink() {
         cursorShown_ = true;
-        t_->touch(t_->cursorRow, t_->cursorRow + 1);
+        if (Pane* p = pane()) {
+            p->t->touch(p->t->cursorRow, p->t->cursorRow + 1);
+            flush(p);
+        }
         if (blinkTimer_ != 0) {
             kill_timer(blinkTimer_);
         }
@@ -838,34 +1307,37 @@ class TerminalWindow : public ui::Window {
     }
 
     // Repaints the rows the screen changed, and the cursor's old row.
-    void flush() {
-        t_->touch(paintedCursorRow_, paintedCursorRow_ + 1);
-        if (t_->dirtyTop < t_->dirtyBottom) {
-            const int top = kPaddingY + t_->dirtyTop * lineH_;
-            const int bottom = kPaddingY + t_->dirtyBottom * lineH_;
-            invalidate({ 0, top, client_size().width, bottom - top });
+    void flush(Pane* p) {
+        p->t->touch(p->paintedCursorRow, p->paintedCursorRow + 1);
+        if (p->t->dirtyTop < p->t->dirtyBottom) {
+            const int top = p->rect.y + kPaddingY + p->t->dirtyTop * lineH_;
+            const int bottom = p->rect.y + kPaddingY + p->t->dirtyBottom * lineH_;
+            invalidate({ p->rect.x, top, p->rect.width, bottom - top });
         }
-        t_->dirtyTop = t_->dirtyBottom = 0;
+        p->t->dirtyTop = p->t->dirtyBottom = 0;
+    }
+    void flush_all() {
+        if (!tabCount_) return;
+        for (int k = 0; k < tab().count; ++k) flush(tab().panes[k]);
     }
 
-    void set_shell_size() {
-        if (master_ == fail) {
+    void set_shell_size(Pane* p) {
+        if (p->master == fail) {
             return;
         }
         std::Winsize ws = {};
-        ws.ws_row = (std::uint16_t)t_->rows;
-        ws.ws_col = (std::uint16_t)t_->cols;
-        std::ioctl(master_, std::TIOCSWINSZ, reinterpret_cast<std::uint64_t>(&ws));
+        ws.ws_row = (std::uint16_t)p->t->rows;
+        ws.ws_col = (std::uint16_t)p->t->cols;
+        std::ioctl(p->master, std::TIOCSWINSZ, reinterpret_cast<std::uint64_t>(&ws));
     }
 
-    bool open_pty() {
+    bool open_pty(Pane* p) {
         std::Handle master = std::open("/dev/ptmx", O_RDWR);
         if (master == fail) {
             return false;
         }
-        master_ = master;
-        // Set the window size so the shell knows the terminal geometry.
-        set_shell_size();
+        p->master = master;
+        set_shell_size(p);
 
         // Resolve the slave index and open /dev/pts/N.
         std::uint32_t ptn = 0;
@@ -884,11 +1356,14 @@ class TerminalWindow : public ui::Window {
         if (pid == fail) {
             return false;
         }
+        p->pid = pid;
         // The shell is the terminal's foreground job (each process is its own
         // group here): bash with job control waits until it is.
         std::uint32_t pgrp = static_cast<std::uint32_t>(pid);
         std::ioctl(master, std::TIOCSPGRP, reinterpret_cast<std::uint64_t>(&pgrp));
         watch(master);
+        // Only the first shell runs the command it was started with.
+        gCommand[0] = '\0';
         return true;
     }
 };
@@ -901,5 +1376,5 @@ int main(int argc, char** argv) {
         for (const char* p = argv[2]; *p && n + 1 < sizeof(gCommand); ++p) gCommand[n++] = *p;
         gCommand[n] = '\0';
     }
-    return ui::run<TerminalWindow>({ .width = 920, .height = 560, .title = "Terminal" });
+    return ui::run<TerminalWindow>({ .width = 1238, .height = 766, .title = "Terminal" });
 }

@@ -3,7 +3,7 @@
 // Loads the pointer image and, when it is larger than kMaxCursorSize, scales
 // it down by area averaging with the colours weighted by their alpha (so
 // transparent pixels do not darken the edges).
-bool CursorImage::loadFromFile(const char* path) {
+bool CursorImage::loadFromFile(const char* path, int maxSize) {
     image.reset();
     hotspotX = 0;
     hotspotY = 0;
@@ -18,13 +18,13 @@ bool CursorImage::loadFromFile(const char* path) {
 
     int targetWidth = imageWidth;
     int targetHeight = imageHeight;
-    if (targetWidth > kMaxCursorSize || targetHeight > kMaxCursorSize) {
+    if (targetWidth > maxSize || targetHeight > maxSize) {
         if (targetWidth >= targetHeight) {
-            targetHeight = (targetHeight * kMaxCursorSize) / targetWidth;
-            targetWidth = kMaxCursorSize;
+            targetHeight = (targetHeight * maxSize) / targetWidth;
+            targetWidth = maxSize;
         } else {
-            targetWidth = (targetWidth * kMaxCursorSize) / targetHeight;
-            targetHeight = kMaxCursorSize;
+            targetWidth = (targetWidth * maxSize) / targetHeight;
+            targetHeight = maxSize;
         }
         if (targetWidth < 1) {
             targetWidth = 1;
@@ -133,7 +133,27 @@ static bool load_icon(ui::Image* icon, const char* path, int size, const char* n
 
 
 // A /System/Assets/icons line icon at `size`, in `color`.
-static bool load_line_icon(ui::Image* image, const char* name, int size, ui::Color color) {
+const ui::Image& named_line_icon(const char* name, int size, ui::Color color) {
+    struct Entry { char name[48]; int size; std::uint32_t colour; ui::Image image; bool used; };
+    static Entry entries[64];
+    static int next = 0;
+    const std::uint32_t key = (static_cast<std::uint32_t>(color.r) << 16) | (color.g << 8) | color.b;
+    for (Entry& e : entries) {
+        if (e.used && e.size == size && e.colour == key && std::strcmp(e.name, name) == 0) return e.image;
+    }
+    Entry& e = entries[next++ % 64];
+    std::size_t n = 0;
+    for (; name[n] && n + 1 < sizeof(e.name); ++n) e.name[n] = name[n];
+    e.name[n] = '\0';
+    e.size = size;
+    e.colour = key;
+    e.used = true;
+    e.image = ui::Image();
+    load_line_icon(&e.image, name, size, color);
+    return e.image;
+}
+
+bool load_line_icon(ui::Image* image, const char* name, int size, ui::Color color) {
     char path[96] = {};
     std::size_t length = 0;
     const char* const parts[3] = { kIconDirectory, name, ".svg" };
@@ -154,31 +174,123 @@ static bool load_line_icon(ui::Image* image, const char* name, int size, ui::Col
 
 bool IconPair::load(const char* name, int size) {
     const ui::Theme& t = ui::theme();
-    return load_line_icon(&normal, name, size, t.text) && load_line_icon(&accent, name, size, t.accent);
+    return load_line_icon(&normal, name, size, t.color("text/strong", t.text)) &&
+           load_line_icon(&accent, name, size, t.accent);
+}
+
+// terminal, folder, image, cube, globe, notepad, activity, settings, download, store, music, calendar,
+// calculator, clock, mail, weather, app
+ui::Color app_icon_color(int icon) {
+    static const char* const kTokens[kTitleIconCount] = { "app/green", "app/blue", "app/orange", "app/violet",
+                                                          "app/teal", "app/yellow", "app/green", "text/strong",
+                                                          "app/blue", "app/violet", "app/coral", "app/coral",
+                                                          "app/orange", "app/blue", "app/blue", "app/yellow", "text/secondary" };
+    const ui::Theme& t = ui::theme();
+    if (icon < 0 || icon >= kTitleIconCount) {
+        return t.textDim;
+    }
+    return t.color(kTokens[icon], t.text);
+}
+
+const ui::Font& mono_small() {
+    static ui::Font font;
+    static bool tried = false;
+    if (!tried) {
+        tried = true;
+        font.load_em(INSTANTOS_FONTS_DIR "JetBrainsMono-Regular.ttf", 11.0f);
+    }
+    return font.valid() ? font : ui::theme().fontSmall();
+}
+
+const ui::Font& semi13_font() {
+    static ui::Font font;
+    static bool tried = false;
+    if (!tried) {
+        tried = true;
+        font.load_em(INSTANTOS_FONTS_DIR "Inter-SemiBold.ttf", 13.0f);
+    }
+    return font.valid() ? font : ui::theme().fontTitle();
+}
+
+const ui::Font& semi18_font() {
+    static ui::Font font;
+    static bool tried = false;
+    if (!tried) {
+        tried = true;
+        font.load_em(INSTANTOS_FONTS_DIR "Inter-SemiBold.ttf", 18.0f);
+    }
+    return font.valid() ? font : ui::theme().fontHeading();
+}
+
+const ui::Font& mono12() {
+    static ui::Font font;
+    static bool tried = false;
+    if (!tried) {
+        tried = true;
+        font.load_em(INSTANTOS_FONTS_DIR "JetBrainsMono-Regular.ttf", 12.0f);
+    }
+    return font.valid() ? font : ui::theme().fontSmall();
+}
+
+const ui::Font& mono_medium() {
+    static ui::Font font;
+    static bool tried = false;
+    if (!tried) {
+        tried = true;
+        font.load_em(INSTANTOS_FONTS_DIR "JetBrainsMono-Medium.ttf", 13.0f);
+    }
+    return font.valid() ? font : ui::theme().fontMono();
 }
 
 bool TaskbarAssets::load() {
     const ui::Theme& t = ui::theme();
-    static const char* const kApps[kTitleIconCount] = { "terminal", "folder", "image", "cube", "globe", "notepad", "activity", "settings", "download", "store", "app" };
+    static const char* const kApps[kTitleIconCount] = { "terminal", "folder", "image", "cube", "globe", "notepad", "activity", "settings", "download", "store", "music",
+                                                        "calendar", "calculator", "clock", "mail", "cloud-sun", "app" };
     bool ok = true;
+    // App icons keep their app colour, focused or not (the tile and the bar
+    // under it say which is focused).
     for (int a = 0; a < kTitleIconCount; ++a) {
-        ok = apps[a].load(kApps[a], kTileIconSize) && ok;
+        ok = load_line_icon(&apps[a].normal, kApps[a], kTileIconSize, app_icon_color(a)) && ok;
+        ok = load_line_icon(&apps[a].accent, kApps[a], kTileIconSize, app_icon_color(a)) && ok;
     }
     for (int slot = 0; slot < kPinnedCount; ++slot) {
         const char* path = taskbar_slot_icon(slot);
         pinnedValid[slot] = path[0] != '\0' && pinned[slot].normal.load_svg(path, kTileIconSize, kTileIconSize) &&
                             pinned[slot].accent.load_svg(path, kTileIconSize, kTileIconSize);
         if (pinnedValid[slot]) {
-            pinned[slot].normal.tint(t.text);
-            pinned[slot].accent.tint(t.accent);
+            pinned[slot].normal.tint(app_icon_color(taskbar_slot_icon_index(slot)));
+            pinned[slot].accent.tint(app_icon_color(taskbar_slot_icon_index(slot)));
         }
     }
-    ok = load_line_icon(&startMark, "instantos-mark", kStartMarkSize, t.startMark) && ok;
+    ok = load_line_icon(&startMark, "zandex-mark", kStartMarkSize, t.startMark) && ok;
+    ok = load_line_icon(&startMarkOpen, "zandex-mark", kStartMarkSize, t.accent) && ok;
+    ok = load_line_icon(&search, "search", 14, t.textDim) && ok;
     ok = network.load("network", kTrayIconSize) && ok;
     ok = networkOff.load("network-off", kTrayIconSize) && ok;
     ok = volumeOff.load("volume-x", kTrayIconSize) && ok;
     ok = volumeLow.load("volume-1", kTrayIconSize) && ok;
     ok = volumeHigh.load("volume-2", kTrayIconSize) && ok;
+    ok = battery.load("battery", kTrayIconSize) && ok;
+    ok = load_line_icon(&bell, "bell", 16, t.color("text/strong", t.text)) && ok;
+    ok = load_line_icon(&bellOn, "bell", 16, t.color("accent/soft-text", t.accent)) && ok;
+    {
+        const ui::Color strong = t.color("text/strong", t.text);
+        static const char* const kTileIcons[kQuickTiles] = { "network", "bluetooth", "bell-off", "moon", "plane", "zap" };
+        for (int i = 0; i < kQuickTiles; ++i) {
+            ok = load_line_icon(&qsOn[i], kTileIcons[i], 18, t.accentText) && ok;
+            ok = load_line_icon(&qsOff[i], kTileIcons[i], 18, strong) && ok;
+        }
+        ok = load_line_icon(&qsChevronOn, "chevron-right", 16, t.accentText) && ok;
+        ok = load_line_icon(&qsChevron, "chevron-right", 16, strong) && ok;
+        ok = load_line_icon(&qsSun, "sun", 16, strong) && ok;
+        ok = load_line_icon(&qsVolume[0], "volume-x", 16, strong) && ok;
+        ok = load_line_icon(&qsVolume[1], "volume-1", 16, strong) && ok;
+        ok = load_line_icon(&qsVolume[2], "volume", 16, strong) && ok;
+        ok = load_line_icon(&qsBattery, "battery", 16, strong) && ok;
+        ok = load_line_icon(&qsEdit, "pencil", 16, strong) && ok;
+        ok = load_line_icon(&qsSettings, "settings", 16, strong) && ok;
+        ok = load_line_icon(&qsPower, "power", 16, strong) && ok;
+    }
     ok = load_line_icon(&soundButton[0], "volume-x", 16, t.text) && ok;
     ok = load_line_icon(&soundButton[1], "volume-1", 16, t.text) && ok;
     ok = load_line_icon(&soundButton[2], "volume-2", 16, t.text) && ok;
@@ -197,16 +309,17 @@ bool TaskbarAssets::load() {
 bool WindowControlAssets::load() {
     const ui::Theme& t = ui::theme();
     static const char* const kGlyphs[4] = { "win-close", "win-maximize", "win-minimize", "win-restore" };
-    static const char* const kApps[kTitleIconCount] = { "terminal", "folder", "image", "cube", "globe", "notepad", "activity", "settings", "download", "store", "app" };
+    static const char* const kApps[kTitleIconCount] = { "terminal", "folder", "image", "cube", "globe", "notepad", "activity", "settings", "download", "store", "music",
+                                                        "calendar", "calculator", "clock", "mail", "cloud-sun", "app" };
     bool ok = true;
     for (int g = 0; g < 4; ++g) {
-        ok = load_line_icon(&glyphs[g][0], kGlyphs[g], kControlGlyphSize, t.textDim) && ok;
+        ok = load_line_icon(&glyphs[g][0], kGlyphs[g], kControlGlyphSize, t.color("text/strong", t.textDim)) && ok;
         ok = load_line_icon(&glyphs[g][1], kGlyphs[g], kControlGlyphSize, t.text) && ok;
         ok = load_line_icon(&glyphs[g][2], kGlyphs[g], kControlGlyphSize, t.closeGlyph) && ok;
     }
     for (int a = 0; a < kTitleIconCount; ++a) {
-        ok = load_line_icon(&apps[a][0], kApps[a], kTitleIconSize, t.appMarkGlyph) && ok;
-        ok = load_line_icon(&apps[a][1], kApps[a], kTitleIconSize, t.appMarkGlyph) && ok;
+        ok = load_line_icon(&apps[a][0], kApps[a], kTitleIconSize, app_icon_color(a)) && ok;
+        ok = load_line_icon(&apps[a][1], kApps[a], kTitleIconSize, t.textDisabled) && ok;
     }
     return ok;
 }

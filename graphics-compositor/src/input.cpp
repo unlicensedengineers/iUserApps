@@ -151,6 +151,19 @@ static void update_control_hover(const std::Event& event, const std::WindowInfo*
         }
         gTaskbarHover = tile;
     }
+    // The tray's buttons fill under the pointer.
+    TrayHover tray = TrayHover::None;
+    if (!drag->moving && !drag->resizing) {
+        if (taskbarHit.kind == TaskbarHitKind::Sound) tray = TrayHover::Status;
+        else if (taskbarHit.kind == TaskbarHitKind::Clock) tray = TrayHover::Clock;
+        else if (taskbarHit.kind == TaskbarHitKind::Bell) tray = TrayHover::Bell;
+    }
+    if (tray != gTrayHover) {
+        if (windowDirty) {
+            *windowDirty = windowDirty->unite(layout.network).unite(layout.clock).unite(layout.bell);
+        }
+        gTrayHover = tray;
+    }
     if (!drag->moving && !drag->resizing && taskbarHit.kind == TaskbarHitKind::None) {
         const std::WindowInfo* top = top_window_at(windows, windowCount, event.pointer.x, event.pointer.y);
         const int control = top ? window_control_at(*top, event.pointer.x, event.pointer.y) : -1;
@@ -158,6 +171,9 @@ static void update_control_hover(const std::Event& event, const std::WindowInfo*
             hover = { top->id, control };
         }
     }
+    // Snap layouts follow the maximize button.
+    snap_hover(windows, windowCount, event.pointer.x, event.pointer.y, hover.windowId ? hover.control : -1, hover.windowId,
+               windowDirty);
     if (hover.windowId == gWindowHover.windowId && hover.control == gWindowHover.control) {
         return;
     }
@@ -239,6 +255,14 @@ bool handle_pointer_event(const std::Event& event, const std::WindowInfo* window
         if (took) {
             return false;
         }
+        Rect notifyDirty = { 0, 0, 0, 0 };
+        const bool notifyTook = notify_pointer(event, layout, previousButtons, &notifyDirty);
+        if (windowDirty) {
+            *windowDirty = windowDirty->unite(notifyDirty);
+        }
+        if (notifyTook) {
+            return false;
+        }
     }
     const bool leftWasDown = (previousButtons & 0x1u) != 0;
     const bool leftIsDown = (event.pointer.buttons & 0x1u) != 0;
@@ -270,9 +294,36 @@ bool handle_pointer_event(const std::Event& event, const std::WindowInfo* window
         }
     }
 
+    // A notification's banner: its buttons, or a press on it.
+    if (!(previousButtons & 0x1u) && (event.pointer.buttons & 0x1u) &&
+        overlays_press(event.pointer.x, event.pointer.y, static_cast<int>(screenWidth))) {
+        if (windowDirty) *windowDirty = { 0, 0, 1 << 15, 1 << 15 };
+        return false;
+    }
+    // The desktop's icons and menus: a press on the wallpaper (no window,
+    // not the bar) or anything while a menu is open; moves over a menu.
+    if (!drag->moving && !drag->resizing) {
+        const TaskbarLayout layout = taskbar_layout(screenWidth, screenHeight, windows, windowCount);
+        const bool onBar = taskbar_hit(layout, event.pointer.x, event.pointer.y).kind != TaskbarHitKind::None;
+        const bool onWindow = top_window_at(windows, windowCount, event.pointer.x, event.pointer.y) != nullptr;
+        Rect desktopDirty = { 0, 0, 0, 0 };
+        const bool took = desktop_pointer(event, previousButtons, !onBar && !onWindow, static_cast<int>(screenWidth),
+                                          layout.bar.height > 0 ? layout.bar.y : static_cast<int>(screenHeight), &desktopDirty);
+        if (windowDirty) *windowDirty = windowDirty->unite(desktopDirty);
+        if (took) {
+            clear_drag(drag);
+            return false;
+        }
+    }
     if (!leftWasDown && leftIsDown) {
         // The taskbar first: it is drawn over the windows.
         const TaskbarLayout layout = taskbar_layout(screenWidth, screenHeight, windows, windowCount);
+        // A snap layout's zone (its card is over the window).
+        if (snap_press(windows, windowCount, event.pointer.x, event.pointer.y, static_cast<int>(screenWidth),
+                       layout.bar.height > 0 ? layout.bar.y : static_cast<int>(screenHeight), windowDirty)) {
+            clear_drag(drag);
+            return true;
+        }
         const TaskbarHit hit = taskbar_hit(layout, event.pointer.x, event.pointer.y);
         if (hit.kind == TaskbarHitKind::Tile) {
             clear_drag(drag);

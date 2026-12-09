@@ -15,8 +15,11 @@
 // else for themselves (~/Apps, ~/.local, ~/.config/themes). --progress prints
 // lines starting with '@' for a program that follows along.
 //
-// The catalog is one signed text file: https to the store's own CA, an Ed25519
-// signature over the catalog, and a SHA-256 in it for every download.
+// The catalog is one signed text file from pkg.zandex.org (the zandex-web
+// services): https with the system's CAs, an Ed25519 signature over the
+// catalog (the key every Zandex carries), and a SHA-256 in it for every
+// download. A mirror is trusted as much as the signature: store.conf's url=
+// may point anywhere.
 
 #include <ctype.h>
 #include <dirent.h>
@@ -34,8 +37,8 @@
 #include <openssl/evp.h>
 #include <openssl/pem.h>
 
-#define STORE_DEFAULT_URL "https://87.192.41.26:8443"
-#define STORE_DEFAULT_CA "/etc/ssl/store-ca.pem"
+#define STORE_DEFAULT_URL "https://pkg.zandex.org"
+#define STORE_DEFAULT_CA "/etc/ssl/certs/ca-certificates.crt"
 #define STORE_DEFAULT_KEY "/etc/ssl/store-key.pem"
 
 enum { kMaxItems = 1024, kMaxDeps = 32, kMaxFiles = 65536 };

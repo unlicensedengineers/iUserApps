@@ -1,7 +1,11 @@
 #include "common.hpp"
+#include <timezone.hpp>
 #include "capture.hpp"
 
 int gTaskbarHover = -1;
+TrayHover gTrayHover = TrayHover::None;
+
+bool battery_present() { return false; }
 
 // ---- motion in the software backends ------------------------------------------
 // A moving thing is drawn into a scratch copy of the frame's area and
@@ -249,16 +253,32 @@ TaskbarLayout taskbar_layout(std::uint32_t screenWidth, std::uint32_t screenHeig
         return layout;   // hidden under a fullscreen window: nothing to draw or hit
     }
     layout.bar = taskbar_bar_rect(screenWidth, screenHeight);
-    layout.start = { layout.bar.x + 8, layout.bar.y + (kTaskbarHeight - kStartSize) / 2, kStartSize, kStartSize };
-    // The tray's buttons left of the clock (Figma 01: 36x36, 160 and 120
-    // from the bar's right edge).
-    const int trayY = layout.bar.y + (kTaskbarHeight - kTrayButtonSize) / 2;
-    layout.sound = { layout.bar.right() - 120, trayY, kTrayButtonSize, kTrayButtonSize };
-    layout.network = { layout.sound.x - 4 - kTrayButtonSize, trayY, kTrayButtonSize, kTrayButtonSize };
+    // The launcher button and the search field (Figma "Screens · Shell",
+    // 02 Desktop: 40x36 at 6, the 220x32 field 4 right of it).
+    layout.start = { layout.bar.x + 6, layout.bar.y + (kTaskbarHeight - kStartSize) / 2, kStartWidth, kStartSize };
+    layout.search = { layout.start.right() + 4, layout.bar.y + (kTaskbarHeight - kSearchHeight) / 2, kSearchWidth,
+                      kSearchHeight };
+    if (layout.search.right() > layout.bar.x + layout.bar.width / 3) {
+        layout.search = {};   // a narrow screen: the button alone
+    }
+    // The tray (Figma 02 Desktop): the bell 6 from the right, the clock
+    // (86 wide) 4 left of it, the status button (an icon a 26 px step:
+    // network, volume, battery when there is one) 4 left of that; all 36
+    // tall, 7 below the bar's top.
+    const int trayY = layout.bar.y + 7;
+    layout.bell = { layout.bar.right() - 6 - 36, trayY, 36, 36 };
+    layout.clock = { layout.bell.x - 4 - 86, trayY, 86, 36 };
+    const int statusIcons = 2 + (battery_present() ? 1 : 0);
+    const int statusW = 10 + statusIcons * 16 + (statusIcons - 1) * 10 + 10;
+    layout.network = { layout.clock.x - 4 - statusW, trayY, statusW, 36 };
+    layout.sound = layout.network;
 
     for (int slot = 0; slot < kPinnedCount; ++slot) {
-        layout.tiles[layout.tileCount++] = { {}, slot, 0 };
+        if (taskbar_slot_present(slot)) {
+            layout.tiles[layout.tileCount++] = { {}, slot, 0 };
+        }
     }
+    const int pinnedTiles = layout.tileCount;
     // Windows of other apps, oldest first (window ids only grow).
     for (std::uint64_t i = 0; i < windowCount; ++i) {
         if (!is_open(windows[i]) || pinned_slot_of(windows[i].title) >= 0) {
@@ -268,7 +288,7 @@ TaskbarLayout taskbar_layout(std::uint32_t screenWidth, std::uint32_t screenHeig
             continue;
         }
         int at = layout.tileCount < kMaxTiles ? layout.tileCount++ : kMaxTiles - 1;
-        while (at > kPinnedCount && layout.tiles[at - 1].windowId > windows[i].id) {
+        while (at > pinnedTiles && layout.tiles[at - 1].windowId > windows[i].id) {
             layout.tiles[at] = layout.tiles[at - 1];
             --at;
         }
@@ -278,8 +298,8 @@ TaskbarLayout taskbar_layout(std::uint32_t screenWidth, std::uint32_t screenHeig
     const int total = layout.tileCount * kTileSize + (layout.tileCount - 1) * kTileGap;
     const int x0 = layout.bar.x + (layout.bar.width - total) / 2;
     for (int i = 0; i < layout.tileCount; ++i) {
-        layout.tiles[i].rect = { x0 + i * (kTileSize + kTileGap), layout.bar.y + (kTaskbarHeight - kTileSize) / 2,
-                                 kTileSize, kTileSize };
+        layout.tiles[i].rect = { x0 + i * (kTileSize + kTileGap), layout.bar.y + (kTaskbarHeight - kTileHeight) / 2,
+                                 kTileSize, kTileHeight };
     }
     return layout;
 }
@@ -288,11 +308,17 @@ TaskbarHit taskbar_hit(const TaskbarLayout& layout, int x, int y) {
     if (!layout.bar.contains(x, y)) {
         return { TaskbarHitKind::None, -1 };
     }
-    if (layout.start.contains(x, y)) {
+    if (layout.start.contains(x, y) || layout.search.contains(x, y)) {
         return { TaskbarHitKind::Start, -1 };
     }
-    if (layout.sound.contains(x, y) || layout.network.contains(x, y)) {
+    if (layout.network.contains(x, y)) {
         return { TaskbarHitKind::Sound, -1 };
+    }
+    if (layout.clock.contains(x, y)) {
+        return { TaskbarHitKind::Clock, -1 };
+    }
+    if (layout.bell.contains(x, y)) {
+        return { TaskbarHitKind::Bell, -1 };
     }
     for (int i = 0; i < layout.tileCount; ++i) {
         if (layout.tiles[i].rect.contains(x, y)) {
@@ -352,19 +378,32 @@ void draw_taskbar(ui::Canvas& canvas, const std::WindowInfo* windows, std::uint6
 
     draw_bar_backdrop(canvas, bar, background);
     canvas.fill_rounded(bar, kTaskbarRadius, t.taskbar);
-    canvas.frame(bar, t.taskbarBorder, 1, kTaskbarRadius);
+    canvas.fill({ bar.x, bar.y, bar.width, 1 }, t.taskbarBorder);   // the hairline along its top
 
-    // Start button (the InstantOS mark) and wordmark.
-    canvas.fill_rounded(layout.start, kStartRadius, start_menu_open() ? t.accentPressed : t.startButton);
-    if (assets && assets->startMark.valid()) {
-        canvas.image(assets->startMark, ui::Point { layout.start.x + (kStartSize - kStartMarkSize) / 2,
-                                                    layout.start.y + (kStartSize - kStartMarkSize) / 2 });
+    // The launcher button (the Zandex mark; in the accent on a soft accent
+    // tile while the launcher is open) and the search field that opens it.
+    const bool launcherOpen = start_menu_open();
+    if (launcherOpen) {
+        canvas.fill_rounded(layout.start, kStartRadius, t.startButton);
     }
-    canvas.text({ layout.start.right() + 10, bar.y, 120, bar.height }, "InstantOS", t.fontTitle(), t.text,
-                ui::AlignLeft | ui::AlignMiddle);
+    if (assets) {
+        const ui::Image& mark = launcherOpen ? assets->startMarkOpen : assets->startMark;
+        if (mark.valid()) {
+            canvas.image(mark, ui::Point { layout.start.x + (layout.start.width - kStartMarkSize) / 2,
+                                           layout.start.y + (layout.start.height - kStartMarkSize) / 2 });
+        }
+    }
+    if (!layout.search.empty()) {
+        canvas.fill_rounded(layout.search, t.radius, t.color("taskbar/search", t.subtle));
+        if (assets && assets->search.valid()) {
+            canvas.image(assets->search, ui::Point { layout.search.x + 12, layout.search.y + (kSearchHeight - 14) / 2 });
+        }
+        canvas.text({ layout.search.x + 34, layout.search.y, layout.search.width - 40, kSearchHeight },
+                    "Search apps and files", t.font(), t.textDim, ui::AlignLeft | ui::AlignMiddle);
+    }
 
-    // App tiles: a running app has a dot under it; the focused one a soft
-    // accent tile, its icon in the accent and a 16x3 accent bar.
+    // App tiles, each icon in its app's colour: a running app has a short
+    // bar under it; the focused one a raised tile and a 16x3 accent bar.
     for (int i = 0; i < layout.tileCount; ++i) {
         const TaskbarTile& tile = layout.tiles[i];
         const std::WindowInfo* window = tile_window(tile, windows, windowCount);
@@ -381,43 +420,65 @@ void draw_taskbar(ui::Canvas& canvas, const std::WindowInfo* windows, std::uint6
                                                                       : &assets->apps[icon].pick(active);
         }
         if (image && image->valid()) {
-            canvas.image(*image, ui::Point { tile.rect.x + (kTileSize - kTileIconSize) / 2,
-                                             tile.rect.y + (kTileSize - kTileIconSize) / 2 });
+            canvas.image(*image, ui::Point { tile.rect.x + (tile.rect.width - kTileIconSize) / 2,
+                                             tile.rect.y + 8 });
         }
         if (active) {
-            canvas.fill_rounded({ tile.rect.x + (kTileSize - 16) / 2, tile.rect.bottom() - 4, 16, 3 }, 2, t.accent);
+            canvas.fill_rounded({ tile.rect.x + (tile.rect.width - 16) / 2, tile.rect.bottom() - 3, 16, 3 }, 1,
+                                t.accent);
         } else if (window) {
-            canvas.fill_rounded({ tile.rect.x + (kTileSize - 6) / 2, tile.rect.bottom() - 4, 6, 3 }, 2, t.running);
+            canvas.fill_rounded({ tile.rect.x + (tile.rect.width - 6) / 2, tile.rect.bottom() - 3, 6, 3 }, 1,
+                                t.running);
         }
     }
 
-    // Tray: network and sound (either opens the popup, which then marks
-    // both), then the clock.
-    if (assets) {
-        auto tray = [&](const Rect& button, const IconPair& icon) {
-            if (gSoundPopup) {
-                canvas.fill_rounded(button, t.radius, t.tileActive);
-            }
-            const ui::Image& image = icon.pick(gSoundPopup);
-            if (image.valid()) {
-                canvas.image(image, ui::Point { button.x + (button.width - kTrayIconSize) / 2,
-                                                button.y + (button.height - kTrayIconSize) / 2 });
-            }
-        };
-        draw_capture_tray(canvas, layout);
-        tray(layout.network, gNetworkOnline ? assets->network : assets->networkOff);
-        if (const IconPair* sound = sound_tray_icon(assets, sound_state())) {
-            tray(layout.sound, *sound);
-        }
+    // Tray: the status button (its icons 26 apart; it opens the tray popup
+    // and is marked while that is open), the clock, the bell.
+    const Rect& status = layout.network;
+    if (gSoundPopup) {
+        canvas.fill_rounded(status, t.radius, t.tileActive);
+    } else if (gTrayHover == TrayHover::Status) {
+        canvas.fill_rounded(status, t.radius, t.tileHover);
     }
-    const std::Time::DateTime now = std::Time::now();
-    const std::Time::TimeString timeText = std::Time::time_string(now);
+    if (assets) {
+        draw_capture_tray(canvas, layout);
+        int x = status.x + 10;
+        auto icon = [&](const ui::Image& image) {
+            if (image.valid()) canvas.image(image, ui::Point { x, status.y + 10 });
+            x += 26;
+        };
+        icon((gNetworkOnline ? assets->network : assets->networkOff).pick(gSoundPopup));
+        if (const IconPair* sound = sound_tray_icon(assets, sound_state())) icon(sound->pick(gSoundPopup));
+        if (battery_present()) icon(assets->battery.pick(gSoundPopup));
+    }
+    // Local time (the zone and clock style in Settings › Date & time).
+    const std::int64_t local = std::tz::local_now();
+    const std::Time::DateTime now = std::Time::from_unix(static_cast<std::uint64_t>(local));
+    struct { char value[16]; } timeText = {};
+    std::tz::clock_text(timeText.value, sizeof(timeText.value), local, false);
     char dateText[24] = {};
     format_date(now, dateText, sizeof(dateText));
-    canvas.text({ bar.right() - 16 - 72, bar.y + 8, 72, 18 }, timeText.value, t.fontMedium(), t.text,
+    // The clock in the figures' face: the time (JetBrains Mono Medium 13)
+    // over the date (Regular 11), right-aligned 10 inside its box.
+    const Rect& clock = layout.clock;
+    const bool centre = notify_center_open();
+    if (centre) canvas.fill_rounded(clock, t.radius, t.selection);
+    else if (gTrayHover == TrayHover::Clock) canvas.fill_rounded(clock, t.radius, t.tileHover);
+    canvas.text({ clock.x, clock.y + 2, clock.width - 10, 16 }, timeText.value, mono_medium(), t.text,
                 ui::AlignRight | ui::AlignMiddle);
-    canvas.text({ bar.right() - 16 - 72, bar.y + 27, 72, 16 }, dateText, t.fontSmall(), t.textDim,
+    canvas.text({ clock.x, clock.y + 18, clock.width - 10, 16 }, dateText, mono_small(), t.textDim,
                 ui::AlignRight | ui::AlignMiddle);
+    // The bell (in the deep accent on the selection while the centre is
+    // open) and its badge while something is unread.
+    if (centre) canvas.fill_rounded(layout.bell, t.radius, t.selection);
+    else if (gTrayHover == TrayHover::Bell) canvas.fill_rounded(layout.bell, t.radius, t.tileHover);
+    if (assets) {
+        const ui::Image& bell = centre ? assets->bellOn : assets->bell;
+        if (bell.valid()) canvas.image(bell, ui::Point { layout.bell.x + 10, layout.bell.y + 10 });
+    }
+    if (notify_unread() > 0) {
+        canvas.fill_circle({ layout.bell.x + 26, layout.bell.y + 12 }, 4, t.accent);
+    }
 
     // The hovered tile's tooltip.
     if (gTaskbarHover >= 0 && gTaskbarHover < layout.tileCount) {
@@ -436,6 +497,7 @@ void draw_taskbar(ui::Canvas& canvas, const std::WindowInfo* windows, std::uint6
             draw_sound_popup(canvas, layout, assets);
         }
     }
+    draw_notify_center(canvas, layout);
     draw_capture_popup(canvas, layout);
 }
 
@@ -457,6 +519,11 @@ static void draw_scene(ui::Canvas& canvas, const std::WindowInfo* windows, std::
     const std::uint64_t redrawStart = std::gettime();
     std::uint64_t phaseStart = std::gettime();
     draw_background(canvas, background);
+    {
+        const TaskbarLayout bar = taskbar_layout(static_cast<std::uint32_t>(canvas.width()),
+                                                 static_cast<std::uint32_t>(canvas.height()), windows, windowCount);
+        draw_desktop_icons(canvas, bar.bar.height > 0 ? bar.bar.y : canvas.height());
+    }
     add_elapsed(phaseStart, &gTiming.backgroundMs);
 
     const Rect clip = canvas.clip();
@@ -498,6 +565,9 @@ static void draw_scene(ui::Canvas& canvas, const std::WindowInfo* windows, std::
         }
     }
 
+    draw_snap(canvas);
+    draw_desktop_menus(canvas);
+    draw_switcher(canvas, windows, windowCount, cache, taskbar);   // under the bar, over the windows
     draw_taskbar(canvas, windows, windowCount, taskbar, background);
     const std::uint32_t w = static_cast<std::uint32_t>(canvas.width()), h = static_cast<std::uint32_t>(canvas.height());
     if (start_menu_open()) {
@@ -528,7 +598,14 @@ static void draw_scene(ui::Canvas& canvas, const std::WindowInfo* windows, std::
     }
     // "Allow X to see your screen?", over everything.
     draw_capture_recording_bar(canvas);
+    {
+        const TaskbarLayout bar = taskbar_layout(w, h, windows, windowCount);
+        draw_overlays(canvas, bar.bar.height > 0 ? bar.bar.y : static_cast<int>(h));
+    }
+    draw_power_dialog(canvas, w, h);
     draw_capture_prompt(canvas, w, h);
+    // Accessibility › Flash the screen for alerts: a moment of white.
+    if (gFlashUntil) canvas.fill({ 0, 0, static_cast<int>(w), static_cast<int>(h) }, ui::Color { 255, 255, 255, 140 });
     add_elapsed(redrawStart, &gTiming.sceneRedrawMs);
 }
 
@@ -536,6 +613,7 @@ void redraw_scene(ui::Canvas& canvas, const std::WindowInfo* windows, std::uint6
                   SurfaceCacheEntry* cache, const DesktopBackground* background,
                   const TaskbarAssets* taskbar, const WindowControlAssets* controls) {
     draw_scene(canvas, windows, windowCount, cache, background, taskbar, controls);
+    apply_display_filter(canvas);
 }
 
 void redraw_scene_rect(ui::Canvas& canvas, const std::WindowInfo* windows, std::uint64_t windowCount,
@@ -546,4 +624,5 @@ void redraw_scene_rect(ui::Canvas& canvas, const std::WindowInfo* windows, std::
         return;
     }
     draw_scene(clipped, windows, windowCount, cache, background, taskbar, controls);
+    apply_display_filter(clipped);
 }

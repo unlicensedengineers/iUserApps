@@ -11,6 +11,7 @@
 #ifdef INSTANTOS_MLIBC
 #include <errno.h>
 #include <instantos/clipboard.h>
+#include <ui/notify.hpp>
 #include <fcntl.h>
 #include <pthread.h>
 #include <stdlib.h>
@@ -216,6 +217,17 @@ void* save_thread(void* arg) {
             write_str("[graphics.compositor] screenshot: writing failed: ");
         } else {
             write_str("[graphics.compositor] screenshot saved: ");
+            // In the notification centre: the file's name.
+            const char* name = path;
+            for (const char* p = path; *p; ++p) {
+                if (*p == '/') name = p + 1;
+            }
+            ui::Notification note;
+            note.app = "Screenshots";
+            note.icon = "image";
+            note.title = "Screenshot saved";
+            note.body = name;
+            ui::notify(note, session_user()[0] ? session_user() : nullptr);
         }
         write_str(path);
         write_str("\n");

@@ -1,3 +1,4 @@
+#include <instantos/settings.h>
 #include <stdio.h>
 
 #include <cstring.hpp>
@@ -147,7 +148,16 @@ void sync_clock(void*)
     if (syscall_failed(std::stat("/bin/sntp", &st))) {
         return;
     }
-    const char* const argv[] = { "sntp", "-s", "-q", "-W", "2", "-r", "2", nullptr };
+    // Settings › Date & time: "Set time automatically" (time.auto-sync) and
+    // the server (time.server, empty: the network's or pool.ntp.org).
+    if (is_get_int("time.auto-sync", 1) == 0) {
+        printf("[network.manager] automatic time sync is off\n");
+        return;
+    }
+    static char server[64];
+    server[0] = '\0';
+    is_get("time.server", server, sizeof(server));
+    const char* const argv[] = { "sntp", "-s", "-q", "-W", "2", "-r", "2", server[0] ? server : nullptr, nullptr };
     const char* const envp[] = { "PATH=/bin", nullptr };
     const std::uint64_t pid = std::spawn("/bin/sntp", argv, envp);
     if (pid == fail || pid == 0) {
@@ -158,6 +168,7 @@ void sync_clock(void*)
     std::wait(pid, &status);
     if (status == 0) {
         printf("[network.manager] clock set from NTP\n");
+        is_set_int("time.last-sync", static_cast<long>(std::getunixtime()));
     } else {
         printf("[network.manager] NTP clock sync failed (status %d)\n", (status >> 8) & 0xff);
     }

@@ -1,3 +1,4 @@
+#include <ui/shadow.hpp>
 #include "common.hpp"
 
 bool has_png_suffix(const char* name) {
@@ -37,4 +38,9 @@ void present_texel_row_to_framebuffer(const std::uint32_t* srcWords, std::uint32
     for (; index < count; ++index) {
         dst[index] = srcWords[index] & 0x00FFFFFFU;
     }
+}
+
+// The UI library's (Figma's drop shadow).
+void draw_drop_shadow(ui::Canvas& canvas, const Rect& rect, int radius, int blur, int dy, ui::Color color, float alpha) {
+    ui::draw_drop_shadow(canvas, rect, radius, blur, dy, color, alpha);
 }

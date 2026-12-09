@@ -160,14 +160,26 @@ Rect window_control_rect(const std::WindowInfo& window, int control) {
 }
 
 int title_icon_index(const char* title) {
-    static const char* const kTitles[kTitleIconCount - 1] = { "Terminal", "File Browser", "Background Switcher",
-                                                               "Cube", "NetSurf", "Notepad", "Task Manager",
-                                                               "Settings", "Install InstantOS", "Store" };
+    static const char* const kTitles[kTitleIconCount - 1] = { "Terminal", "Files", "Background Switcher",
+                                                               "Cube", "Browser", "Notepad", "System monitor",
+                                                               "Settings", "Install Zandex", "Store", "Music",
+                                                               "Calendar", "Calculator", "Clock", "Mail", "Weather" };
+    // A pinned app's windows by its slot (any of the slot's choices), then
+    // the others by title.
+    for (int slot = 0; slot < kPinnedCount; ++slot) {
+        if (title_is_slot(title, slot)) {
+            return taskbar_slot_icon_index(slot);
+        }
+    }
     for (int i = 0; i < kTitleIconCount - 1; ++i) {
-        if (i < kPinnedCount ? title_is_slot(title, i) : std::strcmp(title, kTitles[i]) == 0) {
+        if (std::strcmp(title, kTitles[i]) == 0) {
             return i;
         }
     }
+    if (std::strcmp(title, "Notes") == 0) return 5;   // Notes: the note icon
+    // Photos: "name.jpg — Photos" or "Photos": the picture icon.
+    const std::size_t n = std::strlen(title);
+    if (n >= 6 && std::strcmp(title + n - 6, "Photos") == 0) return 2;
     return kTitleIconCount - 1;
 }
 
@@ -286,20 +298,6 @@ void draw_window_shadow(ui::Canvas& canvas, const Rect& frame, bool focused) {
     }
 }
 
-// The close button's red, cut to the frame's rounded top right corner.
-void fill_close_hover(ui::Canvas& canvas, const Rect& button, const Rect& inner, int radius, ui::Color color) {
-    const Rect area = button.intersect(canvas.clip());
-    for (int y = area.y; y < area.bottom(); ++y) {
-        int right = area.right();
-        while (right > area.x && !ui::in_rounded_rect(inner, radius, right - 1, y)) {
-            --right;
-        }
-        if (right > area.x) {
-            canvas.fill({ area.x, y, right - area.x, 1 }, color);
-        }
-    }
-}
-
 }  // namespace
 
 void draw_window_frame(ui::Canvas& canvas, const std::WindowInfo& window, const WindowControlAssets* controls) {
@@ -333,11 +331,15 @@ void draw_window_title(ui::Canvas& canvas, const std::WindowInfo& window, const 
     const Rect inner = frame.inset(kBorder);
     const int innerRadius = kWindowCornerRadius - kBorder;
 
-    // The app's mark (its icon on a soft accent tile) and name.
+    // The bar in the chrome colour, a hairline under it.
+    const Rect bar = { inner.x, inner.y, inner.width, kTitleBarHeight - kBorder };
+    canvas.fill_top_rounded(bar, innerRadius, t.color("window/title-bar", t.window));
+    canvas.fill({ bar.x, bar.bottom() - 1, bar.width, 1 }, t.color("window/title-line", t.divider));
+
+    // The app's icon (in its app colour; grey when unfocused) and name.
     const int tint = focused ? 0 : 1;
     const int icon = title_icon_index(window.title);
     const Rect mark = { frame.x + kAppMarkX, frame.y + (kTitleBarHeight - kAppMarkSize) / 2, kAppMarkSize, kAppMarkSize };
-    canvas.fill_rounded(mark, kAppMarkRadius, t.appMark);
     if (controls && controls->apps[icon][tint].valid()) {
         canvas.image(controls->apps[icon][tint], ui::Point { mark.x + (kAppMarkSize - kTitleIconSize) / 2,
                                                              mark.y + (kAppMarkSize - kTitleIconSize) / 2 });
@@ -349,14 +351,18 @@ void draw_window_title(ui::Canvas& canvas, const std::WindowInfo& window, const 
 
     // Minimize, maximize (restore when maximized), close.
     for (int control = kControlClose; control <= kControlMinimize; ++control) {
-        const Rect button = window_control_rect(window, control);
+        // Its slot is the hit area; the button is 40x32 in it, 4 from the
+        // top and from the slot's left.
+        const Rect slot = window_control_rect(window, control);
+        const Rect button = { slot.x + 4, frame.y + (kTitleBarHeight - kControlButtonHeight) / 2, kControlButtonWidth,
+                              kControlButtonHeight };
         const bool hovered = gWindowHover.windowId == window.id && gWindowHover.control == control;
         int glyphTint = 0;
         if (hovered && control == kControlClose) {
-            fill_close_hover(canvas, button, inner, innerRadius, t.closeHover);
+            canvas.fill_rounded(button, kControlButtonRadius, t.closeHover);
             glyphTint = 2;
         } else if (hovered) {
-            canvas.fill(button, t.controlHover);
+            canvas.fill_rounded(button, kControlButtonRadius, t.controlHover);
             glyphTint = 1;
         }
         const int glyph = control == kControlMaximize && maximized ? kControlRestore : control;

@@ -1,6 +1,6 @@
 // Task Manager, /Apps/TaskManager (plans/layout.md). Ctrl+Shift+Esc opens it.
 {
-	"name": "Task Manager",
+	"name": "System monitor",
 	"description": {
 		"default": "See what runs and what it costs; end a task",
 		"fr-FR": "Voir ce qui tourne et ce que cela coûte ; arrêter une tâche",
@@ -9,6 +9,6 @@
 	"icon": "taskmgr.svg",
 	"keywords": ["processes", "performance", "cpu", "memory", "kill", "end task"],
 	"extra": {
-		"window": "Task Manager",
+		"window": "System monitor",
 	},
 }

@@ -45,6 +45,15 @@ bool write_file(const char* path, const char* text);
 // A line icon from /System/Assets/icons (or an absolute path: an app's) in
 // one colour, loaded once.
 const ui::Image* icon(const char* name, Color color, int size = 20);
+// The design's faces at its sizes (by em, as Figma sizes them).
+const ui::Font& semi13();      // Inter SemiBold 13
+const ui::Font& heading18();   // Inter SemiBold 18
+const ui::Font& mono11();      // JetBrains Mono 11
+const ui::Font& mono12();      // JetBrains Mono 12
+const ui::Font& heading48();   // Inter SemiBold 48 (Identify's number)
+const ui::Font& mono_clock();  // JetBrains Mono Medium 40 (Date & time's clock)
+// The account's key for a setting the desktop reads: "user.NAME.KEY".
+void user_setting_key(char* out, std::size_t size, const char* key);
 
 // ---- widgets ----------------------------------------------------------------------
 
@@ -84,6 +93,22 @@ public:
     Row& set_value_right(int x) { valueRight_ = x; return *this; }
     // A deep link or search landed here: tinted for a moment.
     Row& set_highlight(bool on) { highlight_ = on; invalidate(); return *this; }
+    // A choice among the card's rows: a radio at the left (0 off, 1 on);
+    // the row is clickable.
+    Row& set_radio(int state) { radio_ = state; invalidate(); return *this; }
+    // An app's icon tile (28, its own colour) instead of the line icon.
+    Row& set_tile(const char* iconName, Color glyph) { tile_ = iconName; tileColor_ = glyph; invalidate(); return *this; }
+    // A person's initials in a 36 px circle instead of the icon.
+    Row& set_avatar(const char* initials) { copy(avatar_, sizeof(avatar_), initials); invalidate(); return *this; }
+    // A status chip at the right ("Signed in").
+    Row& set_chip(const char* iconName, const char* text, Color fill, Color ink) {
+        chipIcon_ = iconName;
+        copy(chip_, sizeof(chip_), text);
+        chipFill_ = fill;
+        chipInk_ = ink;
+        invalidate();
+        return *this;
+    }
     const char* title() const { return title_; }
 
     ui::Callback<void()> on_click;
@@ -95,7 +120,7 @@ protected:
     void mouse_enter() override { invalidate(); }
     void mouse_leave() override { invalidate(); }
     void focus_changed(bool) override { invalidate(); }
-    bool focusable() const override { return link_; }
+    bool focusable() const override { return link_ || radio_ >= 0; }
     Rect focus_ring(int* radius) const override;
 
 private:
@@ -109,6 +134,14 @@ private:
     bool indent_ = false;
     bool highlight_ = false;
     int valueRight_ = 0;
+    int radio_ = -1;
+    const char* tile_ = nullptr;
+    Color tileColor_ = {};
+    char avatar_[4] = {};
+    const char* chipIcon_ = nullptr;
+    char chip_[32] = {};
+    Color chipFill_ = {};
+    Color chipInk_ = {};
 };
 
 // The top of a page: an icon tile, a headline, a detail line; buttons and
@@ -125,6 +158,17 @@ public:
     StatusCard& set_text_right(int x) { textRight_ = x; return *this; }
     // Tile and text at the top (controls go under the text).
     StatusCard& set_align_top(bool top) { alignTop_ = top; invalidate(); return *this; }
+    // A status chip after the headline ("Connected").
+    StatusCard& set_chip(const char* iconName, const char* text, Color fill, Color ink) {
+        chipIcon_ = iconName;
+        chipText_ = text;
+        chipFill_ = fill;
+        chipInk_ = ink;
+        invalidate();
+        return *this;
+    }
+    // The detail line in JetBrains Mono 11 (link speeds, addresses).
+    StatusCard& set_detail_mono(bool mono) { detailMono_ = mono; invalidate(); return *this; }
 
 protected:
     void paint(ui::Canvas& canvas) override;
@@ -139,7 +183,17 @@ private:
     int bar_ = -1;
     int textRight_ = 0;
     bool alignTop_ = false;
+    const char* chipIcon_ = nullptr;
+    const char* chipText_ = nullptr;
+    Color chipFill_ = {};
+    Color chipInk_ = {};
+    bool detailMono_ = false;
 };
+
+// A status chip (Figma "Status · …"): 22 tall, r4, a 14 px icon and Medium 12.
+// Returns its width.
+int chip_width(const char* iconName, const char* text);
+void draw_chip(ui::Canvas& canvas, int x, int y, const char* iconName, const char* text, Color fill, Color ink);
 
 // A picture to choose (Personalization › Background).
 class Thumb : public ui::Control {
@@ -228,6 +282,7 @@ struct SearchEntry {
     const char* page;
     const char* words;
     const char* icon;
+    const char* path;   // "Settings > Apps > Defaults" (the launcher's results)
 };
 const SearchEntry* search_entries(int* count);
 

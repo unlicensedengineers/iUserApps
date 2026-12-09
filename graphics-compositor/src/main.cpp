@@ -96,6 +96,7 @@ private:
     std::uint16_t pointerButtons = 0;
     DesktopBackground background = {};
     CursorImage cursorImage = {};
+    int loadedPointerPixels_ = kMaxCursorSize;
     TaskbarAssets taskbar = {};
     WindowControlAssets windowControls = {};
     std::WindowInfo windowSnapshot[kMaxWindows] = {};
@@ -239,6 +240,12 @@ private:
         }
 
         drainMessages(&fullSceneDirty, &windowDirty);
+        overlays_update(&fullSceneDirty);
+        if (gPointerPixels != loadedPointerPixels_) {
+            loadedPointerPixels_ = gPointerPixels;
+            cursorImage.loadFromFile(kDefaultCursorPath, gPointerPixels);
+            fullSceneDirty = true;
+        }
         const std::uint64_t networkKey = (gNetworkOnline ? 1u : 0u) | (gNetworkLinkUp ? 2u : 0u) |
                                          (gNetworkPresent ? 4u : 0u) | (static_cast<std::uint64_t>(gNetworkAddress) << 8);
         if (networkKey != shownNetworkKey) {
@@ -565,6 +572,21 @@ private:
                 return;
             }
         }
+        // The power dialog takes every key while it is up.
+        if (power_dialog_key(event)) {
+            *fullSceneDirty = true;
+            return;
+        }
+        // Renaming a desktop icon, or Escape on its menu.
+        if (desktop_key(event)) {
+            *fullSceneDirty = true;
+            return;
+        }
+        // Alt+Tab, and every key while the switcher is up.
+        if (switcher_key(event, windowSnapshot, windowSnapshotCount)) {
+            *fullSceneDirty = true;
+            return;
+        }
         {
             // "Allow X to see your screen?" takes every key while it is up;
             // the sharing popup takes Escape.
@@ -605,6 +627,10 @@ private:
                 *windowDirty = windowDirty->unite(soundDirty);
                 return;   // a volume key, whatever has the focus, or Escape on the tray popup
             }
+            if (notify_key(event, &soundDirty, layout)) {
+                *windowDirty = windowDirty->unite(soundDirty);
+                return;   // Escape on the notification centre
+            }
         }
         if (event.type == std::EventType::Key && event.key.action == std::KeyEventAction::Press) {
             handleKeyPress(event);
@@ -625,6 +651,24 @@ private:
             } else if (previousCursor.x != cursor.x || previousCursor.y != cursor.y) {
                 backend->presentCursorMove(*sceneBuffer, previousCursor, cursor, cursorImage);
             }
+            return;
+        }
+        // The window switcher: the pointer is its own while it is up.
+        if (switcher_open()) {
+            move_cursor(framebuffer, &cursor, event.pointer.x, event.pointer.y);
+            switcher_pointer(event, pointerButtons, static_cast<int>(fbInfo.width), static_cast<int>(fbInfo.height));
+            pointerButtons = event.pointer.buttons;
+            *fullSceneDirty = true;
+            return;
+        }
+        // The power dialog: the pointer is its own while it is up.
+        if (power_dialog_active()) {
+            const CursorState previousCursor = cursor;
+            move_cursor(framebuffer, &cursor, event.pointer.x, event.pointer.y);
+            power_dialog_pointer(event, pointerButtons);
+            pointerButtons = event.pointer.buttons;
+            *fullSceneDirty = true;
+            (void)previousCursor;
             return;
         }
         // Selecting a screenshot's area: the pointer is the selection's alone.

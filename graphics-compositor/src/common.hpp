@@ -29,46 +29,61 @@ constexpr std::uint32_t kCompositorBufferCount = 3;
 constexpr std::uint32_t kBackground = 0x00101820;
 constexpr std::uint32_t kBackgroundBottom = 0x001d2b3a;
 constexpr std::uint32_t kTitleText = 0x00f2f5f7;
-// Window frames (Aster, plans/aster.md): one rounded surface with a
-// hairline border, a 40 px title bar holding the app's mark (its icon on a
-// soft accent tile) and name, the 46x40 controls flush right, and a soft
-// shadow in the theme's shadow colour reaching kShadowMargin past it.
+// Window frames (Zandex, Figma "Screens · Shell"): one rounded surface with a
+// hairline border, a 40 px title bar in the chrome colour holding the app's
+// icon (in its app colour) and name, the 40x32 controls 8 apart at the
+// right, and a soft shadow in the theme's shadow colour reaching
+// kShadowMargin past it.
 constexpr int kBorder = 1;
 constexpr int kTitleBarHeight = 40;
-constexpr int kWindowCornerRadius = 16;
-constexpr int kControlWidth = 46;
+constexpr int kWindowCornerRadius = 12;
+constexpr int kControlWidth = 48;         // a control's slot: the 40 px button and the gap
+constexpr int kControlButtonWidth = 40;
+constexpr int kControlButtonHeight = 32;
+constexpr int kControlButtonRadius = 6;
 constexpr int kControlGlyphSize = 12;
-constexpr int kAppMarkSize = 24;
-constexpr int kAppMarkX = 12;
-constexpr int kAppMarkRadius = 6;
+constexpr int kAppMarkSize = 16;
+constexpr int kAppMarkX = 14;
+constexpr int kAppMarkRadius = 0;
 constexpr int kTitleIconSize = 16;
-constexpr int kTitleTextX = 46;
-constexpr int kShadowBlur = 36;
-constexpr int kShadowOffsetY = 14;
-constexpr int kShadowAlphaFocused = 46;     // of 255, at the frame's edge
-constexpr int kShadowAlphaUnfocused = 24;
+constexpr int kTitleTextX = 38;
+constexpr int kShadowBlur = 40;
+constexpr int kShadowOffsetY = 16;
+constexpr int kShadowAlphaFocused = 40;     // of 255, at the frame's edge
+constexpr int kShadowAlphaUnfocused = 20;
 constexpr int kShadowMargin = kShadowBlur + kShadowOffsetY;
-constexpr int kTitleIconCount = 11;   // terminal, folder, image, cube, globe, notepad, activity, settings, download (the installer), store, app
+constexpr int kTitleIconCount = 17;   // terminal, folder, image, cube, globe, notepad, activity, settings, download (the installer), store, music, calendar, calculator, clock, mail, weather, app
 
-// The taskbar: one floating bar kTaskbarMargin from the screen's sides and
-// bottom. Start button on the left, app tiles centred (the pinned apps, then
-// a tile per window of any other app), the tray and clock on the right.
-// Windows stay kWorkAreaGap above it.
-constexpr int kTaskbarHeight = 52;
-constexpr int kTaskbarMargin = 12;
-constexpr int kTaskbarRadius = 14;
+// The taskbar: one bar along the bottom edge, in the chrome colour with a
+// hairline on top. The launcher button and a search field on the left, app
+// tiles centred (the pinned apps, then a tile per window of any other app),
+// the tray and clock on the right. Windows stay kWorkAreaGap above it.
+constexpr int kTaskbarHeight = 48;
+constexpr int kTaskbarMargin = 0;
+constexpr int kTaskbarRadius = 0;
 constexpr int kWorkAreaGap = 12;
-constexpr int kStartSize = 36;
-constexpr int kStartRadius = 10;
-constexpr int kTileSize = 44;
+constexpr int kStartSize = 36;          // the launcher button's height
+constexpr int kStartWidth = 40;
+constexpr int kStartRadius = 8;
+constexpr int kSearchWidth = 220;       // the search field beside it (opens the launcher)
+constexpr int kSearchHeight = 32;
+constexpr int kTileSize = 40;           // an app tile's width
+constexpr int kTileHeight = 36;
 constexpr int kTileGap = 4;
-constexpr int kTileRadius = 10;
-constexpr int kTileIconSize = 22;
-constexpr int kTrayIconSize = 20;
-constexpr int kTrayButtonSize = 36;
+constexpr int kTileRadius = 8;
+constexpr int kTileIconSize = 20;
+constexpr int kTrayIconSize = 16;
+constexpr int kTrayButtonSize = 32;
+constexpr int kClockWidth = 80;
 constexpr int kStartMarkSize = 20;
 constexpr int kTooltipHeight = 26;
-constexpr int kPinnedCount = 5;
+// The taskbar's pinned apps, in the design's order (Figma 02 Desktop):
+// Files, Terminal, Browser, Store, Music, Settings. A slot whose app is not
+// installed is left out.
+enum PinnedSlotId { SlotFiles, SlotTerminal, SlotBrowser, SlotStore, SlotMusic, SlotSettings };
+constexpr int kPinnedCount = 6;
+// Quick settings' tiles, in the design's order.
+enum QuickTile { TileNetwork, TileBluetooth, TileDnd, TileNightLight, TileAirplane, TileBatterySaver, kQuickTiles };
 constexpr int kMaxTiles = 16;
 constexpr int kBarBlurRadius = 10;
 constexpr char kNotchBoldFontPath[] = INSTANTOS_FONTS_DIR "StackSansNotch-Bold.ttf";
@@ -76,10 +91,15 @@ constexpr int kResizeGripSize = 14;
 constexpr std::uint64_t kMaxWindows = 64;
 constexpr std::uint64_t kMaxSurfaceCache = 64;
 constexpr char kBackgroundDirectory[] = INSTANTOS_BACKGROUNDS_DIR;
-constexpr char kDefaultBackground[] = INSTANTOS_BACKGROUNDS_DIR "/instantos_2.png";
+constexpr char kDefaultBackground[] = INSTANTOS_BACKGROUNDS_DIR "/zandex-orbit-light.png";
 constexpr char kDefaultCursorPath[] = INSTANTOS_CURSORS_DIR "default.png";
 constexpr char kIconDirectory[] = INSTANTOS_ICONS_DIR;
 constexpr int kMaxCursorSize = 24;
+// Settings › Accessibility › Pointer size (pointer.size: 0 small, 1 medium,
+// 2 large) as pixels; the compositor loads the pointer again when it changes.
+extern int gPointerPixels;
+// Accessibility › Flash the screen for alerts: until when (ms) the flash shows.
+extern std::uint64_t gFlashUntil;
 
 struct CursorState {
     int x;
@@ -99,13 +119,16 @@ struct TaskbarTile {
 struct TaskbarLayout {
     Rect bar;
     Rect start;
-    Rect network; // the tray's buttons; either opens the tray popup
-    Rect sound;
+    Rect search;  // the search field: opens the launcher, as the start button does
+    Rect network; // the tray's status button (network, volume, battery); it
+    Rect sound;   // opens the tray popup (both name the one button)
+    Rect clock;   // the time over the date
+    Rect bell;    // notifications
     int tileCount;
     TaskbarTile tiles[kMaxTiles];
 };
 
-enum class TaskbarHitKind { None, Bar, Start, Tile, Sound };
+enum class TaskbarHitKind { None, Bar, Start, Tile, Sound, Clock, Bell };
 
 struct TaskbarHit {
     TaskbarHitKind kind;
@@ -143,7 +166,7 @@ struct CursorImage {
     int hotspotX = 0;
     int hotspotY = 0;
 
-    bool loadFromFile(const char* path);
+    bool loadFromFile(const char* path, int maxSize = kMaxCursorSize);
     bool ready() const { return image.valid(); }
 };
 
@@ -169,19 +192,44 @@ struct IconPair {
     bool load(const char* name, int size);
 };
 
+// An app icon's colour (the theme's app/* tokens), by title_icon_index().
+ui::Color app_icon_color(int icon);
+// JetBrains Mono at 11 px em: the taskbar date and other small figures.
+const ui::Font& mono_small();
+// JetBrains Mono Medium at 13 px em: the taskbar clock.
+const ui::Font& mono_medium();
+// JetBrains Mono at 12 px em: figures in lists (Recent's times, sizes).
+const ui::Font& mono12();
+// Inter SemiBold at 13 px em: names in lists and footers.
+const ui::Font& semi13_font();
+// A Figma drop shadow (blur, y offset, alpha of colour) around `rect`.
+void draw_drop_shadow(ui::Canvas& canvas, const Rect& rect, int radius, int blur, int dy, ui::Color color, float alpha);
+// An account's initials ("Maya Chen": MC), for its avatar.
+void account_initials(const struct ac_account* account, char* out);
+
 struct TaskbarAssets {
     // The app icons at tile size, picked by title, and the pinned apps' own
     // (their bundles'; apps[slot] stands in when one has none).
     IconPair apps[kTitleIconCount];
     IconPair pinned[kPinnedCount];
     bool pinnedValid[kPinnedCount];
-    ui::Image startMark;          // the InstantOS mark on the start button
+    ui::Image startMark;          // the Zandex mark on the start button
+    ui::Image startMarkOpen;      // ... while the launcher is open
+    ui::Image search;             // the search field's magnifier
     // The tray's buttons.
     IconPair network;
     IconPair networkOff;
     IconPair volumeOff;
     IconPair volumeLow;
     IconPair volumeHigh;
+    IconPair battery;
+    ui::Image bell;               // notifications, 16 px
+    ui::Image bellOn;             // the bell while the centre is open
+    // Quick settings: the tiles' 18 px icons on (on the accent) and off, the
+    // split tiles' chevron, the sliders' and footer's 16 px icons.
+    ui::Image qsOn[kQuickTiles];
+    ui::Image qsOff[kQuickTiles];
+    ui::Image qsChevronOn, qsChevron, qsSun, qsVolume[3], qsBattery, qsEdit, qsSettings, qsPower;
     // The tray popup at 16 px: the mute button [0 muted, 1 low, 2 high],
     // the outputs' kinds, the picker's and rows' chevrons, the chosen
     // output's check, the network row's icon.
@@ -201,6 +249,12 @@ struct TaskbarAssets {
 
 // The taskbar tile under the pointer (-1: none); it shows a tooltip.
 extern int gTaskbarHover;
+// The tray button under the pointer (it fills while hovered).
+enum class TrayHover { None, Status, Clock, Bell };
+extern TrayHover gTrayHover;
+// Whether the computer has a battery (the tray and the sign-in pill show
+// it then). There is no battery driver yet: false.
+bool battery_present();
 
 // The window control under the pointer (drawn highlighted).
 struct WindowHover {
@@ -285,6 +339,14 @@ bool launch_browser();
 const char* taskbar_slot_label(int slot);
 const char* taskbar_slot_window_title(int slot);
 const char* taskbar_slot_icon(int slot);
+// The slot's icon in the title-bar set (terminal, folder, ...; kTitleIconCount).
+int taskbar_slot_icon_index(int slot);
+// Whether the slot's app is installed (else its tile is left out).
+bool taskbar_slot_present(int slot);
+// Starts an app by its bundle's name (Wallpapers, Cube ...).
+bool launch_app_bundle(const char* name);
+// The same with up to two arguments (a file to open ...).
+bool launch_app_bundle_with(const char* name, const char* first, const char* second);
 bool title_is_slot(const char* title, int slot);
 // Whether the interface has an address (kept by a thread following
 // NetGetConfig); the taskbar shows the "no internet" icon only when not.
@@ -398,22 +460,84 @@ void user_key(char* out, std::size_t size, const char* key);
 // Starts a program as the signed-in account (argv[0] is the program).
 bool spawn_in_session(const char* program, const char* const* argv);
 
-// Whether the sound popup is open.
+// Whether Quick settings (the tray's status button's panel) is open.
 extern bool gSoundPopup;
+// Quick settings (Figma "05 Quick settings"): six tiles in two columns,
+// the brightness and volume sliders, the media card while something plays,
+// the footer.
 struct SoundPopupLayout {
     Rect card;
-    Rect title;
-    Rect picker;    // the output picker, grown around its list while open
-    int rows;       // the list's rows (Auto, then each device) while open
-    Rect mute;      // the mute button
-    Rect track;     // the slider's track
-    Rect slider;    // where a press moves the slider
-    Rect percent;
-    Rect network;   // the network row (opens Settings)
+    Rect tiles[kQuickTiles];
+    Rect tileMore[kQuickTiles];   // the split tiles' chevron strip (empty for the others)
+    Rect brightButton, brightTrack, brightSlider, brightValue;
+    Rect muteButton, track, slider, percent, volumeMore;
+    Rect media;                   // empty while nothing plays
+    Rect footer, edit, settings, power;
 };
-// The picker's row `i` (0 = Auto) and its "More sound settings" line.
-Rect sound_picker_row(const SoundPopupLayout& popup, int i);
-Rect sound_picker_more(const SoundPopupLayout& popup);
+// Night light and brightness (Quick settings), applied to the scene as it is
+// drawn (apply_display_filter).
+extern bool gNightLight;
+extern int gBrightness;           // percent, 30..100
+void apply_display_filter(ui::Canvas& canvas);
+void load_display_settings();
+// The power dialog (Figma "10 Power dialog"): lock, sign out, sleep,
+// restart, shut down over the dimmed desktop.
+void power_dialog_open();
+// Virtual desktops (desktops.cpp): Super+Left/Right, the switcher's tabs.
+int desktop_count();
+int desktop_current();
+int desktop_of(std::uint64_t windowId);
+void desktops_track(const std::WindowInfo* windows, std::uint64_t count);
+void desktop_switch(int target);
+void desktop_add();
+bool desktops_key(const std::Event& event);
+// Tells the launcher Super was used in a shortcut (no tap opens it).
+void start_super_used();
+bool switcher_pointer(const std::Event& event, std::uint16_t previousButtons, int screenW, int screenH);
+// Snap layouts (snap.cpp; Figma 08): the card under a maximize button.
+bool snap_open();
+void snap_hover(const std::WindowInfo* windows, std::uint64_t count, int x, int y, int hoverWindowControl,
+                std::uint64_t hoverWindow, Rect* dirty);
+bool snap_press(const std::WindowInfo* windows, std::uint64_t count, int x, int y, int screenW, int barY, Rect* dirty);
+void draw_snap(ui::Canvas& canvas);
+// The window switcher (switcher.cpp; Figma 07): Alt+Tab.
+bool switcher_open();
+bool switcher_key(const std::Event& event, const std::WindowInfo* windows, std::uint64_t count);
+void draw_switcher(ui::Canvas& canvas, const std::WindowInfo* windows, std::uint64_t count, struct SurfaceCacheEntry* cache,
+                   const struct TaskbarAssets* assets);
+// The notification centre and calendar (notify.cpp; Figma 06): the clock or
+// the bell opens it.
+bool notify_center_open();
+long notify_unread();   // the bell's badge
+Rect notify_center_rect(const TaskbarLayout& layout);
+bool notify_key(const std::Event& event, Rect* dirty, const TaskbarLayout& layout);
+bool notify_pointer(const std::Event& event, const TaskbarLayout& layout, std::uint16_t previousButtons, Rect* dirty);
+void draw_notify_center(ui::Canvas& canvas, const TaskbarLayout& layout);
+bool power_dialog_active();
+bool power_dialog_key(const std::Event& event);
+bool power_dialog_pointer(const std::Event& event, std::uint16_t previousButtons);
+Rect power_dialog_rect(std::uint32_t width, std::uint32_t height);
+void draw_power_dialog(ui::Canvas& canvas, std::uint32_t width, std::uint32_t height);
+// Inter SemiBold at 18 px em: dialog titles.
+const ui::Font& semi18_font();
+// A line icon of /System/Assets/icons, `size` px, tinted.
+bool load_line_icon(ui::Image* image, const char* name, int size, ui::Color color);
+// The same, loaded once (a small cache by name, size and colour).
+const ui::Image& named_line_icon(const char* name, int size, ui::Color color);
+// Overlays (overlay.cpp; Figma 11): the volume pill, notification banners.
+void volume_overlay_show();
+bool overlays_ticking();
+void overlays_update(bool* dirty);
+bool overlays_press(int x, int y, int screenW);
+void draw_overlays(ui::Canvas& canvas, int barY);
+// The desktop's icons and context menus (desktop.cpp; Figma 09).
+bool desktop_menu_open();
+void desktop_icons_changed();
+bool desktop_key(const std::Event& event);
+bool desktop_pointer(const std::Event& event, std::uint16_t previousButtons, bool onDesktop, int screenW, int barY,
+                     Rect* dirty);
+void draw_desktop_icons(ui::Canvas& canvas, int barY);
+void draw_desktop_menus(ui::Canvas& canvas);
 SoundPopupLayout sound_popup_layout(const TaskbarLayout& layout);
 // The popup's part of a pointer event: the icon (opens/closes it), the
 // wheel over the icon or popup, presses and drags in it, a press outside
