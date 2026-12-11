@@ -526,6 +526,100 @@ int Sysdeps<Read>::operator()(int fd, void* buffer, unsigned long size, long* re
     return 0;
 }
 
+// readv is one read (libevent reads sockets and pipes with it: tmux's client
+// and server talk so): into the first buffer when there is one, else through a
+// bounce buffer scattered afterwards, so a pipe never sees a second read that
+// could block once the first filled its buffer.
+int Sysdeps<Readv>::operator()(int fd, const struct iovec* iovs, int iovc, ssize_t* bytes_read) {
+    if (iovc < 0) return EINVAL;
+    size_t total = 0;
+    int used = 0;
+    for (int i = 0; i < iovc; ++i) {
+        if (iovs[i].iov_len) { total += iovs[i].iov_len; ++used; }
+    }
+    if (used <= 1) {
+        for (int i = 0; i < iovc; ++i) {
+            if (iovs[i].iov_len) return Sysdeps<Read>{}(fd, iovs[i].iov_base, iovs[i].iov_len, bytes_read);
+        }
+        *bytes_read = 0;
+        return 0;
+    }
+    if (total > (1u << 20)) total = 1u << 20;   // one read takes what fits
+    char* bounce = static_cast<char*>(getAllocator().allocate(total));
+    if (!bounce) return ENOMEM;
+    long got = 0;
+    int e = Sysdeps<Read>{}(fd, bounce, total, &got);
+    if (!e) {
+        size_t off = 0;
+        for (int i = 0; i < iovc && off < static_cast<size_t>(got); ++i) {
+            size_t n = iovs[i].iov_len;
+            if (n > static_cast<size_t>(got) - off) n = static_cast<size_t>(got) - off;
+            memcpy(iovs[i].iov_base, bounce + off, n);
+            off += n;
+        }
+        *bytes_read = got;
+    }
+    getAllocator().free(bounce);
+    return e;
+}
+
+// writev is one write of the buffers gathered (a single buffer as it is), so
+// what it writes stays together on a pipe or socket. Without it mlibc did the
+// same and printed "falling back to signal-unsafe writev" each time.
+int Sysdeps<Writev>::operator()(int fd, const struct iovec* iovs, int iovc, ssize_t* bytes_written) {
+    if (iovc < 0) return EINVAL;
+    size_t total = 0;
+    int used = 0;
+    for (int i = 0; i < iovc; ++i) {
+        if (iovs[i].iov_len) { total += iovs[i].iov_len; ++used; }
+    }
+    if (used <= 1) {
+        for (int i = 0; i < iovc; ++i) {
+            if (iovs[i].iov_len) return Sysdeps<Write>{}(fd, iovs[i].iov_base, iovs[i].iov_len, bytes_written);
+        }
+        return Sysdeps<Write>{}(fd, "", 0, bytes_written);
+    }
+    if (total > (1u << 20)) total = 1u << 20;   // a write may be short anyway
+    char* bounce = static_cast<char*>(getAllocator().allocate(total));
+    if (!bounce) return ENOMEM;
+    size_t off = 0;
+    for (int i = 0; i < iovc && off < total; ++i) {
+        size_t n = iovs[i].iov_len;
+        if (n > total - off) n = total - off;
+        memcpy(bounce + off, iovs[i].iov_base, n);
+        off += n;
+    }
+    int e = Sysdeps<Write>{}(fd, bounce, total, bytes_written);
+    getAllocator().free(bounce);
+    return e;
+}
+
+// tcflow: nothing to stop or restart (no output queue, no XON/XOFF to send);
+// answer for terminals, ENOTTY otherwise, as tcflush does. Rust's terminal
+// crates call it, and without it mlibc aborted the program.
+int Sysdeps<Tcflow>::operator()(int fd, int) {
+    long handle = handle_for_fd(fd);
+    if (handle < 0) return EBADF;
+    struct instantos_winsize ws;
+    if (sc_error(__do_syscall3(INSTANTOS_SYS_IOCTL, handle, TIOCGWINSZ, reinterpret_cast<long>(&ws)))) {
+        return ENOTTY;
+    }
+    return 0;
+}
+
+// tcflush: the kernel's terminals keep no output queue, and input that is
+// thrown away would only be the line the program is about to read anyway;
+// answer for terminals, ENOTTY otherwise (as Linux).
+int Sysdeps<Tcflush>::operator()(int fd, int) {
+    long handle = handle_for_fd(fd);
+    if (handle < 0) return EBADF;
+    struct instantos_winsize ws;
+    if (sc_error(__do_syscall3(INSTANTOS_SYS_IOCTL, handle, TIOCGWINSZ, reinterpret_cast<long>(&ws)))) {
+        return ENOTTY;
+    }
+    return 0;
+}
+
 int Sysdeps<Open>::operator()(const char* path, int flags, unsigned int mode, int* fd) {
     long ret = __do_syscall3(INSTANTOS_SYS_OPEN, reinterpret_cast<long>(path), flags, mode);
     if (int e = sc_error(ret); e) return e;
@@ -1252,6 +1346,21 @@ int Sysdeps<ClockGet>::operator()(int clock, time_t* secs, long* nanos) {
     constexpr int kClockMonotonic = 1;
     constexpr int kClockMonotonicRaw = 4;
     constexpr int kClockBoottime = 7;
+    // CPU-time clocks: the caller's process (2) or thread (3), or Linux's
+    // encoding from clock_getcpuclockid/pthread_getcpuclockid (negative: the
+    // id inverted above the low three bits; bit 2 a thread).
+    if (clock == 2 || clock == 3 || clock < 0) {
+        long tid = 0, which = clock == 2 ? 1 : 0;
+        if (clock < 0) {
+            tid = static_cast<long>(~(static_cast<unsigned int>(clock) >> 3) & 0x1fffffff);
+            which = (clock & 4) ? 0 : 1;
+        }
+        long ns = __do_syscall3(INSTANTOS_SYS_SYSSTATS, 2, tid, which);
+        if (int e = sc_error(ns); e) return e;
+        *secs = ns / 1000000000L;
+        *nanos = ns % 1000000000L;
+        return 0;
+    }
     const bool monotonic = clock == kClockMonotonic || clock == kClockMonotonicRaw || clock == kClockBoottime;
     if (long fromPage = 0; time_from_page(!monotonic, &fromPage)) {
         *secs = fromPage / 1000000000L;
@@ -2399,36 +2508,25 @@ int Sysdeps<Fdatasync>::operator()(int fd) {
     return sc_error(__do_syscall1(INSTANTOS_SYS_FSYNC, handle));
 }
 
+// pread/pwrite: the kernel's PRead/PWrite (195/196) leave the handle's offset
+// alone, so threads sharing a descriptor do not race (seek, read, seek back
+// mixed up the JDK's class loading).
 int Sysdeps<Pread>::operator()(int fd, void* buf, size_t n, off_t off, ssize_t* bytes_read) {
-    // No positioned-read syscall: save the current offset, seek+read, restore.
-    // Single-threaded-safe (an fd is not shared concurrently within a process).
-    constexpr long kSeekSet = 0, kSeekCur = 1;
     long handle = handle_for_fd(fd);
     if (handle < 0) return EBADF;
-    long saved = __do_syscall3(INSTANTOS_SYS_SEEK, handle, 0, kSeekCur);
-    if (int e = sc_error(saved); e) return e;
-    if (int e = sc_error(__do_syscall3(INSTANTOS_SYS_SEEK, handle, static_cast<long>(off), kSeekSet)); e)
-        return e;
-    long r = __do_syscall3(INSTANTOS_SYS_READ, handle, reinterpret_cast<long>(buf), static_cast<long>(n));
-    int rerr = sc_error(r);
-    __do_syscall3(INSTANTOS_SYS_SEEK, handle, saved, kSeekSet);   // restore offset
-    if (rerr) return rerr;
+    long r = __do_syscall4(INSTANTOS_SYS_PREAD, handle, reinterpret_cast<long>(buf), static_cast<long>(n),
+                           static_cast<long>(off));
+    if (int e = sc_error(r); e) return e;
     *bytes_read = r;
     return 0;
 }
 
 int Sysdeps<Pwrite>::operator()(int fd, const void* buf, size_t n, off_t off, ssize_t* bytes_written) {
-    constexpr long kSeekSet = 0, kSeekCur = 1;
     long handle = handle_for_fd(fd);
     if (handle < 0) return EBADF;
-    long saved = __do_syscall3(INSTANTOS_SYS_SEEK, handle, 0, kSeekCur);
-    if (int e = sc_error(saved); e) return e;
-    if (int e = sc_error(__do_syscall3(INSTANTOS_SYS_SEEK, handle, static_cast<long>(off), kSeekSet)); e)
-        return e;
-    long w = __do_syscall3(INSTANTOS_SYS_WRITE, handle, reinterpret_cast<long>(buf), static_cast<long>(n));
-    int werr = sc_error(w);
-    __do_syscall3(INSTANTOS_SYS_SEEK, handle, saved, kSeekSet);
-    if (werr) return werr;
+    long w = __do_syscall4(INSTANTOS_SYS_PWRITE, handle, reinterpret_cast<long>(buf), static_cast<long>(n),
+                           static_cast<long>(off));
+    if (int e = sc_error(w); e) return e;
     *bytes_written = w;
     return 0;
 }
@@ -2484,6 +2582,30 @@ int Sysdeps<Ttyname>::operator()(int fd, char* buf, size_t size) {
                            static_cast<long>(size));
     if (sc_error(n)) return ENOTTY;
     return 0;
+}
+
+// ptsname/unlockpt (openpty, forkpty: tmux, script): the kernel answers
+// Linux's TIOCGPTN and TIOCSPTLCK on a PTY master. Without them openpty failed
+// with ENOSYS.
+int Sysdeps<Ptsname>::operator()(int fd, char* buffer, size_t length) {
+    unsigned int index = 0;
+    int result = 0;
+    if (int e = sysdep<Ioctl>(fd, 0x80045430 /* TIOCGPTN */, &index, &result); e) return e;
+    char digits[12];
+    int n = 0;
+    do { digits[n++] = static_cast<char>('0' + index % 10); index /= 10; } while (index);
+    static constexpr char prefix[] = "/dev/pts/";
+    if (sizeof(prefix) - 1 + n + 1 > length) return ERANGE;
+    size_t at = 0;
+    for (size_t i = 0; i < sizeof(prefix) - 1; ++i) buffer[at++] = prefix[i];
+    while (n) buffer[at++] = digits[--n];
+    buffer[at] = 0;
+    return 0;
+}
+
+int Sysdeps<Unlockpt>::operator()(int fd) {
+    int unlock = 0, result = 0;
+    return sysdep<Ioctl>(fd, 0x40045431 /* TIOCSPTLCK */, &unlock, &result);
 }
 
 // --- Sockets -------------------------------------------------------------

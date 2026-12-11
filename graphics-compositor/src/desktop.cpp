@@ -10,6 +10,11 @@
 // something to share with.
 #include "common.hpp"
 
+// std::Stat is the kernel's; mlibc's <sys/stat.h> makes st_mtime a macro.
+#ifdef st_mtime
+#undef st_mtime
+#endif
+
 namespace {
 
 constexpr int kMaxItems = 48;

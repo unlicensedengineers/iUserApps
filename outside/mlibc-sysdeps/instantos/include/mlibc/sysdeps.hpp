@@ -152,7 +152,13 @@ struct InstantosSysdepTags :
 	Sigpending,
 	Sigtimedwait,
 	GetRusage,
-	Ttyname
+	Ttyname,
+	Ptsname,
+	Unlockpt,
+	Readv,
+	Writev,
+	Tcflow,
+	Tcflush
 {};
 
 template<typename Tag>

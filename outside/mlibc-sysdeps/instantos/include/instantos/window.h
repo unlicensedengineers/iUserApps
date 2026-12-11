@@ -161,10 +161,22 @@ enum {
     INSTANTOS_CONTROL_POPUP_SHOW = 11,
     INSTANTOS_CONTROL_POPUP_HIDE = 12,
     INSTANTOS_CONTROL_REQUEST_MINIMIZE = 13,
+    /* Relative mouse for games: while the window has the focus the pointer is
+     * hidden and every motion comes as delta_x/delta_y (x, y stay put). */
+    INSTANTOS_CONTROL_REQUEST_POINTER_LOCK = 14,
+    INSTANTOS_CONTROL_RELEASE_POINTER_LOCK = 15,
+    /* The pointer to a point of the focused window's content (a Move event
+     * follows): instantos_window_warp_pointer. */
+    INSTANTOS_CONTROL_WARP_POINTER = 16,
 };
 
 static inline long instantos_window_control(uint64_t window, long action) {
     return instantos_syscall(INSTANTOS_WSYS_WINDOW_CONTROL, (long)window, action, 0, 0, 0);
+}
+
+static inline long instantos_window_warp_pointer(uint64_t window, int32_t x, int32_t y) {
+    const long xy = (long)(uint32_t)x | ((long)(uint32_t)y << 32);
+    return instantos_syscall(INSTANTOS_WSYS_WINDOW_CONTROL, (long)window, INSTANTOS_CONTROL_WARP_POINTER, xy, 0, 0);
 }
 
 static inline long instantos_popup_place(uint64_t window, int32_t x, int32_t y, int32_t width, int32_t height) {

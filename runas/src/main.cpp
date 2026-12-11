@@ -47,12 +47,19 @@ int main(int argc, char** argv) {
         err("cannot become ", argv[1]);
         return 1;
     }
-    static char home[160], user[64], logname[64], shell[64], path[160], lang[64], term[64];
+    static char home[160], user[64], logname[64], shell[64], path[288], lang[64], term[64];
     make(home, sizeof(home), "HOME", account.home);
     make(user, sizeof(user), "USER", account.name);
     make(logname, sizeof(logname), "LOGNAME", account.name);
     make(shell, sizeof(shell), "SHELL", "/bin/bash");
-    make(path, sizeof(path), "PATH", "/usr/local/bin:/usr/local/sbin:/usr/bin:/usr/sbin:/bin:/sbin");
+    // ~/.local/bin first: the Store installs an account's own programs there.
+    static char dirs[224];
+    std::size_t d = 0;
+    for (const char* c = account.home; *c && d + 80 < sizeof(dirs); ++c) dirs[d++] = *c;
+    for (const char* c = "/.local/bin:/usr/local/bin:/usr/local/sbin:/usr/bin:/usr/sbin:/bin:/sbin";
+         *c && d + 1 < sizeof(dirs); ++c) dirs[d++] = *c;
+    dirs[d] = '\0';
+    make(path, sizeof(path), "PATH", dirs);
     const char* env[8] = { home, user, logname, shell, path, nullptr, nullptr, nullptr };
     int n = 5;
     const char* l = getenv("LANG");

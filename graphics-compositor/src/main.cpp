@@ -94,6 +94,12 @@ private:
     CursorState cursor = {};
     DragState drag = {};
     std::uint16_t pointerButtons = 0;
+    // Pointer lock (games): the focused window that asked for it gets every
+    // pointer event, the motion in deltaX/deltaY, and the pointer is hidden
+    // (parked off the screen) until it lets go, loses the focus or something
+    // of ours opens; then the pointer comes back where it was.
+    std::uint64_t lockedWindow = 0;
+    CursorState lockedCursorHome = {};
     DesktopBackground background = {};
     CursorImage cursorImage = {};
     int loadedPointerPixels_ = kMaxCursorSize;
@@ -311,6 +317,9 @@ private:
             surfaceDirty = true;
         }
         if (updateWindowSnapshot()) {
+            fullSceneDirty = true;
+        }
+        if (updatePointerLock()) {
             fullSceneDirty = true;
         }
         // A program commits a surface before it attaches it: one the list
@@ -637,7 +646,72 @@ private:
         }
     }
 
+    // The window that has the pointer locked now, or 0.
+    std::uint64_t pointerLockTarget() const {
+        if (greeter_active() || switcher_open() || power_dialog_active() || screenshot_selecting() ||
+            capture_prompt_open() || clipboard_popup_open() || start_menu_open() || drag.moving || drag.resizing) {
+            return 0;
+        }
+        for (std::uint64_t i = 0; i < windowSnapshotCount; ++i) {
+            const std::WindowInfo& w = windowSnapshot[i];
+            if ((w.state & std::WindowStateFocused) != 0 && (w.state & std::WindowStateWantsPointerLock) != 0 &&
+                is_window_visible(w)) {
+                return w.id;
+            }
+        }
+        return 0;
+    }
+
+    // Takes or gives back the pointer; true when the scene must be drawn
+    // again (the pointer hidden or shown).
+    bool updatePointerLock() {
+        const std::uint64_t target = pointerLockTarget();
+        if (target == lockedWindow) {
+            return false;
+        }
+        if (lockedWindow == 0) {
+            lockedCursorHome = cursor;
+            cursor.x = -100000;   // drawn nowhere (cursor_rect clips it away)
+            cursor.y = -100000;
+            // One write, so other programs' output never lands inside the line.
+            char line[80] = "[graphics.compositor] pointer locked to window id=";
+            std::size_t at = std::strlen(line);
+            char digits[24];
+            int n = 0;
+            std::uint64_t v = target;
+            do { digits[n++] = static_cast<char>('0' + v % 10); v /= 10; } while (v && n < 20);
+            while (n) line[at++] = digits[--n];
+            line[at++] = '\n';
+            line[at] = 0;
+            write_str(line);
+        } else if (target == 0) {
+            cursor = lockedCursorHome;
+            // The kernel's pointer moved on unseen: put it back where it shows.
+            std::compositor_control_window(lockedWindow, std::WindowControlAction::WarpPointer, cursor.x, cursor.y);
+            write_str("[graphics.compositor] pointer unlocked\n");
+        }
+        lockedWindow = target;
+        return true;
+    }
+
     void handlePointerEventMessage(const std::Event& event, bool* fullSceneDirty, Rect* windowDirty) {
+        // A locked pointer: everything goes to the window, nothing moves.
+        if (updatePointerLock()) {
+            *fullSceneDirty = true;
+        }
+        if (lockedWindow != 0) {
+            for (std::uint64_t i = 0; i < windowSnapshotCount; ++i) {
+                if (windowSnapshot[i].id == lockedWindow) {
+                    std::Event local = event;
+                    local.pointer.x = windowSnapshot[i].width / 2;
+                    local.pointer.y = windowSnapshot[i].height / 2;
+                    std::window_post_event(lockedWindow, &local);
+                    break;
+                }
+            }
+            pointerButtons = event.pointer.buttons;
+            return;
+        }
         // The sign-in and lock screens: the pointer is theirs.
         if (greeter_active()) {
             const CursorState previousCursor = cursor;

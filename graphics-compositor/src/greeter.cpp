@@ -214,8 +214,17 @@ struct OwnerCache {
 };
 OwnerCache gOwners[256];
 int gOwnerCount = 0;
+std::uint64_t gOwnersAt = 0;   // when the list was last read (ms)
 
+// At most twice a second: the list walks every process (their resident
+// memory too, under the kernel's lock), and a window made by a thread (a
+// game's render thread) has a pid no list holds, so every look-up of it
+// read the list again, several times a frame: 20% of a CPU, and Minecraft
+// waiting on the lock.
 void refresh_owners() {
+    const std::uint64_t now = std::gettime();
+    if (gOwnersAt != 0 && now - gOwnersAt < 500) return;
+    gOwnersAt = now;
     static std::ProcStatsEntry entries[256];
     std::uint64_t total = 0;
     const std::uint64_t n = std::proc_stats(entries, 256, &total);

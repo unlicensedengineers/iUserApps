@@ -384,9 +384,21 @@ const char* kShellCandidates[] = {
 // terminal is: an xterm with 256 and direct colours.
 const char* const* shell_environment() {
     static char vars[5][192];
+    static char path[288];
     static const char* env[12];
     int n = 0;
-    env[n++] = "PATH=/usr/local/bin:/usr/local/sbin:/usr/bin:/usr/sbin:/bin:/sbin";
+    // ~/.local/bin first: the Store installs an account's own programs there.
+    const char* system_path = "/usr/local/bin:/usr/local/sbin:/usr/bin:/usr/sbin:/bin:/sbin";
+    const char* home = getenv("HOME");
+    std::size_t p = 0;
+    for (const char* c = "PATH="; *c; ++c) path[p++] = *c;
+    if (home && home[0] == '/') {
+        for (const char* c = home; *c && p + 80 < sizeof(path); ++c) path[p++] = *c;
+        for (const char* c = "/.local/bin:"; *c; ++c) path[p++] = *c;
+    }
+    for (const char* c = system_path; *c && p + 1 < sizeof(path); ++c) path[p++] = *c;
+    path[p] = 0;
+    env[n++] = path;
     env[n++] = "TERM=xterm-256color";
     env[n++] = "COLORTERM=truecolor";
     // The design's prompt: user@host: in green, the folder in blue, then $;
