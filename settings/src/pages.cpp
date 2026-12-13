@@ -12,6 +12,7 @@
 #include <instantos/clipboard.h>
 #include <instantos/paths.h>
 #include <instantos/settings.h>
+#include <zandex/process.h>
 #include <service_protocol.hpp>
 #include <stdlib.h>
 #include <ui/app.hpp>
@@ -3225,7 +3226,7 @@ void SettingsApp::check_sync() {
         }
         rebuild();
     } else if (std::gettime() - syncStarted_ > 20000) {
-        std::kill(syncPid_, 9);
+        zdex_process_end(static_cast<std::uint32_t>(syncPid_));
         std::wait(syncPid_, &status, 0);
         syncPid_ = 0;
         copy(syncStatus_, sizeof(syncStatus_), "The time server didn't answer");

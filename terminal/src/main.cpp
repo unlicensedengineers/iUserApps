@@ -20,6 +20,8 @@
 #include <fcntl.h>
 #include <instantos/paths.h>
 #include <syscall.hpp>
+#include <zandex/process.h>
+#include <zandex/pty.h>
 #include <ui/clipboard.hpp>
 #include <ui/theme.hpp>
 #include <ui/window.hpp>
@@ -83,13 +85,6 @@ const TermColors& palette() {
         gPalette = make_palette();
     }
     return gPalette;
-}
-
-// Encoded kernel File handle for a stdio slot: (HandleType::File << 48) | slot.
-// HandleType::File == 1 in the kernel handle enum.
-constexpr std::uint64_t kFileHandleType = 1ULL << 48;
-constexpr std::uint64_t stdio_handle(int slot) {
-    return kFileHandleType | static_cast<std::uint64_t>(slot);
 }
 
 // A colour of the 256: the theme's 16, the 6x6x6 cube, the greys.
@@ -426,13 +421,9 @@ const char* const* shell_environment() {
 // then stays for more.
 char gCommand[1024] = {};
 
+// The shell's Process handle, or fail. The slave is its stdin, stdout and
+// stderr and moves to it (a candidate that cannot start leaves it here).
 std::uint64_t spawn_shell(std::Handle slaveFd) {
-    // Bind the slave to stdio slots so the spawned child inherits them. The
-    // slave is a full 64-bit encoded handle; it must not be truncated to int.
-    std::dup2(slaveFd, stdio_handle(0));
-    std::dup2(slaveFd, stdio_handle(1));
-    std::dup2(slaveFd, stdio_handle(2));
-
     std::uint64_t pid = fail;
     for (int i = 0; kShellCandidates[i] != nullptr; ++i) {
         char script[sizeof(gCommand) + 32];
@@ -443,24 +434,14 @@ std::uint64_t spawn_shell(std::Handle slaveFd) {
         script[n] = '\0';
         const char* const plain[] = { kShellCandidates[i], nullptr };
         const char* const command[] = { kShellCandidates[i], "-c", script, nullptr };
-        pid = std::spawn(kShellCandidates[i], gCommand[0] ? command : plain, shell_environment());
-        if (pid != fail) {
+        const std::int64_t process = zdex_spawn_stdio(kShellCandidates[i], gCommand[0] ? command : plain,
+                                                      shell_environment(), slaveFd, slaveFd, slaveFd, nullptr);
+        if (process >= 0) {
+            pid = static_cast<std::uint64_t>(process);
             break;
         }
     }
     return pid;
-}
-
-void build_pts_path(char* out, std::uint32_t n) {
-    const char* prefix = "/dev/pts/";
-    int i = 0;
-    while (prefix[i]) { out[i] = prefix[i]; i++; }
-    char digits[12];
-    int d = 0;
-    if (n == 0) { digits[d++] = '0'; }
-    while (n > 0) { digits[d++] = (char)('0' + (n % 10)); n /= 10; }
-    while (d > 0) { out[i++] = digits[--d]; }
-    out[i] = '\0';
 }
 
 // ---- the window: tabs of one or two panes (Figma Apps 09) -----------------
@@ -476,7 +457,7 @@ struct CellPos { int row, col; };
 struct Pane {
     vt::Terminal* t = nullptr;
     std::Handle master = fail;
-    std::uint64_t pid = fail;
+    std::uint64_t pid = fail;   // the shell's Process handle
     ui::Rect rect = {};
     int paintedCursorRow = 0;
     CellPos anchor = {}, end = {};
@@ -610,10 +591,12 @@ class TerminalWindow : public ui::Window {
 
     void free_pane(Pane* p) {
         if (p->master != fail) {
+            // SIGHUP to the shell, as a closed terminal does.
+            if (p->pid != fail) zdex_pty_hang_up(p->master);
             unwatch(p->master);
             std::close(p->master);
         }
-        if (p->pid != fail) std::kill(p->pid, 1);   // SIGHUP, as a closed terminal does
+        if (p->pid != fail) zdex_handle_close(p->pid);
         delete p->t;
         delete p;
     }
@@ -702,6 +685,10 @@ class TerminalWindow : public ui::Window {
         p->hasSelection = false;
         p->t->resize(rows, cols);
         set_shell_size(p);
+        // tools/terminal-check reads this to find the cells on screendumps.
+        char line[96];
+        std::snprintf(line, sizeof(line), "[terminal] grid %dx%d, cells %dx%d\n", cols, rows, cellW_, lineH_);
+        std::serial_write(line, std::strlen(line));
     }
 
     void on_size(ui::Size) override {
@@ -1043,6 +1030,7 @@ class TerminalWindow : public ui::Window {
                 if (i == 0) {
                     // The shell is gone: its pane closes (the window with
                     // the last one).
+                    if (p->pid != fail) zdex_handle_close(p->pid);
                     p->pid = fail;
                     close_pane(ti, pi);
                     return;
@@ -1337,42 +1325,26 @@ class TerminalWindow : public ui::Window {
         if (p->master == fail) {
             return;
         }
-        std::Winsize ws = {};
-        ws.ws_row = (std::uint16_t)p->t->rows;
-        ws.ws_col = (std::uint16_t)p->t->cols;
-        std::ioctl(p->master, std::TIOCSWINSZ, reinterpret_cast<std::uint64_t>(&ws));
+        zdex_pty_set_size(p->master, static_cast<std::uint32_t>(p->t->rows), static_cast<std::uint32_t>(p->t->cols));
     }
 
     bool open_pty(Pane* p) {
-        std::Handle master = std::open("/dev/ptmx", O_RDWR);
-        if (master == fail) {
+        zdex_handle_t master = 0, slave = 0;
+        if (zdex_pty_create(&master, &slave) < 0) {
             return false;
         }
         p->master = master;
         set_shell_size(p);
 
-        // Resolve the slave index and open /dev/pts/N.
-        std::uint32_t ptn = 0;
-        if (std::ioctl(master, std::TIOCGPTN, reinterpret_cast<std::uint64_t>(&ptn)) == fail) {
-            return false;
-        }
-        char slavePath[32];
-        build_pts_path(slavePath, ptn);
-        std::Handle slave = std::open(slavePath, O_RDWR);
-        if (slave == fail) {
-            return false;
-        }
-
         const std::uint64_t pid = spawn_shell(slave);
-        std::close(slave);
         if (pid == fail) {
+            std::close(slave);
             return false;
         }
         p->pid = pid;
         // The shell is the terminal's foreground job (each process is its own
         // group here): bash with job control waits until it is.
-        std::uint32_t pgrp = static_cast<std::uint32_t>(pid);
-        std::ioctl(master, std::TIOCSPGRP, reinterpret_cast<std::uint64_t>(&pgrp));
+        zdex_pty_set_foreground(master, pid);
         watch(master);
         // Only the first shell runs the command it was started with.
         gCommand[0] = '\0';

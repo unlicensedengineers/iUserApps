@@ -43,6 +43,10 @@
 #include <cstdint.hpp>
 #include <cstring.hpp>
 #include <syscall.hpp>
+#include <zandex/abi.h>
+
+// Linux's DRM uAPI is ioctl: gpu-test stays posix (plans/native-abi.md).
+ZDEX_POSIX_NOTE;
 
 bool gem_test(std::uint64_t times, bool cpuOnly);   // gem.cpp
 bool ctx_test();                                    // gem.cpp

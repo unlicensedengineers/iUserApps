@@ -13,6 +13,7 @@
 #include <cstring.hpp>
 #include <instantos/paths.h>
 #include <syscall.hpp>
+#include <zandex/process.h>
 #include <ui/app.hpp>
 #include <ui/ui.hpp>
 
@@ -1227,7 +1228,7 @@ class TaskManager : public ui::Window {
         confirm_.on_choice = [this](int choice) {
             if (choice == 0) {
                 for (int i = 0; i < pendingEndCount_; ++i) {
-                    std::kill(pendingEnd_[i], 9);
+                    zdex_process_end(static_cast<std::uint32_t>(pendingEnd_[i]));
                 }
             }
             pendingEndCount_ = 0;
@@ -1761,7 +1762,7 @@ class TaskManager : public ui::Window {
         const bool background = r.kind == RowKind::Process && gSampler.procs[r.index].bundle < 0;
         if (!background) {
             for (int i = 0; i < pendingEndCount_; ++i) {
-                std::kill(pendingEnd_[i], 9);
+                zdex_process_end(static_cast<std::uint32_t>(pendingEnd_[i]));
             }
             pendingEndCount_ = 0;
             refresh();

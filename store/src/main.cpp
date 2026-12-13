@@ -7,6 +7,7 @@
 
 #include <instantos/accounts.h>
 #include <instantos/paths.h>
+#include <zandex/process.h>
 #include <stdlib.h>
 #include <ui/app.hpp>
 
@@ -1124,11 +1125,6 @@ void StoreApp::start_next() {
 bool StoreApp::run_store(const char* const* argv) {
     std::Handle pipe[2] = {};
     if (sys_failed(std::pipe(pipe))) return false;
-    constexpr std::uint64_t kFile = 1ULL << 48;
-    const std::Handle savedOut = std::dup(kFile | 1);
-    const std::Handle savedErr = std::dup(kFile | 2);
-    std::dup2(pipe[1], kFile | 1);
-    std::dup2(pipe[1], kFile | 2);
     // The account's environment, and the tests' store.
     static char vars[7][200];
     static const char* env[8];
@@ -1150,15 +1146,14 @@ bool StoreApp::run_store(const char* const* argv) {
         ++n;
     }
     env[n] = nullptr;
-    const std::uint64_t pid = std::spawn(argv[0], argv, env);
-    if (!sys_failed(savedOut)) { std::dup2(savedOut, kFile | 1); std::close(savedOut); } else { std::close(kFile | 1); }
-    if (!sys_failed(savedErr)) { std::dup2(savedErr, kFile | 2); std::close(savedErr); } else { std::close(kFile | 2); }
-    std::close(pipe[1]);
-    if (sys_failed(pid)) {
+    // The pipe's write end is its stdout and stderr; it moves to the child.
+    const std::int64_t process = zdex_spawn_stdio(argv[0], argv, env, ZDEX_HANDLE_INVALID, pipe[1], pipe[1], nullptr);
+    if (process < 0) {
+        std::close(pipe[1]);
         std::close(pipe[0]);
         return false;
     }
-    pid_ = pid;
+    pid_ = static_cast<std::uint64_t>(process);   // its Process handle
     out_ = pipe[0];
     lineLength_ = 0;
     watch(out_);
@@ -1178,8 +1173,8 @@ void StoreApp::on_readable(std::Handle handle) {
             line(lineBuffer_);
             lineLength_ = 0;
         }
-        int status = -1;
-        std::wait(pid_, &status, 0);
+        const int status = static_cast<int>(zdex_process_wait_status(pid_));
+        zdex_handle_close(pid_);
         pid_ = 0;
         finished(status);
         return;

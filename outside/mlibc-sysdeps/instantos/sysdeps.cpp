@@ -1919,6 +1919,56 @@ int Sysdeps<Openat>::operator()(int dirfd, const char* path, int flags, mode_t m
     return 0;
 }
 
+// posix_spawn without fork (tools/mlibc/instantos-spawn.patch,
+// plans/native-abi.md step 7): one past the highest fd in use, and the
+// kernel's process_spawn in its posix-child mode with map[fd] = our fd that
+// becomes the child's fd (or -1). ENOSYS sends posix_spawn down the fork path.
+extern "C" [[gnu::visibility("default")]] int __instantos_fd_top(void) {
+    return fd_top();
+}
+
+extern "C" [[gnu::visibility("default")]] int __instantos_spawn(pid_t* pid, const char* path, char* const argv[],
+                                                                char* const envp[], const int* map, int count,
+                                                                const char* cwd) {
+    struct StartupHandle {
+        unsigned long handle;
+        unsigned int role;
+        unsigned int reserved;
+    };
+    struct SpawnArgs {
+        const char* path;
+        char* const* argv;
+        char* const* envp;
+        const StartupHandle* handles;
+        unsigned int handleCount;
+        unsigned int flags;
+        unsigned long job;
+        unsigned long names;
+        const char* cwd;
+    };
+    constexpr int kMax = 256;   // more open fds than this: the fork path
+    StartupHandle handles[kMax];
+    int n = 0;
+    for (int fd = 0; fd < count; ++fd) {
+        if (map[fd] < 0) continue;
+        const long handle = handle_for_fd(map[fd]);
+        if (handle < 0) return EBADF;
+        if (n == kMax) return ENOSYS;
+        handles[n].handle = static_cast<unsigned long>(handle);
+        handles[n].role = static_cast<unsigned int>(fd);
+        handles[n].reserved = 0;
+        ++n;
+    }
+    SpawnArgs args = {path, argv, envp, handles, static_cast<unsigned int>(n), 1 /* a posix child */, 0, 0, cwd};
+    const long ret = __do_syscall1(1039 /* process_spawn */, reinterpret_cast<long>(&args));
+    if (int e = sc_error(ret); e) {
+        // Older kernels and what the kernel cannot copy: the fork path.
+        return (e == EINVAL || e == EOPNOTSUPP || e == ENOSYS) ? ENOSYS : e;
+    }
+    *pid = static_cast<pid_t>(ret);
+    return 0;
+}
+
 int Sysdeps<Fork>::operator()(pid_t* child) {
     long ret = __do_syscall0(INSTANTOS_SYS_FORK);
     if (int e = sc_error(ret); e) return e;

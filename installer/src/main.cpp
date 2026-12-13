@@ -15,6 +15,7 @@
 #include <instantos/accounts.h>
 #include <instantos/paths.h>
 #include <syscall.hpp>
+#include <zandex/process.h>
 #include <ui/clipboard.hpp>
 #include <ui/controls.hpp>
 #include <ui/dialogs.hpp>
@@ -444,7 +445,7 @@ private:
     char error_[160] = {};
 
     // The run of instant-install
-    std::uint64_t pid_ = 0;
+    std::uint64_t pid_ = 0;   // instant-install's Process handle while it runs
     std::Handle out_ = 0;
     bool needRun_ = false;
     char pending_[512] = {};
@@ -839,35 +840,17 @@ bool InstallerApp::account_ready(bool say) {
 bool InstallerApp::run_installer(const char* const* argv) {
     std::Handle pipe[2] = {};
     if (sys_failed(std::pipe(pipe))) return false;
-    // The child gets the pipe as stdout and stderr; ours are put back after.
-    constexpr std::uint64_t kFile = 1ULL << 48;
-    const std::Handle savedOut = std::dup(kFile | 1);
-    const std::Handle savedErr = std::dup(kFile | 2);
-    std::dup2(pipe[1], kFile | 1);
-    std::dup2(pipe[1], kFile | 2);
+    // The child gets the pipe's write end as stdout and stderr (it moves to
+    // the child, so its end is seen when the child ends).
     static const char* const env[] = { "PATH=/bin:/usr/bin", "HOME=/root", nullptr };
-    const std::uint64_t pid = std::spawn(argv[0], argv, env);
-    // Ours back, or none when there were none (an app started from the
-    // desktop has no stdout): a write end left here would keep the pipe open
-    // after the child, so its end would never be seen.
-    if (!sys_failed(savedOut)) {
-        std::dup2(savedOut, kFile | 1);
-        std::close(savedOut);
-    } else {
-        std::close(kFile | 1);
-    }
-    if (!sys_failed(savedErr)) {
-        std::dup2(savedErr, kFile | 2);
-        std::close(savedErr);
-    } else {
-        std::close(kFile | 2);
-    }
-    std::close(pipe[1]);
-    if (pid == fail || sys_failed(pid)) {
+    const std::int64_t process =
+        zdex_spawn_stdio(argv[0], argv, env, ZDEX_HANDLE_INVALID, pipe[1], pipe[1], nullptr);
+    if (process < 0) {
+        std::close(pipe[1]);
         std::close(pipe[0]);
         return false;
     }
-    pid_ = pid;
+    pid_ = static_cast<std::uint64_t>(process);
     out_ = pipe[0];
     pendingLength_ = 0;
     watch(out_);
@@ -887,8 +870,8 @@ void InstallerApp::on_readable(std::Handle handle) {
             line(pending_);
             pendingLength_ = 0;
         }
-        int status = -1;
-        std::wait(pid_, &status, 0);
+        const int status = static_cast<int>(zdex_process_wait_status(pid_));
+        zdex_handle_close(pid_);
         pid_ = 0;
         finished(status);
         return;
@@ -982,7 +965,8 @@ void InstallerApp::start_install() {
         unwatch(out_);
         std::close(out_);
         out_ = 0;
-        std::wait(pid_, nullptr, 0);
+        zdex_process_wait_status(pid_);
+        zdex_handle_close(pid_);
         pid_ = 0;
         needRun_ = false;
     }

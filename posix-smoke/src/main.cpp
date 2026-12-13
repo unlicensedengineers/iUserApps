@@ -1,4 +1,8 @@
 #include <arpa/inet.h>
+#include <zandex/abi.h>
+
+// It tests the posix calls on libinstant: a posix program.
+ZDEX_POSIX_NOTE;
 #include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>

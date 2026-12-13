@@ -25,6 +25,7 @@
 #include <time.h>
 #include <instantos/audio.h>
 #include <instantos/settings.h>
+#include <zandex/process.h>
 #include <math.h>
 
 namespace {
@@ -563,7 +564,7 @@ void mixPeriod(std::int16_t* out) {
 
 void checkClients() {
     for (Stream& s : g_streams) {
-        if (s.used && isError(std::kill(s.tgid, 0))) dropStream(s, "the client exited");
+        if (s.used && !zdex_process_alive(static_cast<std::uint32_t>(s.tgid))) dropStream(s, "the client exited");
     }
 }
 

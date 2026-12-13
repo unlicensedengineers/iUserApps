@@ -6,11 +6,13 @@
 // Takes the account's uid and gid, sets HOME, USER, LOGNAME, SHELL and PATH
 // (keeping TERM, and LANG, which is en_US.UTF-8 when nothing set it: text is
 // UTF-8 everywhere, and the C library's plain "C" locale tells programs such as
-// curses otherwise), goes to the home folder and becomes the program.
+// curses otherwise) and starts the program in the home folder (process_spawn:
+// runas is native, so it no longer becomes the program with exec).
 #include <cstring.hpp>
 #include <instantos/accounts.h>
 #include <stdlib.h>
 #include <syscall.hpp>
+#include <zandex/process.h>
 
 namespace {
 
@@ -69,8 +71,20 @@ int main(int argc, char** argv) {
         make(term, sizeof(term), "TERM", t);
         env[n++] = term;
     }
-    _syscall_impl(static_cast<std::uint64_t>(std::Syscall::Chdir), reinterpret_cast<std::uint64_t>(account.home));
-    std::exec(argv[2], const_cast<const char* const*>(argv + 2), env);
-    err("cannot start ", argv[2]);
-    return 127;
+    // The program gets our stdin, stdout and stderr (those we have), starts in
+    // the home folder, and runs on after us.
+    zdex_handle_t stdio[3];
+    for (int i = 0; i < 3; ++i) {
+        const zdex_handle_t h = (static_cast<zdex_handle_t>(ZDEX_TYPE_FILE) << 48) | static_cast<zdex_handle_t>(i);
+        zdex_handle_info info;
+        stdio[i] = zdex_handle_get_info(h, &info) >= 0 ? h : ZDEX_HANDLE_INVALID;
+    }
+    const std::int64_t process = zdex_spawn_stdio(argv[2], const_cast<const char* const*>(argv + 2), env,
+                                                  stdio[0], stdio[1], stdio[2], account.home);
+    if (process < 0) {
+        err("cannot start ", argv[2]);
+        return 127;
+    }
+    zdex_handle_close(static_cast<zdex_handle_t>(process));
+    return 0;
 }

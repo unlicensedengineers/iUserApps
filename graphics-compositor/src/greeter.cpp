@@ -15,6 +15,7 @@
 // out closes the account's windows and ends its processes.
 #include "common.hpp"
 #include <timezone.hpp>
+#include <zandex/process.h>
 
 #include <instantos/accounts.h>
 #ifdef INSTANTOS_MLIBC
@@ -1521,7 +1522,7 @@ void session_sign_out() {
     if (uid != 0) {
         refresh_owners();
         for (int i = 0; i < gOwnerCount; ++i) {
-            if (gOwners[i].uid == uid) std::kill(gOwners[i].pid, 9);
+            if (gOwners[i].uid == uid) zdex_process_end(static_cast<std::uint32_t>(gOwners[i].pid));
         }
     }
     for (int i = gActive; i + 1 < gSessionCount; ++i) gSessions[i] = gSessions[i + 1];

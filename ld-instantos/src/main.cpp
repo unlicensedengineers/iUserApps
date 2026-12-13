@@ -27,7 +27,7 @@ enum Syscall : u64 {
     SysClose = 6,
     SysMmap = 12,
     SysStat = 35,
-    SysMprotect = 89,
+    SysMprotect = 90,   // was 89 (Fcntl): RELRO and text protections were never applied
 };
 
 enum Prot : u64 {
@@ -220,7 +220,7 @@ void* mapMemory(u64 address, u64 size, u64 prot) {
 }
 
 void protectMemory(u64 address, u64 size, u64 prot) {
-    if (dl_syscall(SysMprotect, address, size, prot, 0, 0) == FAIL) {
+    if (dl_syscall(SysMprotect, address, size, prot, 0, 0) > static_cast<u64>(-4096)) {   // -errno
         fatal("mprotect failed");
     }
 }
