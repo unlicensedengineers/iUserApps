@@ -880,7 +880,7 @@ void power(int what) {
         return;
     }
     write_str(what == 1 ? "[graphics.compositor] start: restart\n" : "[graphics.compositor] start: shut down\n");
-    std::reboot(what == 1 ? std::RebootMode::Restart : std::RebootMode::PowerOff);
+    system_power(what == 1);
 }
 
 // The root is not a disk (the live system): what is changed is lost.
@@ -1287,7 +1287,7 @@ void activate(int hit, const Rect& c) {
         const int what = gConfirmAction;
         gConfirmLive = false;
         close_menu();
-        std::reboot(what == 1 ? std::RebootMode::Restart : std::RebootMode::PowerOff);
+        system_power(what == 1);
     } else if (hit == HitConfirmCancel) {
         gConfirmLive = false;
         gPowerOpen = false;
@@ -2321,7 +2321,9 @@ void draw_start_menu(ui::Canvas& canvas, const TaskbarLayout& layout, std::uint3
     else draw_footer(canvas, c);
     canvas.frame(c, t.color("overlay/border", t.border), 1, t.windowRadius);
     if (gPowerOpen) {
-        const char* const labels[] = { "Sign out", "Restart", "Shut down" };
+        const bool update = update_ready();
+        const char* const labels[] = { "Sign out", update ? "Update and restart" : "Restart",
+                                       update ? "Update and shut down" : "Shut down" };
         const ui::Image* const images[] = { &gIcons.logOut, &gIcons.restart, &gIcons.power };
         draw_small_menu(canvas, power_menu(c), HitPowerItem, labels, images, 3);
     }

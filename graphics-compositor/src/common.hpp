@@ -483,6 +483,13 @@ void load_display_settings();
 // The power dialog (Figma "10 Power dialog"): lock, sign out, sleep,
 // restart, shut down over the dimmed desktop.
 void power_dialog_open();
+// An update is downloaded and waits for the restart (update-manager's
+// update.state "ready"): Restart and Shut down become "Update and ...".
+bool update_ready();
+// Restart or shut down; with an update ready, update-manager puts its boot
+// files in place and restarts (or turns off) itself, so the next start
+// installs it. Falls back to restarting directly if it does not answer.
+void system_power(bool restart);
 // Virtual desktops (desktops.cpp): Super+Left/Right, the switcher's tabs.
 int desktop_count();
 int desktop_current();

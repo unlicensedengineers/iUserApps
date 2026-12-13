@@ -560,7 +560,7 @@ bool take_installer_account() {
 
 void power_action(int what) {
     gPowerOpen = false;
-    std::reboot(what == 0 ? std::RebootMode::Restart : std::RebootMode::PowerOff);
+    system_power(what == 0);
 }
 
 // ---- geometry ---------------------------------------------------------------------

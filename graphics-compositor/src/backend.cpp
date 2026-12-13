@@ -331,6 +331,14 @@ void log_vgpu_capabilities() {
 // "software" there is the way back on a PC whose flips misbehave (an 8.3
 // name: the PC's disk is FAT32).
 bool config_selects(const char* wanted) {
+    // Troubleshoot's safe settings (the kernel writes /etc/zandex-safe)
+    if (std::strcmp(wanted, "software") == 0) {
+        const std::FileHandle safe = std::open("/etc/zandex-safe", O_RDONLY);
+        if (safe != fail) {
+            std::close(safe);
+            return true;
+        }
+    }
     const std::FileHandle file = std::open("/display.cfg", O_RDONLY);
     if (file == fail) {
         return false;

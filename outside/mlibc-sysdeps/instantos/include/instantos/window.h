@@ -168,6 +168,9 @@ enum {
     /* The pointer to a point of the focused window's content (a Move event
      * follows): instantos_window_warp_pointer. */
     INSTANTOS_CONTROL_WARP_POINTER = 16,
+    /* An ordinary window of the caller's (not maximized or fullscreen) to a
+     * content of width x height; a Resized event follows. */
+    INSTANTOS_CONTROL_REQUEST_RESIZE = 17,
 };
 
 static inline long instantos_window_control(uint64_t window, long action) {
@@ -177,6 +180,11 @@ static inline long instantos_window_control(uint64_t window, long action) {
 static inline long instantos_window_warp_pointer(uint64_t window, int32_t x, int32_t y) {
     const long xy = (long)(uint32_t)x | ((long)(uint32_t)y << 32);
     return instantos_syscall(INSTANTOS_WSYS_WINDOW_CONTROL, (long)window, INSTANTOS_CONTROL_WARP_POINTER, xy, 0, 0);
+}
+
+static inline long instantos_window_request_resize(uint64_t window, int32_t width, int32_t height) {
+    return instantos_syscall(INSTANTOS_WSYS_WINDOW_CONTROL, (long)window, INSTANTOS_CONTROL_REQUEST_RESIZE, 0, width,
+                             height);
 }
 
 static inline long instantos_popup_place(uint64_t window, int32_t x, int32_t y, int32_t width, int32_t height) {

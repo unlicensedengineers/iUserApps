@@ -50,7 +50,9 @@ void device_name(char* out, std::size_t size) {
 }
 
 const char* kLabels[kChoices] = { "Sleep", "Restart", "Shut down", "Sign out" };
+const char* kUpdateLabels[kChoices] = { "Sleep", "Update and restart", "Update and shut down", "Sign out" };
 constexpr const char* kLine = "Open apps will close. Save your work first.";
+constexpr const char* kUpdateLine = "An update installs as Zandex restarts. Save your work first.";
 
 // The card (Figma: 480 wide, centred; content 24 in): the 40 px icon tile,
 // the title (SemiBold 18) 16 under it, the line (Regular 13) 6 under that,
@@ -67,7 +69,7 @@ Rect choice_rect(int i) {
     return { x, y, 101, 66 };
 }
 Rect footer() { const Rect c = card(); return { c.x + 1, c.bottom() - 1 - 61, c.width - 2, 61 }; }
-const char* go_label() { return kLabels[gChoice]; }
+const char* go_label() { return (update_ready() ? kUpdateLabels : kLabels)[gChoice]; }
 Rect go_button() {
     const Rect f = footer();
     const int w = ui::theme().fontMedium().width(go_label()) + 24;
@@ -97,14 +99,49 @@ void go() {
     const int choice = gChoice;
     close();
     switch (choice) {
-    case ChoiceRestart: std::reboot(std::RebootMode::Restart); break;
-    case ChoiceShutDown: std::reboot(std::RebootMode::PowerOff); break;
+    case ChoiceRestart: system_power(true); break;
+    case ChoiceShutDown: system_power(false); break;
     case ChoiceSignOut: session_sign_out(); break;
     default: break;
     }
 }
 
 }  // namespace
+
+bool update_ready() {
+    char state[16] = {};
+    return is_get("update.state", state, sizeof(state)) > 0 && std::strcmp(state, "ready") == 0;
+}
+
+void system_power(bool restart) {
+    if (update_ready()) {
+        // "restart N" / "shutdown N", N above the last request
+        char last[64] = {};
+        std::uint64_t n = std::gettime() * 1000 + 1;
+        if (is_get("update.request", last, sizeof(last)) > 0) {
+            const char* c = last;
+            while (*c && *c != ' ') ++c;
+            std::uint64_t prev = 0;
+            for (++c; *c >= '0' && *c <= '9'; ++c) prev = prev * 10 + static_cast<std::uint64_t>(*c - '0');
+            if (prev >= n) n = prev + 1;
+        }
+        char request[64] = {};
+        std::size_t at = 0;
+        for (const char* v = restart ? "restart " : "shutdown "; *v; ++v) request[at++] = *v;
+        char digits[24];
+        int k = 0;
+        do { digits[k++] = static_cast<char>('0' + n % 10); n /= 10; } while (n);
+        while (k) request[at++] = digits[--k];
+        request[at] = '\0';
+        write_str("[graphics.compositor] power: an update is ready, update-manager restarts\n");
+        if (is_set("update.request", request) == IS_OK) {
+            // update-manager writes the boot files (seconds on a hard disk), then
+            // restarts; if it is gone, restart anyway after 60 s
+            for (int i = 0; i < 600; ++i) std::sleep(100);
+        }
+    }
+    std::reboot(restart ? std::RebootMode::Restart : std::RebootMode::PowerOff);
+}
 
 void power_dialog_open() {
     gOpen = true;
@@ -190,7 +227,7 @@ void draw_power_dialog(ui::Canvas& canvas, std::uint32_t width, std::uint32_t he
     title[n] = '\0';
     canvas.text({ x, y, 430, 24 }, title, semi18_font(), ink, ui::AlignLeft | ui::AlignMiddle, -0.27f);
     y += 24 + 6;
-    canvas.text({ x, y, 430, 20 }, kLine, t.font(), strong, ui::AlignLeft | ui::AlignMiddle);
+    canvas.text({ x, y, 430, 20 }, update_ready() ? kUpdateLine : kLine, t.font(), strong, ui::AlignLeft | ui::AlignMiddle);
     // The choices: raised tiles, the picked one in the soft selection with a
     // 2 px accent ring (2 px bigger each way), its icon in the deep accent.
     for (int i = 0; i < kChoices; ++i) {

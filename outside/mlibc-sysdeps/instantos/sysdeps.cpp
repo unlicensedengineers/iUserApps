@@ -24,6 +24,7 @@
 #include <poll.h>
 #include <sys/utsname.h>
 #include <unistd.h>
+#include <sys/wait.h>
 
 // Terminal ioctl request numbers (match the kernel PTY_TC* constants in
 // include/cpu/tty/pty.hpp, i.e. the Linux values). The linux abi-bits ioctls.h
@@ -1934,6 +1935,42 @@ int Sysdeps<Waitpid>::operator()(pid_t pid, int* status, int flags, struct rusag
     return 0;
 }
 
+// waitid on the kernel's wait, which reports exits only (nothing stops or
+// continues) and leaves the child waitable with WNOWAIT (Qt's QProcess asks so).
+// There are no real process groups, so P_PGID waits for any child.
+int Sysdeps<Waitid>::operator()(idtype_t idtype, id_t id, siginfo_t* info, int options) {
+    if (!(options & (WEXITED | WSTOPPED | WCONTINUED))) return EINVAL;
+    long pid;
+    switch (idtype) {
+        case P_PID: pid = static_cast<long>(id); if (pid <= 0) return EINVAL; break;
+        case P_ALL:
+        case P_PGID: pid = -1; break;
+        default: return EINVAL;
+    }
+    if (info) memset(info, 0, sizeof(*info));
+    if (!(options & WEXITED)) {
+        // Only stop or continue events asked for: there never are any.
+        if (options & WNOHANG) return 0;
+        return ECHILD;
+    }
+    int status = 0;
+    const long flags = (options & WNOHANG ? WNOHANG : 0) | (options & WNOWAIT ? WNOWAIT : 0);
+    long ret = __do_syscall3(INSTANTOS_SYS_WAIT, pid, reinterpret_cast<long>(&status), flags);
+    if (int e = sc_error(ret); e) return e;
+    if (ret == 0 || !info) return 0;   // WNOHANG, nothing yet: si_pid stays 0
+    info->si_signo = SIGCHLD;
+    info->si_pid = static_cast<pid_t>(ret);
+    info->si_uid = Sysdeps<GetUid>{}();
+    if (WIFSIGNALED(status)) {
+        info->si_code = CLD_KILLED;
+        info->si_status = WTERMSIG(status);
+    } else {
+        info->si_code = CLD_EXITED;
+        info->si_status = WEXITSTATUS(status);
+    }
+    return 0;
+}
+
 int Sysdeps<Execve>::operator()(const char* path, char* const argv[], char* const envp[]) {
     // There is no /proc: a program starting itself again (Chromium's helper
     // processes) gets its own path, as readlink("/proc/self/exe") answers it.
@@ -3223,11 +3260,52 @@ long futex_result(int e) {
 
 // Linux's futex(2) as std uses it: WAIT (relative timeout) and WAIT_BITSET
 // (absolute), WAKE, with any bitset taken as all and PRIVATE ignored.
-long linux_futex(long uaddr, long op, long val, long timeoutPtr, long val3) {
-    constexpr long kWait = 0, kWake = 1, kWaitBitset = 9, kWakeBitset = 10;
+long linux_futex(long uaddr, long op, long val, long timeoutPtr, long uaddr2, long val3) {
+    constexpr long kWait = 0, kWake = 1, kWakeOp = 5, kWaitBitset = 9, kWakeBitset = 10;
     constexpr long kClockRealtime = 256;
     auto* word = reinterpret_cast<int*>(uaddr);
     const long cmd = op & 127;
+    if (cmd == kWakeOp) {
+        // Qt's QSemaphore. The word at uaddr2 changes first (atomically), then
+        // the wakes: a waiter there compares under the kernel's futex lock, so
+        // it either sees the new value or is queued before the wake.
+        auto* word2 = reinterpret_cast<int*>(uaddr2);
+        const int opType = static_cast<int>((val3 >> 28) & 7);
+        int oparg = static_cast<int>((val3 >> 12) & 0xfff);
+        if (oparg & 0x800) oparg |= ~0xfff;   // sign-extended
+        if ((val3 >> 31) & 1) oparg = 1 << (oparg & 31);   // FUTEX_OP_OPARG_SHIFT
+        const int cmpType = static_cast<int>((val3 >> 24) & 15);
+        int cmparg = static_cast<int>(val3 & 0xfff);
+        if (cmparg & 0x800) cmparg |= ~0xfff;
+        int old = 0;
+        switch (opType) {
+        case 0: old = __atomic_exchange_n(word2, oparg, __ATOMIC_SEQ_CST); break;
+        case 1: old = __atomic_fetch_add(word2, oparg, __ATOMIC_SEQ_CST); break;
+        case 2: old = __atomic_fetch_or(word2, oparg, __ATOMIC_SEQ_CST); break;
+        case 3: old = __atomic_fetch_and(word2, ~oparg, __ATOMIC_SEQ_CST); break;
+        case 4: old = __atomic_fetch_xor(word2, oparg, __ATOMIC_SEQ_CST); break;
+        default: return futex_result(ENOSYS);
+        }
+        bool second = false;
+        switch (cmpType) {
+        case 0: second = old == cmparg; break;
+        case 1: second = old != cmparg; break;
+        case 2: second = old < cmparg; break;
+        case 3: second = old <= cmparg; break;
+        case 4: second = old > cmparg; break;
+        case 5: second = old >= cmparg; break;
+        default: return futex_result(ENOSYS);
+        }
+        long woken = __do_syscall2(INSTANTOS_SYS_FUTEX_WAKE, uaddr, val < 0 ? 0x7fffffffL : val);
+        if (int e = sc_error(woken); e) return futex_result(e);
+        if (second) {
+            // val2 travels in the timeout's place.
+            const long n2 = timeoutPtr < 0 || timeoutPtr > 0x7fffffffL ? 0x7fffffffL : timeoutPtr;
+            const long more = __do_syscall2(INSTANTOS_SYS_FUTEX_WAKE, uaddr2, n2);
+            if (!sc_error(more)) woken += more;
+        }
+        return woken;
+    }
     if (cmd == kWake || cmd == kWakeBitset) {
         const long n = __do_syscall2(INSTANTOS_SYS_FUTEX_WAKE, uaddr, val < 0 ? 0x7fffffffL : val);
         if (int e = sc_error(n); e) return futex_result(e);
@@ -3276,7 +3354,7 @@ extern "C" [[gnu::visibility("default")]] long syscall(long number, ...) {
     case 28:    // madvise
         return madvise(reinterpret_cast<void*>(a[0]), static_cast<size_t>(a[1]), static_cast<int>(a[2]));
     case 202:   // futex
-        return linux_futex(a[0], a[1], a[2], a[3], a[5]);
+        return linux_futex(a[0], a[1], a[2], a[3], a[4], a[5]);
     case 318: {   // getrandom(buf, len, flags)
         auto* p = reinterpret_cast<unsigned char*>(a[0]);
         const size_t len = static_cast<size_t>(a[1]);

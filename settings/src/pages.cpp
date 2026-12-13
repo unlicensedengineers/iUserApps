@@ -386,7 +386,8 @@ std::uint64_t SettingsApp::page_stamp() {
         mix(c.linkUp);
     }
     if (!std::strcmp(id, "clipboard")) mix(ic_sequence());
-    if (!std::strcmp(id, "start") || !std::strcmp(id, "background") || !std::strcmp(id, "screen-capture")) {
+    if (!std::strcmp(id, "start") || !std::strcmp(id, "background") || !std::strcmp(id, "screen-capture") ||
+        !std::strcmp(id, "update")) {
         mix(static_cast<std::uint64_t>(is_sequence()));
     }
     if (!std::strcmp(id, "datetime")) mix(syncPid_);
@@ -814,44 +815,192 @@ void SettingsApp::build_devices() {
 // the options. There's no update service yet: new versions come with the
 // installer (instant-install --update); the page says so in the design's
 // places and lists what this version brought.
+namespace {
+// update-manager's requests (zupdate.c): "VERB N", N above the last one.
+void update_request(const char* verb) {
+    char value[64];
+    long long n = static_cast<long long>(unix_ns() / 1000000ull);
+    char last[64] = {};
+    if (is_get("update.request", last, sizeof(last)) > 0) {
+        const char* sp = last;
+        while (*sp && *sp != ' ') ++sp;
+        if (!*sp) sp = nullptr;
+        long long prev = 0;
+        for (const char* c = sp ? sp + 1 : ""; *c >= '0' && *c <= '9'; ++c) prev = prev * 10 + (*c - '0');
+        if (prev >= n) n = prev + 1;
+    }
+    copy(value, sizeof(value), verb);
+    append(value, sizeof(value), " ");
+    append_u64(value, sizeof(value), static_cast<std::uint64_t>(n));
+    is_set("update.request", value);
+}
+
+void append_size(char* out, std::size_t size, long long bytes) {
+    if (bytes >= 1024ll * 1024 * 1024) {
+        append_u64(out, size, static_cast<std::uint64_t>(bytes / (1024ll * 1024 * 1024)));
+        append(out, size, ".");
+        append_u64(out, size, static_cast<std::uint64_t>(bytes % (1024ll * 1024 * 1024) * 10 / (1024ll * 1024 * 1024)));
+        append(out, size, " GB");
+    } else if (bytes >= 1024 * 1024) {
+        append_u64(out, size, static_cast<std::uint64_t>(bytes / (1024 * 1024)));
+        append(out, size, " MB");
+    } else {
+        append_u64(out, size, static_cast<std::uint64_t>((bytes + 1023) / 1024));
+        append(out, size, " KB");
+    }
+}
+
+const char* const kChannels[] = { "stable", "beta", "nightly", "alpha" };
+const char* const kChannelNames[] = { "Stable", "Beta", "Nightly", "Alpha" };
+}  // namespace
+
+// Updates (plans/update-service.md): what update-manager says through the
+// settings store, and what to ask it. Nothing downloads until someone asks;
+// a downloaded update goes in at the next restart ("Restart now", or the
+// power menu's "Update and restart").
 void SettingsApp::build_updates() {
     const ui::Theme& t = ui::theme();
-    StatusCard* card = status("download", t.accentSoft, t.color("accent/soft-text", t.accent), "Zandex 1.0",
-                              "No update service yet: new versions come with the installer.", 96);
-    card->set_align_top(true);
-    card->set_chip("info", "Up to date as installed", t.subtle, t.textDim);
-    ui::Button* store = own(new ui::Button(card, "App updates"));
-    store->set_icon(icon("package", t.text, 16));
-    const int sw = t.fontMedium().width("App updates") + 48;
-    store->set_bounds({ columnWidth_ - 21 - sw, 27, sw, 32 });
-    store->on_click = [] {
-        ui::AppManifest manifest = {};
-        if (ui::find_app("Store", manifest)) spawn(manifest.launch);
-    };
-    card->set_text_right(columnWidth_ - 21 - sw - 16);
+    char state[32] = {}, current[64] = {}, version[64] = {}, error[160] = {}, channel[16] = {};
+    is_get("update.state", state, sizeof(state));
+    is_get("update.current", current, sizeof(current));
+    is_get("update.version", version, sizeof(version));
+    is_get("update.error", error, sizeof(error));
+    if (is_get("update.channel", channel, sizeof(channel)) <= 0) copy(channel, sizeof(channel), "alpha");
+    const long long size = is_get_int("update.size", 0);
+    const long long done = is_get_int("update.done", 0);
+    const bool running = state[0] != 0;
 
-    heading("What\xE2\x80\x99s new in 1.0");
-    begin_card();
-    row("sparkles", "A new look: Zandex", "The desktop, launcher, sign-in and Settings follow the Zandex design");
-    row("volume-2", "A volume for every app", "The volume mixer in Sound sets each app's level");
-    row("clock", "Time zones", "Local time everywhere, with summer time, a 12-hour clock and the week's first day");
-    Row* known = row("alert", "Known issue", "No Wi-Fi or Bluetooth drivers yet: use Ethernet and wired devices");
-    (void)known;
-    end_card();
+    char headline[96] = {}, detail[192] = {};
+    const char* chip = nullptr;
+    const char* chipIcon = "info";
+    Color chipFill = t.subtle, chipInk = t.textDim;
+    const char* action = nullptr;      // the button's text
+    const char* verb = nullptr;        // what it asks
+    bool primary = false;
+    int bar = -1;
+    copy(headline, sizeof(headline), "Zandex ");
+    append(headline, sizeof(headline), current[0] ? current : "");
+    if (!running) {
+        copy(detail, sizeof(detail), "The update service isn't running.");
+    } else if (!std::strcmp(state, "checking")) {
+        copy(detail, sizeof(detail), "Checking for updates\xE2\x80\xA6");
+    } else if (!std::strcmp(state, "available")) {
+        copy(headline, sizeof(headline), "Zandex ");
+        append(headline, sizeof(headline), version);
+        append(headline, sizeof(headline), " is available");
+        copy(detail, sizeof(detail), "Download ");
+        append_size(detail, sizeof(detail), size);
+        append(detail, sizeof(detail), ", then restart to install it. You have ");
+        append(detail, sizeof(detail), current);
+        append(detail, sizeof(detail), ".");
+        chip = "Update available", chipIcon = "download", chipFill = t.accentSoft, chipInk = t.accent;
+        action = "Download", verb = "download", primary = true;
+    } else if (!std::strcmp(state, "downloading")) {
+        copy(headline, sizeof(headline), "Downloading Zandex ");
+        append(headline, sizeof(headline), version);
+        append_size(detail, sizeof(detail), done);
+        append(detail, sizeof(detail), " of ");
+        append_size(detail, sizeof(detail), size);
+        bar = size > 0 ? static_cast<int>(done * 1000 / size) : 0;
+        action = "Cancel", verb = "cancel";
+    } else if (!std::strcmp(state, "ready") || !std::strcmp(state, "restarting")) {
+        copy(headline, sizeof(headline), "Zandex ");
+        append(headline, sizeof(headline), version);
+        append(headline, sizeof(headline), " is ready");
+        copy(detail, sizeof(detail), !std::strcmp(state, "restarting") ? "Restarting to install it\xE2\x80\xA6"
+                                                                       : "It goes in when you restart. Save your work first.");
+        chip = "Restart required", chipIcon = "refresh", chipFill = t.accentSoft, chipInk = t.accent;
+        if (std::strcmp(state, "restarting")) action = "Restart now", verb = "restart", primary = true;
+    } else if (!std::strcmp(state, "failed")) {
+        copy(detail, sizeof(detail), error[0] ? error : "Something went wrong.");
+        chip = "Couldn't update", chipIcon = "alert", chipFill = t.dangerSoft, chipInk = t.danger;
+        action = "Try again", verb = "check";
+    } else if (!std::strcmp(state, "none")) {
+        copy(detail, sizeof(detail), "No releases in the ");
+        append(detail, sizeof(detail), channel);
+        append(detail, sizeof(detail), " channel yet.");
+        action = "Check for updates", verb = "check";
+    } else {
+        copy(detail, sizeof(detail), !std::strcmp(state, "uptodate") ? "You're up to date." : "Check to see whether a newer Zandex is out.");
+        if (!std::strcmp(state, "uptodate")) chip = "Up to date", chipIcon = "circle-check", chipFill = t.successSoft, chipInk = t.success;
+        action = "Check for updates", verb = "check";
+    }
+    StatusCard* card = status("download", t.accentSoft, t.color("accent/soft-text", t.accent), headline, detail, 96);
+    card->set_align_top(true);
+    if (chip) card->set_chip(chipIcon, chip, chipFill, chipInk);
+    if (bar >= 0) card->set_bar(bar);
+    if (action) {
+        ui::Button* b = own(new ui::Button(card, action));
+        b->set_style(primary ? ui::Button::Style::Primary : ui::Button::Style::Standard);
+        const int w = t.fontMedium().width(action) + 32;
+        b->set_bounds({ columnWidth_ - 21 - w, 27, w, 32 });
+        const char* asked = verb;
+        b->on_click = [asked] { update_request(asked); };
+        card->set_text_right(columnWidth_ - 21 - w - 16);
+    }
+
+    char notes[184] = {};
+    if (is_get("update.notes", notes, sizeof(notes)) > 0 && notes[0] && version[0] && std::strcmp(version, current)) {
+        char title[96] = "What\xE2\x80\x99s new in ";
+        append(title, sizeof(title), version);
+        heading(title);
+        begin_card();
+        row("sparkles", notes);
+        end_card();
+    }
 
     heading("Options");
     begin_card();
-    Row* install = row("clock", "Install updates", "Coming with the update service");
-    install->set_unavailable(true);
-    ui::Select* when = select(install, 160);
-    when->add("When I restart").set_selected(0);
-    when->set_enabled(false);
+    Row* channelRow = row("refresh", "Release channel",
+                          "Stable is tested longest; Beta, Nightly and Alpha come sooner and may break");
+    ui::Select* channels = select(channelRow, 160);
+    int chosen = 3;
+    for (int i = 0; i < 4; ++i) {
+        channels->add(kChannelNames[i]);
+        if (!std::strcmp(channel, kChannels[i])) chosen = i;
+    }
+    channels->set_selected(chosen);
+    channels->on_change = [this](int i) {
+        is_set("update.channel", kChannels[i]);
+        update_request("check");
+        rebuild();
+    };
+    row("download", "Downloads", "Only when you ask: Zandex tells you when an update is out");
+    row("rotate-ccw", "Going back", "If a new version doesn't start, Zandex offers to go back. Press F9 as it starts for more");
     Row* apps = row("package", "App updates from Store", "Store's Library lists the apps that have an update");
     button(apps, "Open Store")->on_click = [] {
         ui::AppManifest manifest = {};
         if (ui::find_app("Store", manifest)) spawn(manifest.launch);
     };
-    row("rotate-ccw", "Update history", "Zandex 1.0 is the first version on this device");
+    end_card();
+
+    // /config/update/history: "installed V from OLD", newest last.
+    heading("Update history");
+    begin_card();
+    int shown = 0;
+    const std::FileHandle file = std::open("/config/update/history", O_RDONLY);
+    if (file != fail) {
+        static char text[4096];
+        const std::uint64_t got = std::read(file, text, sizeof(text) - 1);
+        std::close(file);
+        if (got != fail) {
+            text[got] = '\0';
+            // newest first: walk the lines from the end
+            char* end = text + got;
+            while (end > text && shown < 8) {
+                while (end > text && (end[-1] == '\n')) *--end = '\0';
+                char* start = end;
+                while (start > text && start[-1] != '\n') --start;
+                if (*start) {
+                    const bool back = !std::strncmp(start, "went back", 9);
+                    row(back ? "rotate-ccw" : "download", start);
+                    ++shown;
+                }
+                end = start;
+            }
+        }
+    }
+    if (!shown) row("info", "No updates installed on this device yet");
     end_card();
 }
 

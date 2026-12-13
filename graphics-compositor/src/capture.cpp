@@ -18,6 +18,10 @@
 
 #ifdef INSTANTOS_MLIBC
 #include <pthread.h>
+#include <instantos/window.h>
+#include <sys/ioctl.h>
+#include <sys/mman.h>
+#include <unistd.h>
 #endif
 
 namespace {
@@ -133,6 +137,17 @@ struct Session {
     char app[40];
     char what[96];                 // "Entire screen" or the window's title
     bool gpuWarned;
+    // GPU-buffer windows (Vulkan WSI, EGL): the dma-bufs of the surfaces the
+    // window cycles through, mapped for reading (linear XRGB, as the GL
+    // backend imports them).
+    struct GpuMap {
+        std::uint64_t surface;
+        void* address;
+        std::size_t bytes;
+        int fd;
+        std::uint64_t used;   // for replacing the oldest
+    } gpu[8];
+    std::uint64_t gpuUses;
 };
 
 struct Ask {
@@ -371,6 +386,12 @@ void end_session(Session& s, std::uint32_t state, const char* why) {
         write_u64(s.header->copy_ns / 1000000ull);
         write_str(" ms\n");
     }
+#ifdef INSTANTOS_MLIBC
+    for (Session::GpuMap& m : s.gpu) {
+        if (m.address) munmap(m.address, m.bytes);
+        if (m.fd > 0) close(m.fd);
+    }
+#endif
     if (s.headerHandle != fail) std::shared_free(s.headerHandle);
     for (std::uint32_t i = 0; i < ISC_MAX_SLOTS; ++i) {
         if (s.slotHandles[i] != fail) std::shared_free(s.slotHandles[i]);
@@ -557,12 +578,73 @@ Rect cursor_rect(const CursorState& c, const CursorImage* image) {
 
 // Writes the next frame of a session; false when nothing could be written
 // (every other slot is held), so it is tried again next pass.
+// A GPU-buffer surface's pixels: its dma-buf (SurfaceExportBuffer), mapped
+// once per surface and kept while the session lasts (a swapchain cycles
+// through a few). Null where there is no mmap (the native build).
+const std::uint32_t* gpu_pixels(Session& s, const SurfaceCacheEntry& entry) {
+#ifdef INSTANTOS_MLIBC
+    Session::GpuMap* oldest = &s.gpu[0];
+    for (Session::GpuMap& m : s.gpu) {
+        if (m.address && m.surface == entry.id) {
+            m.used = ++s.gpuUses;
+            return static_cast<const std::uint32_t*>(m.address);
+        }
+        if (m.used < oldest->used) oldest = &m;
+    }
+    const std::size_t bytes = static_cast<std::size_t>(entry.info.pitch) * entry.info.height;
+    if (bytes == 0 || entry.info.pitch < entry.info.width * 4) return nullptr;
+    const std::uint64_t handle = std::surface_export_buffer(entry.id);
+    if (std::syscall_failed(handle)) return nullptr;
+    const int fd = instantos_handle_fd(static_cast<long>(handle));
+    if (fd < 0) return nullptr;
+    void* address = mmap(nullptr, bytes, PROT_READ, MAP_SHARED, fd, 0);
+    if (address == MAP_FAILED) {
+        close(fd);
+        return nullptr;
+    }
+    if (oldest->address) munmap(oldest->address, oldest->bytes);
+    if (oldest->fd > 0) close(oldest->fd);
+    *oldest = { entry.id, address, bytes, fd, ++s.gpuUses };
+    if (s.gpuUses == 1) {
+        write_str("[capture] session ");
+        write_u64(s.id);
+        write_str(": the window draws on the GPU, read from its buffers\n");
+    }
+    return static_cast<const std::uint32_t*>(address);
+#else
+    (void)s;
+    (void)entry;
+    return nullptr;
+#endif
+}
+
+int gpu_fd(const Session& s, std::uint64_t surface) {
+    for (const Session::GpuMap& m : s.gpu) {
+        if (m.address && m.surface == surface) return m.fd;
+    }
+    return -1;
+}
+
+// DMA_BUF_IOCTL_SYNC around the CPU's read (the kernel flushes what the GPU
+// wrote out of the way).
+void gpu_sync(int fd, bool start) {
+#ifdef INSTANTOS_MLIBC
+    if (fd < 0) return;
+    struct { std::uint64_t flags; } sync = { (start ? 0u : 4u) | 1u };   // START/END | READ
+    ioctl(fd, 0x40086200, &sync);                                        // _IOW('b', 0, u64)
+#else
+    (void)fd;
+    (void)start;
+#endif
+}
+
 bool produce(Session& s, const CaptureSource& source, const std::WindowInfo* window) {
     isc_header* h = s.header;
     // The source: the scene, or the window's surface.
     const std::uint32_t* src = nullptr;
     std::uint32_t srcPitch = 0, frameW = 0, frameH = 0;
     std::uint32_t* gl = nullptr;
+    int gpuSync = -1;
     if (s.window == 0) {
         frameW = s.width;
         frameH = s.height;
@@ -587,14 +669,20 @@ bool produce(Session& s, const CaptureSource& source, const std::WindowInfo* win
         }
     } else {
         const SurfaceCacheEntry* entry = window ? find_surface_cache(source.cache, window->surfaceID) : nullptr;
-        if (!entry || !entry->valid || entry->info.address == 0) {
-            if (entry && entry->valid && !s.gpuWarned) {
-                s.gpuWarned = true;
-                write_str("[capture] the window draws on the GPU: not captured yet\n");
+        if (!entry || !entry->valid) return true;
+        if (entry->info.address == 0) {
+            src = gpu_pixels(s, *entry);
+            if (!src) {
+                if (!s.gpuWarned) {
+                    s.gpuWarned = true;
+                    write_str("[capture] the window's GPU buffer could not be mapped: not captured\n");
+                }
+                return true;
             }
-            return true;
+            gpuSync = gpu_fd(s, entry->id);
+        } else {
+            src = reinterpret_cast<const std::uint32_t*>(entry->info.address);
         }
-        src = reinterpret_cast<const std::uint32_t*>(entry->info.address);
         srcPitch = entry->info.pitch >= 4 ? entry->info.pitch / 4 : entry->info.width;
         frameW = entry->info.width < s.width ? entry->info.width : s.width;
         frameH = entry->info.height < s.height ? entry->info.height : s.height;
@@ -626,10 +714,12 @@ bool produce(Session& s, const CaptureSource& source, const std::WindowInfo* win
     area.clip(frame);
     // The GL backend draws and reads one box (each draw is a whole pass).
     if (gl && !area.empty() && !source.readScreen(gl, area.bounds(), source.context)) return true;
+    gpu_sync(gpuSync, true);
     for (int i = 0; i < area.count; ++i) {
         copy_area(s.slots[slot], s.width, src, srcPitch, area.part[i]);
         h->bytes_copied += static_cast<std::uint64_t>(area.part[i].width) * area.part[i].height * 4;
     }
+    gpu_sync(gpuSync, false);
     Rect drawn = { 0, 0, 0, 0 };
     if (s.cursor && s.window == 0 && source.cursorImage && source.cursorImage->ready()) {
         drawn = cursor_rect(source.cursor, source.cursorImage).intersect(frame);

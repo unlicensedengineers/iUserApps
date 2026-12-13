@@ -110,6 +110,7 @@ struct InstantosSysdepTags :
 	Fork,
 	Execve,
 	Waitpid,
+	Waitid,
 	Kill,
 	Tgkill,
 	GetPid,

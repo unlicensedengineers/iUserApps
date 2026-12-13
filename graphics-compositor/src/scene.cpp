@@ -393,6 +393,10 @@ void draw_taskbar(ui::Canvas& canvas, const std::WindowInfo* windows, std::uint6
                                            layout.start.y + (layout.start.height - kStartMarkSize) / 2 });
         }
     }
+    // An update waits for the restart: a dot on the button, as on the bell.
+    if (update_ready()) {
+        canvas.fill_circle({ layout.start.x + layout.start.width - 7, layout.start.y + 7 }, 4, t.accent);
+    }
     if (!layout.search.empty()) {
         canvas.fill_rounded(layout.search, t.radius, t.color("taskbar/search", t.subtle));
         if (assets && assets->search.valid()) {
