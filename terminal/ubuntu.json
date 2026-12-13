@@ -1,0 +1,16 @@
+// The Ubuntu bundle, /Apps/Ubuntu: the Terminal (ubuntu.app is its program
+// under another name) running Ubuntu's own bash from the Linux tree at /Linux
+// (the kernel's Linux personality, src/abi/linux.cpp).
+{
+	"name": "Ubuntu",
+	"description": {
+		"default": "Ubuntu's bash and command-line programs, unmodified",
+	},
+	"launch": "ubuntu.app",
+	"icon": "ubuntu.svg",
+	"keywords": ["linux", "ubuntu", "apt", "shell", "bash", "terminal"],
+	"extra": {
+		"window": "Ubuntu",
+		"note": "Linux",
+	},
+}

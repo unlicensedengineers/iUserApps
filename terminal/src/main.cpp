@@ -371,6 +371,15 @@ const char* kShellCandidates[] = {
     nullptr,
 };
 
+// As ubuntu.app (or with --linux): Ubuntu's bash from the Linux tree first,
+// a Linux PATH and Ubuntu's own prompt.
+bool gLinux = false;
+const char* kLinuxShellCandidates[] = {
+    "/Linux/bin/bash",
+    "/bin/bash",
+    nullptr,
+};
+
 // The shell's environment. Without a PATH in it bash makes its own but does not
 // export it, and programs that look themselves up in it fail: gcc could not
 // find its cc1 and cc1plus.
@@ -383,7 +392,8 @@ const char* const* shell_environment() {
     static const char* env[12];
     int n = 0;
     // ~/.local/bin first: the Store installs an account's own programs there.
-    const char* system_path = "/usr/local/bin:/usr/local/sbin:/usr/bin:/usr/sbin:/bin:/sbin";
+    const char* system_path = gLinux ? "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin:/usr/games"
+                                     : "/usr/local/bin:/usr/local/sbin:/usr/bin:/usr/sbin:/bin:/sbin";
     const char* home = getenv("HOME");
     std::size_t p = 0;
     for (const char* c = "PATH="; *c; ++c) path[p++] = *c;
@@ -399,7 +409,7 @@ const char* const* shell_environment() {
     // The design's prompt: user@host: in green, the folder in blue, then $;
     // it names the tab after the folder (the title, OSC 0). A ~/.bashrc
     // that sets its own wins.
-    env[n++] = "PS1=\\[\\e]0;\\w\\a\\]\\[\\e[32m\\]\\u@\\h:\\[\\e[34m\\]\\w\\[\\e[0m\\] \\$ ";
+    if (!gLinux) env[n++] = "PS1=\\[\\e]0;\\w\\a\\]\\[\\e[32m\\]\\u@\\h:\\[\\e[34m\\]\\w\\[\\e[0m\\] \\$ ";
     const char* const names[] = { "HOME", "USER", "LOGNAME", "SHELL", "LANG" };
     for (int i = 0; i < 5; ++i) {
         const char* value = getenv(names[i]);
@@ -425,6 +435,7 @@ char gCommand[1024] = {};
 // stderr and moves to it (a candidate that cannot start leaves it here).
 std::uint64_t spawn_shell(std::Handle slaveFd) {
     std::uint64_t pid = fail;
+    const char** kShellCandidates = gLinux ? kLinuxShellCandidates : ::kShellCandidates;
     for (int i = 0; kShellCandidates[i] != nullptr; ++i) {
         char script[sizeof(gCommand) + 32];
         std::size_t n = 0;
@@ -1355,10 +1366,20 @@ class TerminalWindow : public ui::Window {
 }  // namespace
 
 int main(int argc, char** argv) {
+    if (argc > 0) {
+        const char* base = argv[0];
+        for (const char* c = argv[0]; *c; ++c) if (*c == '/') base = c + 1;
+        gLinux = std::strcmp(base, "ubuntu.app") == 0;
+    }
+    if (argc > 1 && std::strcmp(argv[1], "--linux") == 0) {
+        gLinux = true;
+        ++argv;
+        --argc;
+    }
     if (argc > 2 && std::strcmp(argv[1], "-c") == 0) {
         std::size_t n = 0;
         for (const char* p = argv[2]; *p && n + 1 < sizeof(gCommand); ++p) gCommand[n++] = *p;
         gCommand[n] = '\0';
     }
-    return ui::run<TerminalWindow>({ .width = 1238, .height = 766, .title = "Terminal" });
+    return ui::run<TerminalWindow>({ .width = 1238, .height = 766, .title = gLinux ? "Ubuntu" : "Terminal" });
 }
