@@ -30,6 +30,9 @@ libc_sources += files(
   'syscall.cpp',
   'sysdeps.cpp',
 )
+if host_machine.system() == 'zandex'
+  libc_sources += files('zandex_compat.cpp')
+endif
 libc_include_dirs += include_directories('include')
 
 if not no_headers
@@ -98,7 +101,9 @@ endif
 if not headers_only
   custom_target('crt1',
     build_by_default: true,
-    command: c_compiler.cmd_array() + ['-c', '-o', '@OUTPUT@', '@INPUT@'],
+    # The native build's start-up code carries the native ABI's note.
+    command: c_compiler.cmd_array() + (host_machine.system() == 'zandex' ? ['-DZANDEX_NATIVE'] : [])
+             + ['-c', '-o', '@OUTPUT@', '@INPUT@'],
     input: 'crt1.S',
     output: 'crt1.o',
     install: true,

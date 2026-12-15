@@ -124,6 +124,7 @@ extern "C" long __do_syscall2(long, long, long);
 extern "C" long __do_syscall3(long, long, long, long);
 extern "C" long __do_syscall4(long, long, long, long, long);
 extern "C" long __do_syscall5(long, long, long, long, long, long);
+#include "native.hpp"
 
 // Signal-return trampoline. mlibc does not supply an sa_restorer, so the kernel
 // would otherwise have a signal handler "return" to a garbage/uninitialised
@@ -365,7 +366,11 @@ enum {
     kFtSocket = 6,
 };
 
-constexpr int kMaxDirs = 32;
+// Streams come in chunks of 32, made as needed: remove_dir_all keeps one open
+// per level of a tree (std's tests go 41 deep), and a fixed 32 ran out.
+constexpr int kDirChunk = 32;
+constexpr int kMaxDirChunks = 128;
+constexpr int kMaxDirs = kDirChunk * kMaxDirChunks;
 // The kernel's readdir has no offset, so a snapshot must hold the whole
 // directory. It starts at 256 entries and grows until the kernel returns fewer
 // than asked for: a fixed 256 cut binutils' bfd/ (~450 entries) short, and
@@ -399,21 +404,46 @@ void free_dir_entries(DirStream& dir) {
 
 // constinit + value-initialization keeps this in .bss with no static
 // constructor; see the note on fdTable above.
-constinit DirStream dirStreams[kMaxDirs] = {};
+constinit DirStream firstDirStreams[kDirChunk] = {};
+constinit DirStream* dirChunks[kMaxDirChunks] = {firstDirStreams};
+
+// The stream in a slot, or null when its chunk was never made.
+DirStream* dir_at(int slot) {
+    if (slot < 0 || slot >= kMaxDirs) return nullptr;
+    DirStream* chunk = __atomic_load_n(&dirChunks[slot / kDirChunk], __ATOMIC_ACQUIRE);
+    return chunk ? &chunk[slot % kDirChunk] : nullptr;
+}
+
+DirStream* dir_chunk_make(int c) {
+    DirStream* chunk = __atomic_load_n(&dirChunks[c], __ATOMIC_ACQUIRE);
+    if (chunk) return chunk;
+    auto* fresh = static_cast<DirStream*>(getAllocator().allocate(sizeof(DirStream) * kDirChunk));
+    if (!fresh) return nullptr;
+    memset(fresh, 0, sizeof(DirStream) * kDirChunk);   // every field's default is zero
+    DirStream* expected = nullptr;
+    if (!__atomic_compare_exchange_n(&dirChunks[c], &expected, fresh, false,
+                                     __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+        getAllocator().free(fresh);   // another thread made it first
+        return expected;
+    }
+    return fresh;
+}
 
 int alloc_dir_stream(const char* path) {
     for (int i = 0; i < kMaxDirs; ++i) {
-        if (!__atomic_exchange_n(&dirStreams[i].inUse, true, __ATOMIC_ACQ_REL)) {
-            dirStreams[i].loaded = false;
-            dirStreams[i].fromFd = false;
-            dirStreams[i].ownerFd = 0;
-            dirStreams[i].cursor = 0;
-            dirStreams[i].count = 0;
+        if (i % kDirChunk == 0 && !dir_chunk_make(i / kDirChunk)) return -1;
+        DirStream* d = dir_at(i);
+        if (!__atomic_exchange_n(&d->inUse, true, __ATOMIC_ACQ_REL)) {
+            d->loaded = false;
+            d->fromFd = false;
+            d->ownerFd = 0;
+            d->cursor = 0;
+            d->count = 0;
             size_t j = 0;
-            for (; path[j] != '\0' && j + 1 < sizeof(dirStreams[i].path); ++j) {
-                dirStreams[i].path[j] = path[j];
+            for (; path[j] != '\0' && j + 1 < sizeof(d->path); ++j) {
+                d->path[j] = path[j];
             }
-            dirStreams[i].path[j] = '\0';
+            d->path[j] = '\0';
             return i;
         }
     }
@@ -423,7 +453,9 @@ int alloc_dir_stream(const char* path) {
 // Find the directory snapshot owned by a real fd (fdopendir), or -1.
 int find_dir_stream_by_fd(int fd) {
     for (int i = 0; i < kMaxDirs; ++i) {
-        if (dirStreams[i].inUse && dirStreams[i].fromFd && dirStreams[i].ownerFd == fd) {
+        DirStream* d = dir_at(i);
+        if (!d) break;   // chunks are made in order
+        if (d->inUse && d->fromFd && d->ownerFd == fd) {
             return i;
         }
     }
@@ -638,20 +670,22 @@ int Sysdeps<Close>::operator()(int fd) {
     // in-memory stream freed; they have no kernel fd backing them.
     if (fd >= kDirHandleBase) {
         int slot = fd - kDirHandleBase;
-        if (slot < 0 || slot >= kMaxDirs || !dirStreams[slot].inUse) return EBADF;
-        free_dir_entries(dirStreams[slot]);
-        dirStreams[slot].loaded = false;
-        __atomic_store_n(&dirStreams[slot].inUse, false, __ATOMIC_RELEASE);
+        DirStream* d = dir_at(slot);
+        if (!d || !d->inUse) return EBADF;
+        free_dir_entries(*d);
+        d->loaded = false;
+        __atomic_store_n(&d->inUse, false, __ATOMIC_RELEASE);
         return 0;
     }
     // A real fd may also own an fdopendir() directory snapshot (see ReadEntries);
     // release it here so closedir(fdopendir(fd)) does not leak a DirStream slot.
     int dslot = find_dir_stream_by_fd(fd);
     if (dslot >= 0) {
-        free_dir_entries(dirStreams[dslot]);
-        dirStreams[dslot].loaded = false;
-        dirStreams[dslot].fromFd = false;
-        __atomic_store_n(&dirStreams[dslot].inUse, false, __ATOMIC_RELEASE);
+        DirStream* d = dir_at(dslot);
+        free_dir_entries(*d);
+        d->loaded = false;
+        d->fromFd = false;
+        __atomic_store_n(&d->inUse, false, __ATOMIC_RELEASE);
     }
     long handle = handle_for_fd(fd);
     if (handle < 0) return EBADF;
@@ -712,7 +746,7 @@ int Sysdeps<ReadEntries>::operator()(int handle, void* buffer, size_t max_size, 
     if (handle >= kDirHandleBase) {
         // opendir(path): high handle indexes the DirStream table directly.
         slot = handle - kDirHandleBase;
-        if (slot < 0 || slot >= kMaxDirs || !dirStreams[slot].inUse) return EBADF;
+        if (!dir_at(slot) || !dir_at(slot)->inUse) return EBADF;
     } else {
         // fdopendir(fd): mlibc stored a real fd in DIR::__handle. Directory
         // iteration is path-based here, so recover the fd's path (fd->path
@@ -726,12 +760,12 @@ int Sysdeps<ReadEntries>::operator()(int handle, void* buffer, size_t max_size, 
             if (!p) return e;
             slot = alloc_dir_stream(p);
             if (slot < 0) return EMFILE;
-            dirStreams[slot].fromFd = true;
-            dirStreams[slot].ownerFd = handle;
+            dir_at(slot)->fromFd = true;
+            dir_at(slot)->ownerFd = handle;
         }
     }
 
-    DirStream& dir = dirStreams[slot];
+    DirStream& dir = *dir_at(slot);
 
     // Snapshot the whole directory on first read.
     if (!dir.loaded) {
@@ -1109,8 +1143,9 @@ int Sysdeps<Flock>::operator()(int fd, int options) {
 }
 
 [[noreturn]] void Sysdeps<Exit>::operator()(int status) {
-    __do_syscall1(INSTANTOS_SYS_EXIT, status);
-    __builtin_unreachable();
+    // Never past it: had the kernel ever come back, the code ran on into the
+    // next function, whose return jumped to a stack address.
+    for (;;) __do_syscall1(INSTANTOS_SYS_EXIT, status);
 }
 
 // The process's id, also in its threads (GetPID is the thread's).
@@ -1947,6 +1982,18 @@ extern "C" [[gnu::visibility("default")]] int __instantos_spawn(pid_t* pid, cons
         const char* cwd;
     };
     constexpr int kMax = 256;   // more open fds than this: the fork path
+#ifdef ZANDEX_NATIVE
+    // The child starts in our working directory, which is ours alone, and a
+    // relative program path is from it too.
+    char here[zandex::kPathMax];
+    if (!cwd || !*cwd) {
+        if (zandex::do_getcwd(here, sizeof(here)) == 0) cwd = here;
+    }
+    char program[zandex::kPathMax];
+    long pathError = 0;
+    path = zandex::absolute(path, program, &pathError);
+    if (!path) return static_cast<int>(-pathError);
+#endif
     StartupHandle handles[kMax];
     int n = 0;
     for (int fd = 0; fd < count; ++fd) {
@@ -2022,6 +2069,33 @@ int Sysdeps<Waitid>::operator()(idtype_t idtype, id_t id, siginfo_t* info, int o
 }
 
 int Sysdeps<Execve>::operator()(const char* path, char* const argv[], char* const envp[]) {
+#if defined(ZANDEX_NATIVE) && !defined(MLIBC_BUILDING_RTLD)
+    // Native programs cannot replace their image: the program runs as a child
+    // with every fd not marked close-on-exec, and this process ends with its
+    // status (what Windows' C library does for exec).
+    {
+        constexpr int kMaxMap = 256;
+        int map[kMaxMap];
+        const int top = fd_top();
+        if (top > kMaxMap) return EMFILE;
+        for (int fd = 0; fd < top; ++fd) {
+            const long handle = handle_for_fd(fd);
+            if (handle < 0) { map[fd] = -1; continue; }
+            const long flags = fd < 3 ? 0 : zandex::ctl(handle, 5);
+            map[fd] = (flags > 0 && (flags & 1)) ? -1 : fd;
+        }
+        pid_t child = 0;
+        if (int e = __instantos_spawn(&child, path, argv, envp, map, top, nullptr); e) return e;
+        int status = 0;
+        long r;
+        do {
+            r = __do_syscall3(INSTANTOS_SYS_WAIT, child, reinterpret_cast<long>(&status), 0);
+        } while (r == -EINTR);
+        const int code = WIFSIGNALED(status) ? 128 + WTERMSIG(status) : WEXITSTATUS(status);
+        __do_syscall1(INSTANTOS_SYS_EXIT, code);
+        __builtin_unreachable();
+    }
+#endif
     // There is no /proc: a program starting itself again (Chromium's helper
     // processes) gets its own path, as readlink("/proc/self/exe") answers it.
 #ifndef MLIBC_BUILDING_RTLD
@@ -2488,6 +2562,7 @@ int Sysdeps<Utimensat>::operator()(int dirfd, const char* pathname,
     //     path with EINVAL, so it must not be used for this case.
     const bool byHandle = (pathname == nullptr);
     char buf[512];
+    bool linkItself = false;     // AT_SYMLINK_NOFOLLOW on a symlink
     long target;                 // absolute-path pointer, or a kernel fd handle
     if (byHandle) {
         target = handle_for_fd(dirfd);
@@ -2497,16 +2572,14 @@ int Sysdeps<Utimensat>::operator()(int dirfd, const char* pathname,
         const char* p = at_resolve(dirfd, pathname, buf, sizeof(buf), &rerr);
         if (!p) return rerr;
         target = reinterpret_cast<long>(p);
-        // The kernel's Utime follows links and a link has no times of its own
-        // here: AT_SYMLINK_NOFOLLOW on a symlink is EOPNOTSUPP, which GNU tar
-        // ignores for links. Following it instead set the target's times, or
-        // failed (ENOENT) on a link extracted before its target, and tar
-        // exited 2 unpacking the toolchain tarball.
+        // AT_SYMLINK_NOFOLLOW on a symlink sets the link's own times (the
+        // kernel's mode 2). Following it set the target's times, or failed
+        // (ENOENT) on a link extracted before its target.
         if (flags & AT_SYMLINK_NOFOLLOW) {
             instantos_stat ls;
             long lret = __do_syscall2(INSTANTOS_SYS_LSTAT, target, reinterpret_cast<long>(&ls));
             if (int e = sc_error(lret); e) return e;
-            if ((ls.k_mode & 0170000) == 0120000) return EOPNOTSUPP;
+            if ((ls.k_mode & 0170000) == 0120000) linkItself = true;
         }
     }
 
@@ -2551,7 +2624,7 @@ int Sysdeps<Utimensat>::operator()(int dirfd, const char* pathname,
     }
 
     // sys_utime(target = path pointer or fd handle, atime, mtime, byHandle)
-    long ret = __do_syscall4(INSTANTOS_SYS_UTIME, target, atime, mtime, byHandle ? 1 : 0);
+    long ret = __do_syscall4(INSTANTOS_SYS_UTIME, target, atime, mtime, byHandle ? 1 : (linkItself ? 2 : 0));
     return sc_error(ret);
 }
 
@@ -2760,8 +2833,19 @@ struct instantos_socket_message {
     unsigned long handles;
     unsigned int handleCount;
     unsigned int flags;
+    unsigned long name;          // with kMsgHasName: a sockaddr_un (datagrams)
+    unsigned int nameLength;
+    unsigned int reserved;
+    int credPid;                 // recv: SCM_CREDENTIALS when credValid
+    unsigned int credUid;
+    unsigned int credGid;
+    unsigned int credValid;
 };
 
+constexpr unsigned int kMsgHasName = 0x80000000u;
+#ifndef SCM_CREDENTIALS
+#define SCM_CREDENTIALS 2
+#endif
 constexpr int kMaxPassedFds = 253;   // SCM_MAX_FD
 
 size_t iov_total(const struct msghdr* hdr) {
@@ -2806,7 +2890,11 @@ int unix_msg_send(long handle, const struct msghdr* hdr, int flags, ssize_t* len
     m.length = size;
     m.handles = reinterpret_cast<unsigned long>(handles);
     m.handleCount = count;
-    m.flags = 0;
+    m.flags = kMsgHasName;
+    m.name = hdr->msg_namelen ? reinterpret_cast<unsigned long>(hdr->msg_name) : 0;
+    m.nameLength = hdr->msg_name ? hdr->msg_namelen : 0;
+    m.reserved = 0;
+    m.credValid = 0;   // SCM_CREDENTIALS sent are not checked: the kernel reports the real ones
     long ret = __do_syscall3(INSTANTOS_SYS_SOCKET_SENDMSG, handle, reinterpret_cast<long>(&m), flags);
     if (bounce) getAllocator().free(bounce);
     int e = sc_error(ret);
@@ -2836,7 +2924,11 @@ int unix_msg_recv(long handle, struct msghdr* hdr, int flags, ssize_t* length) {
     m.length = size;
     m.handles = reinterpret_cast<unsigned long>(handles);
     m.handleCount = capacity;
-    m.flags = 0;
+    m.flags = kMsgHasName;
+    m.name = reinterpret_cast<unsigned long>(hdr->msg_name);
+    m.nameLength = hdr->msg_name ? hdr->msg_namelen : 0;
+    m.reserved = 0;
+    m.credValid = 0;
     long ret = __do_syscall3(INSTANTOS_SYS_SOCKET_RECVMSG, handle, reinterpret_cast<long>(&m), flags);
     int e = sc_error(ret);
     if (e) {
@@ -2876,8 +2968,23 @@ int unix_msg_recv(long handle, struct msghdr* hdr, int flags, ssize_t* length) {
             if (controlUsed > hdr->msg_controllen) controlUsed = hdr->msg_controllen;
         }
     }
+    if (m.credValid) {
+        // SO_PASSCRED: struct ucred after the descriptors, if there is room.
+        struct { int pid; unsigned int uid; unsigned int gid; } cred = {m.credPid, m.credUid, m.credGid};
+        const size_t need = CMSG_SPACE(sizeof(cred));
+        if (hdr->msg_control && controlUsed + need <= hdr->msg_controllen) {
+            auto* c = reinterpret_cast<struct cmsghdr*>(static_cast<char*>(hdr->msg_control) + controlUsed);
+            c->cmsg_level = SOL_SOCKET;
+            c->cmsg_type = SCM_CREDENTIALS;
+            c->cmsg_len = CMSG_LEN(sizeof(cred));
+            memcpy(CMSG_DATA(c), &cred, sizeof(cred));
+            controlUsed += need;
+        } else {
+            msgFlags |= MSG_CTRUNC;
+        }
+    }
     hdr->msg_controllen = controlUsed;
-    hdr->msg_namelen = 0;
+    hdr->msg_namelen = hdr->msg_name ? m.nameLength : 0;
     hdr->msg_flags = msgFlags;
     if (length) *length = ret;
     return 0;
@@ -3002,6 +3109,17 @@ int Sysdeps<Sendto>::operator()(int fd, const void* buffer, size_t size, int fla
                                 ssize_t* length) {
     long handle = handle_for_fd(fd);
     if (handle < 0) return EBADF;
+    if (sock_addr && addr_length >= sizeof(sa_family_t) && sock_addr->sa_family == AF_UNIX) {
+        // An AF_UNIX datagram to a name goes through the message call, which carries it.
+        struct iovec iov = {const_cast<void*>(buffer), size};
+        struct msghdr hdr = {};
+        hdr.msg_name = const_cast<struct sockaddr*>(sock_addr);
+        hdr.msg_namelen = addr_length;
+        hdr.msg_iov = &iov;
+        hdr.msg_iovlen = 1;
+        if (int u = unix_msg_send(handle, &hdr, flags, length); u >= 0) return u;
+        return EAFNOSUPPORT;
+    }
     long ret = socket_send_one(handle, buffer, size, flags, sock_addr, addr_length);
     if (int e = sc_error(ret); e) return e;
     if (length) *length = ret;
@@ -3013,6 +3131,20 @@ int Sysdeps<Recvfrom>::operator()(int fd, void* buffer, size_t size, int flags,
                                   ssize_t* length) {
     long handle = handle_for_fd(fd);
     if (handle < 0) return EBADF;
+    if (sock_addr && addr_length) {
+        // AF_UNIX reports the sender through the message call; other sockets
+        // answer it with EOPNOTSUPP at once and go on below.
+        struct iovec iov = {buffer, size};
+        struct msghdr hdr = {};
+        hdr.msg_name = sock_addr;
+        hdr.msg_namelen = *addr_length;
+        hdr.msg_iov = &iov;
+        hdr.msg_iovlen = 1;
+        if (int u = unix_msg_recv(handle, &hdr, flags, length); u >= 0) {
+            if (u == 0) *addr_length = hdr.msg_namelen;
+            return u;
+        }
+    }
     long ret = socket_recv_one(handle, buffer, size, flags, sock_addr, addr_length);
     if (int e = sc_error(ret); e) return e;
     if (length) *length = ret;
@@ -3369,10 +3501,17 @@ long linux_futex(long uaddr, long op, long val, long timeoutPtr, long uaddr2, lo
     if (cmd == kWaitBitset) {   // absolute: what is left of it
         struct timespec now;
         clock_gettime((op & kClockRealtime) ? CLOCK_REALTIME : CLOCK_MONOTONIC, &now);
-        long long ns = (ts->tv_sec - now.tv_sec) * 1000000000LL + (ts->tv_nsec - now.tv_nsec);
-        if (ns <= 0) return futex_result(ETIMEDOUT);
-        rel.tv_sec = ns / 1000000000LL;
-        rel.tv_nsec = ns % 1000000000LL;
+        // Seconds and nanoseconds apart: a far deadline (std's for
+        // Duration::MAX) would overflow as one count of nanoseconds.
+        long long secs = ts->tv_sec - now.tv_sec;
+        long nsec = ts->tv_nsec - now.tv_nsec;
+        if (nsec < 0) {
+            nsec += 1000000000L;
+            --secs;
+        }
+        if (secs < 0 || (secs == 0 && nsec == 0)) return futex_result(ETIMEDOUT);
+        rel.tv_sec = secs;
+        rel.tv_nsec = nsec;
     }
     return futex_result(mlibc::sysdep<FutexWait>(word, static_cast<int>(val), &rel));
 }
