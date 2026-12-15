@@ -15,6 +15,10 @@
 #include <stdlib.h>
 #include <string.h>
 #include <time.h>
+#include <net/if.h>
+#include <sys/ioctl.h>
+#include <sys/socket.h>
+#include <unistd.h>
 
 #include "instantos_net.h"
 
@@ -111,6 +115,67 @@ static int set_dns(int count, char** servers) {
     return write_resolver(servers, count);
 }
 
+/* SIOCETHTOOL, as Linux's ethtool asks it (uapi <linux/ethtool.h> layouts). */
+#define SIOCETHTOOL_REQ 0x8946
+struct et_drvinfo {
+    unsigned int cmd;
+    char driver[32], version[32], fw_version[32], bus_info[32], erom_version[32];
+    char reserved2[12];
+    unsigned int n_priv_flags, n_stats, testinfo_len, eedump_len, regdump_len;
+};
+struct et_link_settings {
+    unsigned int cmd, speed;
+    unsigned char duplex, port, phy_address, autoneg, mdio_support, eth_tp_mdix, eth_tp_mdix_ctrl;
+    signed char link_mode_masks_nwords;
+    unsigned char rest[32];
+    unsigned int masks[3 * 127];
+};
+
+static int ethtool(int s, const char* ifname, void* cmd) {
+    struct ifreq ifr;
+    memset(&ifr, 0, sizeof(ifr));
+    strncpy(ifr.ifr_name, ifname, IFNAMSIZ - 1);
+    ifr.ifr_data = (char*)cmd;
+    return ioctl(s, SIOCETHTOOL_REQ, &ifr);
+}
+
+/* The driver's name and the link's speed and duplex, where it says them. */
+static void show_link(const char* ifname, int link_up) {
+    int s = socket(AF_INET, SOCK_DGRAM, 0);
+    if (s < 0) return;
+    struct et_drvinfo d;
+    memset(&d, 0, sizeof(d));
+    d.cmd = 0x03;   /* ETHTOOL_GDRVINFO */
+    if (ethtool(s, ifname, &d) == 0) {
+        printf("  driver   %s", d.driver);
+        if (d.version[0]) printf(" %s", d.version);
+        if (d.bus_info[0]) printf(" (%s)", d.bus_info);
+        if (d.fw_version[0]) printf(", firmware %s", d.fw_version);
+        printf("\n");
+    }
+    static struct et_link_settings l;
+    memset(&l, 0, sizeof(l));
+    l.cmd = 0x4c;   /* ETHTOOL_GLINKSETTINGS: first asks how long the masks are */
+    if (ethtool(s, ifname, &l) == 0 && l.link_mode_masks_nwords < 0) {
+        signed char n = (signed char)-l.link_mode_masks_nwords;
+        memset(&l, 0, sizeof(l));
+        l.cmd = 0x4c;
+        l.link_mode_masks_nwords = n;
+        if (ethtool(s, ifname, &l) == 0 && l.link_mode_masks_nwords == n) {
+            if (link_up && l.speed != 0xffffffffu && l.speed != 0)
+                printf("  speed    %u Mb/s, %s duplex%s\n", l.speed,
+                       l.duplex == 1 ? "full" : l.duplex == 0 ? "half" : "unknown",
+                       l.autoneg ? ", negotiated" : "");
+            else
+                printf("  speed    none (no link)\n");
+            close(s);
+            return;
+        }
+    }
+    printf("  speed    unknown (the driver does not say)\n");
+    close(s);
+}
+
 static void show(void) {
     struct net_config c;
     if (get_config(&c, 0, 0) != 0) exit(1);
@@ -123,6 +188,7 @@ static void show(void) {
            link == 1 ? "up" : "down");
     if (have_nic == 0) {
         printf("  ether    %02x:%02x:%02x:%02x:%02x:%02x\n", mac[0], mac[1], mac[2], mac[3], mac[4], mac[5]);
+        show_link("eth0", link == 1);
     }
     if (!(c.flags & NET_CONFIG_UP)) {
         printf("  inet     none (%s)\n", "no address: waiting for DHCP or down");

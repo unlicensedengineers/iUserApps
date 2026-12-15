@@ -296,6 +296,8 @@ public:
     } sound_ = {};
     std::NetConfig net_ = {};
     bool netOk_ = false;
+    std::NetLinkInfo link_ = {};   // the driver and the link's speed (NetLinkInfo)
+    bool linkOk_ = false;
     std::uint8_t mac_[6] = {};
     bool hasMac_ = false;
     bool editingIp_ = false;

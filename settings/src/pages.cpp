@@ -351,8 +351,19 @@ void SettingsApp::set_volume(int volume, int mute) {
     sound_.reply.master_mute = reply.master_mute;
 }
 
+// "1000 Mb/s, full duplex", or "" when the driver does not say.
+static void link_speed_text(char* out, std::size_t size, const std::NetLinkInfo& l) {
+    out[0] = '\0';
+    if (!l.speedMbps) return;
+    append_u64(out, size, l.speedMbps);
+    append(out, size, " Mb/s");
+    if (l.duplex <= 1) append(out, size, l.duplex ? ", full duplex" : ", half duplex");
+}
+
 void SettingsApp::read_network() {
     netOk_ = net_get(&net_);
+    link_ = {};
+    linkOk_ = !sys_failed(sys(std::Syscall::NetLinkInfo, 0, reinterpret_cast<std::uint64_t>(&link_)));
     hasMac_ = !sys_failed(sys(std::Syscall::NetGetMAC, reinterpret_cast<std::uint64_t>(mac_))) &&
               (mac_[0] | mac_[1] | mac_[2] | mac_[3] | mac_[4] | mac_[5]) != 0;
 }
@@ -1892,7 +1903,13 @@ void SettingsApp::build_ethernet() {
     if (netOk_) {
         copy(headline, sizeof(headline), connected ? "Connected" : net_.linkUp ? "Getting an address\xE2\x80\xA6" : "Not connected");
         copy(detail, sizeof(detail), "Driver ");
-        append(detail, sizeof(detail), net_.device[0] ? net_.device : "unknown");
+        append(detail, sizeof(detail), linkOk_ && link_.driver[0] ? link_.driver : net_.device[0] ? net_.device : "unknown");
+        char speed[48];
+        if (linkOk_) link_speed_text(speed, sizeof(speed), link_);
+        if (linkOk_ && speed[0]) {
+            append(detail, sizeof(detail), " \xC2\xB7 ");
+            append(detail, sizeof(detail), speed);
+        }
         if (hasMac_) {
             char mac[24];
             mac_text(mac, sizeof(mac), mac_);
@@ -1914,7 +1931,13 @@ void SettingsApp::build_ethernet() {
     copyDetails->set_bounds({ columnWidth_ - 17 - 132, 23, 132, 32 });
     copyDetails->on_click = [this] {
         char text[512] = "Ethernet\nDriver: ";
-        append(text, sizeof(text), net_.device);
+        append(text, sizeof(text), linkOk_ && link_.driver[0] ? link_.driver : net_.device);
+        char speed[48];
+        if (linkOk_) link_speed_text(speed, sizeof(speed), link_);
+        if (linkOk_ && speed[0]) {
+            append(text, sizeof(text), "\nSpeed: ");
+            append(text, sizeof(text), speed);
+        }
         if (hasMac_) {
             char mac[24];
             mac_text(mac, sizeof(mac), mac_);
@@ -2219,8 +2242,21 @@ void SettingsApp::build_network_advanced() {
     heading("Hardware and connection properties");
     begin_card();
     auto value_row = [this](const char* title, const char* value) { row(nullptr, title)->set_value(value); };
-    value_row("Driver", netOk_ && net_.device[0] ? net_.device : "None");
     char text[64] = {};
+    if (linkOk_ && link_.driver[0]) {
+        copy(text, sizeof(text), link_.driver);
+        if (link_.version[0]) {
+            append(text, sizeof(text), " ");
+            append(text, sizeof(text), link_.version);
+        }
+    }
+    value_row("Driver", text[0] ? text : netOk_ && net_.device[0] ? net_.device : "None");
+    if (linkOk_ && link_.bus[0]) value_row("Bus address", link_.bus);
+    if (linkOk_ && link_.firmware[0]) value_row("Firmware", link_.firmware);
+    text[0] = '\0';
+    if (linkOk_) link_speed_text(text, sizeof(text), link_);
+    value_row("Link speed", text[0] ? text : netOk_ && net_.linkUp ? "Not reported by the driver" : "No link");
+    text[0] = '\0';
     if (hasMac_) mac_text(text, sizeof(text), mac_);
     value_row("Physical address (MAC)", hasMac_ ? text : "None");
     value_row("Link", netOk_ && net_.linkUp ? "Up" : "Down");
