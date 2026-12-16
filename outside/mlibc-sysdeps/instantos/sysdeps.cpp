@@ -3882,3 +3882,136 @@ extern "C" [[gnu::visibility("default")]] int eventfd_write(int fd, uint64_t val
     return write(fd, &value, sizeof(value)) == sizeof(value) ? 0 : -1;
 }
 #endif  // !MLIBC_BUILDING_RTLD
+
+// --- POSIX timers (the kernel's PosixTimer, 198) ----------------------------
+//
+// timer_t is the kernel's timer id. SIGEV_SIGNAL, SIGEV_NONE and
+// SIGEV_THREAD_ID are the kernel's own; SIGEV_THREAD is a helper thread per
+// timer (as musl does it): the kernel sends kTimerSignal to that thread alone
+// (SIGEV_THREAD_ID), which waits for it with every signal blocked and calls
+// the function. timer_delete marks the helper and wakes it to end.
+// sigev_notify_attributes is not used (the helper is detached).
+#ifndef MLIBC_BUILDING_RTLD
+#include <pthread.h>
+#include <signal.h>
+#include <stdint.h>
+
+namespace {
+struct KernelSigEvent {
+    unsigned long value;
+    int signo;
+    int notify;
+    int tid;
+    int pad;
+};
+constexpr int kTimerSignal = 33;   // after SIGCANCEL (32), before SIGRTMIN (35)
+constexpr int kMaxPosixTimers = 32;
+
+struct ThreadTimer {
+    void (*function)(union sigval);
+    union sigval value;
+    int tid;
+    int ready;
+    int deleting;
+};
+ThreadTimer* thread_timers[kMaxPosixTimers];
+
+void* timer_thread(void* arg) {
+    auto* t = static_cast<ThreadTimer*>(arg);
+    sigset_t all;
+    sigfillset(&all);
+    pthread_sigmask(SIG_BLOCK, &all, nullptr);
+    t->tid = static_cast<int>(mlibc::Sysdeps<GetTid>{}());
+    __atomic_store_n(&t->ready, 1, __ATOMIC_RELEASE);
+    sigset_t one;
+    sigemptyset(&one);
+    sigaddset(&one, kTimerSignal);
+    for (;;) {
+        siginfo_t info;
+        const int sig = sigwaitinfo(&one, &info);
+        if (__atomic_load_n(&t->deleting, __ATOMIC_ACQUIRE)) break;
+        if (sig == kTimerSignal && info.si_code == SI_TIMER) t->function(t->value);
+    }
+    getAllocator().free(t);
+    return nullptr;
+}
+
+long posix_timer(long op, long a, long b, long c, long d) {
+    return __do_syscall5(INSTANTOS_SYS_POSIX_TIMER, op, a, b, c, d);
+}
+}  // namespace
+
+namespace mlibc {
+
+int Sysdeps<TimerCreate>::operator()(clockid_t clk, struct sigevent* __restrict evp, timer_t* __restrict res) {
+    KernelSigEvent k{};
+    ThreadTimer* helper = nullptr;
+    if (evp && evp->sigev_notify == SIGEV_THREAD) {
+        if (!evp->sigev_notify_function) return EINVAL;
+        helper = static_cast<ThreadTimer*>(getAllocator().allocate(sizeof(ThreadTimer)));
+        if (!helper) return EAGAIN;
+        memset(helper, 0, sizeof(*helper));
+        helper->function = evp->sigev_notify_function;
+        helper->value = evp->sigev_value;
+        pthread_attr_t attr;
+        pthread_attr_init(&attr);
+        pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED);
+        pthread_t thread;
+        const int e = pthread_create(&thread, &attr, timer_thread, helper);
+        pthread_attr_destroy(&attr);
+        if (e) {
+            getAllocator().free(helper);
+            return EAGAIN;
+        }
+        while (!__atomic_load_n(&helper->ready, __ATOMIC_ACQUIRE)) sched_yield();
+        k = KernelSigEvent{reinterpret_cast<unsigned long>(evp->sigev_value.sival_ptr), kTimerSignal,
+                           SIGEV_THREAD_ID, helper->tid, 0};
+    } else if (evp) {
+        k = KernelSigEvent{reinterpret_cast<unsigned long>(evp->sigev_value.sival_ptr), evp->sigev_signo,
+                           evp->sigev_notify, evp->sigev_notify_thread_id, 0};
+    }
+    const long id = posix_timer(0, clk, evp ? reinterpret_cast<long>(&k) : 0, 0, 0);
+    if (int e = sc_error(id); e) {
+        if (helper) {
+            __atomic_store_n(&helper->deleting, 1, __ATOMIC_RELEASE);
+            Sysdeps<Tgkill>{}(getpid(), helper->tid, kTimerSignal);
+        }
+        return e;
+    }
+    if (id >= 0 && id < kMaxPosixTimers) __atomic_store_n(&thread_timers[id], helper, __ATOMIC_RELEASE);
+    *res = reinterpret_cast<timer_t>(static_cast<uintptr_t>(id));
+    return 0;
+}
+
+int Sysdeps<TimerSettime>::operator()(timer_t t, int flags, const struct itimerspec* __restrict val,
+                                      struct itimerspec* __restrict old) {
+    return sc_error(posix_timer(1, reinterpret_cast<long>(t), flags, reinterpret_cast<long>(val),
+                                reinterpret_cast<long>(old)));
+}
+
+int Sysdeps<TimerGettime>::operator()(timer_t t, struct itimerspec* val) {
+    return sc_error(posix_timer(2, reinterpret_cast<long>(t), reinterpret_cast<long>(val), 0, 0));
+}
+
+int Sysdeps<TimerGetoverrun>::operator()(timer_t t, int* out) {
+    const long r = posix_timer(3, reinterpret_cast<long>(t), 0, 0, 0);
+    if (int e = sc_error(r); e) return e;
+    *out = static_cast<int>(r);
+    return 0;
+}
+
+int Sysdeps<TimerDelete>::operator()(timer_t t) {
+    const long id = reinterpret_cast<long>(t);
+    if (int e = sc_error(posix_timer(4, id, 0, 0, 0)); e) return e;
+    if (id >= 0 && id < kMaxPosixTimers) {
+        ThreadTimer* helper = __atomic_exchange_n(&thread_timers[id], nullptr, __ATOMIC_ACQ_REL);
+        if (helper) {
+            __atomic_store_n(&helper->deleting, 1, __ATOMIC_RELEASE);
+            Sysdeps<Tgkill>{}(getpid(), helper->tid, kTimerSignal);
+        }
+    }
+    return 0;
+}
+
+}  // namespace mlibc
+#endif  // !MLIBC_BUILDING_RTLD
