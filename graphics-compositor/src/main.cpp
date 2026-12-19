@@ -453,9 +453,32 @@ private:
         return changed;
     }
 
+    // A program's own windows asked to be maximized (RequestMaximize: Electron,
+    // Chromium): only the compositor knows the work area.
+    bool applyMaximizeRequests(const std::WindowInfo* windows, std::uint64_t count) {
+        bool changed = false;
+        for (std::uint64_t i = 0; i < count; ++i) {
+            const std::WindowInfo& window = windows[i];
+            if ((window.state & std::WindowStateWantsMaximize) == 0 ||
+                (window.state & (std::WindowStateClosed | std::WindowStateFullscreen)) != 0) {
+                continue;
+            }
+            if (maximize_window(window.id, fbInfo.width, fbInfo.height) != fail) {
+                changed = true;
+                write_str("[graphics.compositor] maximized at its request id=");
+                write_u64(window.id);
+                write_str("\n");
+            }
+        }
+        return changed;
+    }
+
     bool updateWindowSnapshot() {
         std::WindowInfo current[kMaxWindows] = {};
         std::uint64_t count = fetch_windows(current, kMaxWindows);
+        if (applyMaximizeRequests(current, count)) {
+            count = fetch_windows(current, kMaxWindows);
+        }
         if (applyFullscreenRequests(current, count)) {
             count = fetch_windows(current, kMaxWindows);
         }

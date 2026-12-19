@@ -616,6 +616,9 @@ void blit_window_surface(ui::Canvas& canvas, const std::WindowInfo& window, cons
 Rect taskbar_bar_rect(std::uint32_t screenWidth, std::uint32_t screenHeight);
 // The lowest a window's frame may reach.
 int work_area_bottom(std::uint32_t screenHeight);
+// Maximizes window `id` into the work area: its frame 8 px in from the
+// screen's edges and kWorkAreaGap above the taskbar.
+std::uint64_t maximize_window(std::uint64_t id, std::uint32_t screenWidth, std::uint32_t screenHeight);
 TaskbarLayout taskbar_layout(std::uint32_t screenWidth, std::uint32_t screenHeight, const std::WindowInfo* windows, std::uint64_t windowCount);
 TaskbarHit taskbar_hit(const TaskbarLayout& layout, int x, int y);
 // A tile's tooltip, above it (empty for -1).

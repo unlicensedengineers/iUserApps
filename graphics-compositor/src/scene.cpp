@@ -142,6 +142,15 @@ int work_area_bottom(std::uint32_t screenHeight) {
     return static_cast<int>(screenHeight) - kTaskbarMargin - kTaskbarHeight - kWorkAreaGap;
 }
 
+std::uint64_t maximize_window(std::uint64_t id, std::uint32_t screenWidth, std::uint32_t screenHeight) {
+    const int frameX = 8;
+    const int frameY = 8;
+    const int frameWidth = static_cast<int>(screenWidth) - 16;
+    const int frameHeight = work_area_bottom(screenHeight) - frameY;
+    return std::compositor_control_window(id, std::WindowControlAction::Maximize, frameX, frameY,
+                                          frameWidth - 2 * kBorder, frameHeight - kTitleBarHeight - kBorder);
+}
+
 namespace {
 
 int pinned_slot_of(const char* title) {

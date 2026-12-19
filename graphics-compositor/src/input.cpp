@@ -355,14 +355,7 @@ bool handle_pointer_event(const std::Event& event, const std::WindowInfo* window
                 if ((window->state & std::WindowStateMaximized) != 0) {
                     std::compositor_control_window(window->id, std::WindowControlAction::Restore);
                 } else {
-                    // The frame fills the work area, 8 px in from the screen's
-                    // edges and kWorkAreaGap above the taskbar.
-                    const int frameX = 8;
-                    const int frameY = 8;
-                    const int frameWidth = static_cast<int>(screenWidth) - 16;
-                    const int frameHeight = work_area_bottom(screenHeight) - frameY;
-                    std::compositor_control_window(window->id, std::WindowControlAction::Maximize, frameX, frameY,
-                                                   frameWidth - 2 * kBorder, frameHeight - kTitleBarHeight - kBorder);
+                    maximize_window(window->id, screenWidth, screenHeight);
                 }
                 clear_drag(drag);
                 return true;
