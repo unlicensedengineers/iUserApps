@@ -1018,10 +1018,14 @@ static void cancel(void) {
 // and the PC restarts.
 
 #define SYS_REBOOT 153
+// The image's /System/Boot (CMakeLists.txt) and the names on the ESP. Until
+// 0.1.0-alpha.27 the first column still had the build's own names
+// (INSTANTOS.EFI ...), which no image has, so no update reached the ESP;
+// sync_boot_files mends such a system at its next start.
 static const char* kBootFiles[][2] = {
-    {"System/Boot/BOOTX64.EFI", "iboot.efi"},
-    {"System/Boot/INSTANTOS.EFI", "kernel.efi"},
-    {"System/Boot/boot-initrd.img", "initrd"},
+    {"System/Boot/iboot.efi", "iboot.efi"},
+    {"System/Boot/kernel.efi", "kernel.efi"},
+    {"System/Boot/initrd", "initrd"},
 };
 
 // ZandexBootTries (iboot counts the starts of a new version; Troubleshoot
@@ -1132,6 +1136,78 @@ static int boot_files_to_esp(const char* version) {
     return 0;
 }
 
+// The root partition's GUID as text (iboot.cfg's root=), 0 when found; -1 on
+// a live system (no partition at /).
+static int root_guid(char out[37]) {
+    static struct partition_record parts[64];
+    long n = instantos_syscall(INSTANTOS_SYS_PARTITION_LIST, (long)parts, 64, 0);
+    for (long i = 0; i < n; i++) {
+        struct partition_details d;
+        memset(&d, 0, sizeof(d));
+        instantos_syscall(INSTANTOS_SYS_PARTITION_INFO, parts[i].disk, parts[i].index, (long)&d);
+        if (!(parts[i].flags & PARTITION_MOUNTED) || strcmp(d.mount_path, "/")) continue;
+        static const int order[16] = {3, 2, 1, 0, 5, 4, 7, 6, 8, 9, 10, 11, 12, 13, 14, 15};
+        char* p = out;
+        for (int k = 0; k < 16; k++) {
+            if (k == 4 || k == 6 || k == 8 || k == 10) *p++ = '-';
+            p += sprintf(p, "%02x", parts[i].unique_guid[order[k]]);
+        }
+        *p = 0;
+        return 0;
+    }
+    return -1;
+}
+
+static int same_contents(const char* a, const char* b) {
+    size_t na = 0, nb = 0;
+    char* da = read_file(a, &na);
+    char* db = read_file(b, &nb);
+    const int same = da && db && na == nb && memcmp(da, db, na) == 0;
+    free(da);
+    free(db);
+    return same;
+}
+
+// At the start: the ESP's boot files are this system's own (/System/Boot,
+// which updates and instant-install --update keep current), or they are made
+// so, each old one kept as NAME.old. Only for the system \EFI\InstantOS
+// boots (its iboot.cfg names this root partition), never on a live system.
+static void sync_boot_files(void) {
+    char guid[37];
+    char dir[256];
+    if (root_guid(guid) != 0 || esp_dir(dir, sizeof(dir)) != 0) return;
+    char path[300];
+    snprintf(path, sizeof(path), "%s/iboot.cfg", dir);
+    char* cfg = read_file(path, NULL);
+    int ours = 0;
+    if (cfg) {
+        for (char* c = cfg; *c; c++) *c = (char)tolower((unsigned char)*c);
+        ours = strstr(cfg, guid) != NULL;
+        free(cfg);
+    }
+    if (!ours) return;
+    int changed = 0;
+    for (size_t i = 0; i < sizeof(kBootFiles) / sizeof(kBootFiles[0]); i++) {
+        char mine[300], live[400], old[420];
+        snprintf(mine, sizeof(mine), "/%s", kBootFiles[i][0]);
+        snprintf(live, sizeof(live), "%s/%s", dir, kBootFiles[i][1]);
+        snprintf(old, sizeof(old), "%s.old", live);
+        if (access(mine, F_OK) != 0 || same_contents(mine, live)) continue;
+        if (access(live, F_OK) == 0 && copy_file(live, old) != 0) {
+            logline("%s could not be kept as %s", live, old);
+            return;
+        }
+        if (copy_file(mine, live) != 0) {
+            logline("%s could not be written", live);
+            if (access(old, F_OK) == 0) copy_file(old, live);
+            return;
+        }
+        logline("boot files: %s was not this system's; it is now (the old one is %s.old)", live, kBootFiles[i][1]);
+        changed++;
+    }
+    if (changed) logline("boot files: %d brought up to date; they start at the next restart", changed);
+}
+
 // After Troubleshoot's Go back (the kernel wrote rolled-back): the ESP's
 // .old boot files become the current ones again.
 static void finish_rollback(void) {
@@ -1213,6 +1289,7 @@ static int daemon_main(void) {
     // stdout/stderr of a boot service go to the console log
     store("update.current", gCurrent);
     finish_rollback();
+    sync_boot_files();
     char chosen[32];
     if (is_get("update.channel", chosen, sizeof(chosen)) <= 0) store("update.channel", gChannel);
     char pending[256];
