@@ -10,6 +10,7 @@
 
 #ifdef INSTANTOS_MLIBC
 #include <errno.h>
+#include <instantos/accounts.h>
 #include <instantos/clipboard.h>
 #include <ui/notify.hpp>
 #include <fcntl.h>
@@ -73,9 +74,18 @@ void two(char* out, unsigned value) {
     out[1] = static_cast<char>('0' + value % 10);
 }
 
-// The folder, made if it is missing: ~/Pictures, else ~ itself.
-void pictures_dir(char* out, std::size_t capacity) {
-    const char* home = getenv("HOME");
+// The folder, made if it is missing: the signed-in account's ~/Pictures,
+// else ~ itself. The compositor runs as root, so what it makes there is
+// given to the account (*owner, -1 without one).
+void pictures_dir(char* out, std::size_t capacity, int* uid, int* gid) {
+    *uid = *gid = -1;
+    const char* home = nullptr;
+    if (const ac_account* account = session_account(); account && account->home[0] == '/') {
+        home = account->home;
+        *uid = static_cast<int>(account->uid);
+        *gid = static_cast<int>(account->gid);
+    }
+    if (!home) home = getenv("HOME");
     if (!home || !*home) {
         home = "/root";
     }
@@ -84,7 +94,9 @@ void pictures_dir(char* out, std::size_t capacity) {
     append_text(out, capacity, home);
     append_text(out, capacity, "/Pictures");
     struct stat st = {};
-    if (mkdir(out, 0755) != 0 && errno != EEXIST) {
+    if (mkdir(out, 0755) == 0) {
+        if (*uid >= 0) chown(out, static_cast<uid_t>(*uid), static_cast<gid_t>(*gid));
+    } else if (errno != EEXIST) {
         out[0] = '\0';
         append_text(out, capacity, home);
     } else if (stat(out, &st) != 0 || !S_ISDIR(st.st_mode)) {
@@ -170,7 +182,8 @@ void* save_thread(void* arg) {
     }
 
     char dir[192];
-    pictures_dir(dir, sizeof dir);
+    int uid = -1, gid = -1;
+    pictures_dir(dir, sizeof dir, &uid, &gid);
     char stamp[32] = "screenshot_0000-00-00_00-00-00";
     const unsigned year = job->time.year;
     stamp[11] = static_cast<char>('0' + year / 1000 % 10);
@@ -200,6 +213,7 @@ void* save_thread(void* arg) {
         }
         append_text(path, sizeof path, ".png");
         fd = open(path, O_WRONLY | O_CREAT | O_EXCL, 0644);
+        if (fd >= 0 && uid >= 0) fchown(fd, static_cast<uid_t>(uid), static_cast<gid_t>(gid));
         if (fd < 0 && errno != EEXIST) {
             break;
         }

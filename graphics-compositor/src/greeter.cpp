@@ -18,6 +18,7 @@
 #include <zandex/process.h>
 
 #include <instantos/accounts.h>
+#include <ui/app.hpp>
 #ifdef INSTANTOS_MLIBC
 #include <pthread.h>
 #endif
@@ -287,6 +288,7 @@ void sign_in(const ac_account& account) {
     gSessions[s].account = account;   // its name may have changed
     const bool switched = gActive != s;
     gActive = s;
+    ui::set_apps_home(account.home);   // its ~/Apps for the taskbar's tiles
     if (switched) restore_session(gSessions[s]);
     gTries = 0;
     gWaitUntil = 0;

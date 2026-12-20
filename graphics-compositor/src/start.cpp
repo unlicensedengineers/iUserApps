@@ -202,7 +202,9 @@ bool word_start(const char* text, int at) {
     return c == ' ' || c == '-' || c == '_' || c == '.' || c == '/';
 }
 
+// The signed-in account's home (the compositor itself runs as root).
 const char* home_dir() {
+    if (const char* home = session_home()) return home;
     const char* home = getenv("HOME");
     return home && home[0] == '/' ? home : "/root";
 }
