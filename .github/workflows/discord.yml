@@ -13,6 +13,11 @@ on:
     types: [published]
   issues:
     types: [opened, closed]
+  workflow_dispatch:
+    inputs:
+      commit:
+        description: Post the card of this commit on main (empty for the latest)
+        type: string
 
 permissions:
   contents: read
@@ -23,5 +28,6 @@ jobs:
     uses: unlicensedengineers/.github/.github/workflows/discord.yml@main
     with:
       name: Zandex Apps
+      commit: ${{ inputs.commit }}
     secrets:
       DISCORD_WEBHOOK_URL: ${{ secrets.DISCORD_WEBHOOK_URL }}
