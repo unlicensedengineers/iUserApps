@@ -1,0 +1,27 @@
+# Posts this repository's activity to Discord. The cards themselves are set up once for every
+# repository, in unlicensedengineers/.github.
+name: Discord cards
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    types: [closed]
+  pull_request_review:
+    types: [submitted]
+  release:
+    types: [published]
+  issues:
+    types: [opened, closed]
+
+permissions:
+  contents: read
+  pull-requests: read
+
+jobs:
+  discord:
+    uses: unlicensedengineers/.github/.github/workflows/discord.yml@main
+    with:
+      name: Zandex Apps
+    secrets:
+      DISCORD_WEBHOOK_URL: ${{ secrets.DISCORD_WEBHOOK_URL }}
