@@ -1047,7 +1047,15 @@ static void clear_boot_tries(void) {
     req.attributes = 1 | 2 | 4;   // non-volatile, boot and runtime
     req.size = 1;
     if (instantos_syscall(INSTANTOS_SYS_EFI_VARIABLE, EFI_VAR_SET, (long)&req, 0) == 0)
-        logline("this start of Zandex %s counts as good", gCurrent);
+        logline("start count back to 0 (Zandex %s)", gCurrent);
+}
+
+// Seconds since the start, for waiting: the wall clock jumps when network time
+// sets it (by hours on a PC whose clock Windows keeps in local time).
+static time_t uptime(void) {
+    struct timespec now = {0, 0};
+    clock_gettime(CLOCK_MONOTONIC, &now);
+    return now.tv_sec;
 }
 
 // Where the ESP's \EFI\InstantOS is, mounted if it was not; 0 when found.
@@ -1251,6 +1259,7 @@ static int install_at_restart(int reboot) {
         fail_state("the update could not be marked for the restart");
         return -1;
     }
+    clear_boot_tries();   // the new version starts its own count
     sync();
     set_state("restarting");
     logline("Zandex %s goes in now: restarting", version);
@@ -1307,8 +1316,8 @@ static int daemon_main(void) {
     long n = 0;
     if (read_request(verb, &n)) gRequestSeen = n;
     const char* first = getenv("UPDATE_FIRST_CHECK");
-    time_t nextCheck = time(NULL) + (first ? atol(first) : 600);
-    time_t goodAt = time(NULL) + 60;   // up a minute: this start was good
+    time_t nextCheck = uptime() + (first ? atol(first) : 600);
+    time_t goodAt = uptime() + 60;   // up a minute: this start was good
     logline("update-manager: Zandex %s, channel %s, %s", gCurrent, gChannel, gUrl);
     for (;;) {
         int32_t seq = is_sequence();
@@ -1321,7 +1330,7 @@ static int daemon_main(void) {
             if (!strcmp(verb, "check")) {
                 offer o;
                 if (check(&o) > 0) manifest_free(&o.m);
-                nextCheck = time(NULL) + 24 * 3600;
+                nextCheck = uptime() + 24 * 3600;
             } else if (!strcmp(verb, "download")) {
                 download();
                 if (gCancelSeq > gRequestSeen) gRequestSeen = gCancelSeq;
@@ -1336,20 +1345,20 @@ static int daemon_main(void) {
             }
             continue;
         }
-        if (goodAt && time(NULL) >= goodAt) {
+        if (goodAt && uptime() >= goodAt) {
             clear_boot_tries();
             goodAt = 0;
         }
-        if (time(NULL) >= nextCheck) {
+        if (uptime() >= nextCheck) {
             char state[32] = "";
             is_get("update.state", state, sizeof(state));
             if (strcmp(state, "ready") != 0) {
                 offer o;
                 if (check(&o) > 0) manifest_free(&o.m);
             }
-            nextCheck = time(NULL) + 24 * 3600;
+            nextCheck = uptime() + 24 * 3600;
         }
-        long wait = (long)(nextCheck - time(NULL));
+        long wait = (long)((goodAt && goodAt < nextCheck ? goodAt : nextCheck) - uptime());
         if (wait < 1) wait = 1;
         if (wait > 60) wait = 60;
         is_wait(seq, (uint64_t)wait * 1000);
