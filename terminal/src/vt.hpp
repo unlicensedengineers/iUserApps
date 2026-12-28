@@ -7,7 +7,8 @@
 // DEC line-drawing set, character attributes with 16, 256 and direct colours,
 // the modes programs set (application cursor keys, autowrap, origin, insert,
 // cursor visibility, bracketed paste) and the answers they ask for (cursor
-// position, device attributes) and the window title (OSC 0 and 2). Other
+// position, device attributes), the window title (OSC 0 and 2), the lines that
+// scrolled off the top (the last kMaxHistory) and which mouse events the program wants. Other
 // strings (device control, the rest of OSC) are read to their end and dropped.
 //
 // A cell holds a code point, two colours and attributes; colours stay
@@ -18,6 +19,7 @@ namespace vt {
 
 constexpr int kMaxRows = 120;
 constexpr int kMaxCols = 300;
+constexpr int kMaxHistory = 5000;       // lines kept above the screen
 constexpr unsigned kBlank = ' ';
 constexpr unsigned kWideTail = 0;       // the second cell of a double-width character
 constexpr unsigned kReplacement = 0xFFFD;
@@ -58,6 +60,12 @@ struct SavedCursor {
     unsigned char shift;
     bool origin;
     bool wrapNext;
+};
+
+// A line that scrolled off the top, without its trailing blanks.
+struct HistoryLine {
+    Cell* cells;
+    int length;
 };
 
 struct Screen {
@@ -118,9 +126,14 @@ struct Terminal {
     bool appKeypad;
     bool bracketedPaste;
     bool altScreen;
+    int mouseMode;              // 0, or 1000 (presses), 1002 (drags too), 1003 (every move)
+    bool mouseSgr;              // 1006: ESC [ < button ; column ; row M or m
+    int view;                   // how many lines back the window looks (0: the screen)
+    int historyCount = 0;       // lines kept above the screen
+    long long pushed;           // lines that ever went there: row r is line pushed + r for good
     int dirtyTop;               // rows [dirtyTop, dirtyBottom) changed since the window looked
     int dirtyBottom;
-    unsigned scrolls;           // counts every scroll (a selection no longer points at its text)
+    unsigned scrolls;           // counts scrolls that lose lines or shift them (a selection no longer points at its text)
     char out[128];              // answers for the program (the window writes them to it)
     int outLen;
     char title[128];            // the window title the program set (OSC 0 or 2), UTF-8
@@ -128,8 +141,35 @@ struct Terminal {
 
     const Cell& at(int row, int col) const { return screen().store[screen().line[row]][col]; }
 
+    Terminal() = default;
+    Terminal(const Terminal&) = delete;
+    Terminal& operator=(const Terminal&) = delete;
+    ~Terminal() { forget_history(); }
+
+    // A cell by its row on the screen, or above it: row -1 is the line that
+    // scrolled off last, -historyCount the oldest.
+    const Cell& seen(int row, int col) const {
+        static const Cell kEmpty = { kBlank, {}, {}, 0 };
+        if (row >= 0) return at(row, col);
+        const HistoryLine& l = history_[(historyFirst_ + historyCount + row) % kMaxHistory];
+        return col < l.length ? l.cells[col] : kEmpty;
+    }
+
+    int kept_length(int row) const { return history_[(historyFirst_ + historyCount + row) % kMaxHistory].length; }
+
+    // Looks `lines` further back (negative: forward); false at the end already.
+    bool look(int lines) {
+        int to = view + lines;
+        if (to > historyCount) to = historyCount;
+        if (to < 0) to = 0;
+        if (to == view) return false;
+        view = to;
+        touch_all();
+        return true;
+    }
+
     void touch(int top, int bottom) {
-        if (top < 0) top = 0;
+        if (top < -view) top = -view;
         if (bottom > rows) bottom = rows;
         if (top >= bottom) return;
         if (dirtyTop >= dirtyBottom) {
@@ -140,7 +180,7 @@ struct Terminal {
         if (top < dirtyTop) dirtyTop = top;
         if (bottom > dirtyBottom) dirtyBottom = bottom;
     }
-    void touch_all() { touch(0, rows); }
+    void touch_all() { touch(-view, rows); }
 
     // Everything as at power-on, for a screen of rows x cols.
     void init(int newRows, int newCols) {
@@ -150,6 +190,8 @@ struct Terminal {
         }
         dirtyTop = dirtyBottom = 0;
         scrolls = 0;
+        forget_history();
+        pushed = 0;
         outLen = 0;
         reset_state();
         resize(newRows, newCols);
@@ -162,7 +204,7 @@ struct Terminal {
         newCols = newCols < 1 ? 1 : newCols > kMaxCols ? kMaxCols : newCols;
         if (cursorRow >= newRows) {
             const int lost = cursorRow - newRows + 1;
-            scroll_up(0, rows, lost);
+            scroll_up(0, rows, lost, true);
             cursorRow -= lost;
         }
         // Cells that come into view start blank (after the scroll: a line it
@@ -199,6 +241,8 @@ private:
     enum class State : unsigned char { Ground, Escape, EscapeIntermediate, Csi, Osc, String, StringEscape };
 
     Screen screens_[2];
+    HistoryLine history_[kMaxHistory];  // a ring
+    int historyFirst_ = 0;
     Pen pen_;
     int top_;                   // the scroll region: rows [top_, bottom_)
     int bottom_;
@@ -228,7 +272,8 @@ private:
     void reset_state() {
         cursorRow = cursorCol = 0;
         cursorVisible = true;
-        appCursor = appKeypad = bracketedPaste = altScreen = false;
+        appCursor = appKeypad = bracketedPaste = altScreen = mouseSgr = false;
+        mouseMode = 0;
         pen_ = {};
         top_ = 0;
         bottom_ = rows;
@@ -262,20 +307,52 @@ private:
         touch(row, row + 1);
     }
 
-    void scroll_up(int top, int bottom, int count) {
+    void forget_history() {
+        for (int i = 0; i < historyCount; ++i) delete[] history_[(historyFirst_ + i) % kMaxHistory].cells;
+        historyCount = historyFirst_ = 0;
+        view = 0;
+    }
+
+    // Keeps the screen's top line, about to scroll away. Who looks back
+    // stays at the same text.
+    void keep_line(const Cell* cells) {
+        const auto empty = [](const Cell& c) {
+            return c.ch == kBlank && c.attrs == 0 && c.bg.kind == Colour::Default;
+        };
+        int length = cols;
+        while (length > 0 && empty(cells[length - 1])) --length;
+        HistoryLine kept = { length ? new Cell[length] : nullptr, length };
+        if (!kept.cells) kept.length = 0;
+        for (int c = 0; c < kept.length; ++c) kept.cells[c] = cells[c];
+        if (historyCount == kMaxHistory) {
+            delete[] history_[historyFirst_].cells;
+            history_[historyFirst_] = kept;
+            historyFirst_ = (historyFirst_ + 1) % kMaxHistory;
+        } else {
+            history_[(historyFirst_ + historyCount++) % kMaxHistory] = kept;
+        }
+        ++pushed;
+        if (view > 0 && view < historyCount) ++view;
+    }
+
+    // `keep`: the lines leaving at the top of the main screen go to the
+    // history (text that ran off it, not lines a program deletes).
+    void scroll_up(int top, int bottom, int count, bool keep = false) {
         if (count <= 0 || top >= bottom) return;
         if (count > bottom - top) count = bottom - top;
         Screen& s = screen();
         const int savedCols = cols;
+        keep = keep && top == 0 && !altScreen;
         for (int n = 0; n < count; ++n) {
             const unsigned char first = s.line[top];
+            if (keep) keep_line(s.store[first]);
             for (int r = top; r + 1 < bottom; ++r) s.line[r] = s.line[r + 1];
             s.line[bottom - 1] = first;
             Cell* cells = s.store[first];
             const Cell fill = blank();
             for (int c = 0; c < savedCols; ++c) cells[c] = fill;
         }
-        ++scrolls;
+        if (!keep || bottom < rows) ++scrolls;
         touch(top, bottom);
     }
 
@@ -298,7 +375,7 @@ private:
     // Down a line, scrolling the region when at its foot.
     void index() {
         if (cursorRow == bottom_ - 1) {
-            scroll_up(top_, bottom_, 1);
+            scroll_up(top_, bottom_, 1, true);
         } else if (cursorRow < rows - 1) {
             ++cursorRow;
         }
@@ -431,6 +508,7 @@ private:
     void use_screen(bool alternate, bool clear) {
         if (altScreen == alternate) return;
         altScreen = alternate;
+        view = 0;
         if (alternate && clear) {
             for (int r = 0; r < rows; ++r) erase(r, 0, cols);
         }
@@ -586,6 +664,7 @@ private:
         case 'c': {
             const bool wasAlternate = altScreen;
             altScreen = false;
+            forget_history();
             reset_state();
             for (int s = 0; s < 2; ++s) {
                 altScreen = s == 1;
@@ -700,7 +779,7 @@ private:
             }
             break;
         case 'P': delete_cells(count(0)); break;
-        case 'S': scroll_up(top_, bottom_, count(0)); break;
+        case 'S': scroll_up(top_, bottom_, count(0), true); break;
         case 'T':
             if (paramCount_ <= 1) scroll_down(top_, bottom_, count(0));
             break;
@@ -778,6 +857,10 @@ private:
             erase(cursorRow, 0, cursorCol + 1);
         } else if (what == 2) {
             for (int r = 0; r < rows; ++r) erase(r, 0, cols);
+        } else if (what == 3 && !altScreen) {
+            forget_history();       // what "clear" sends besides
+            ++scrolls;
+            touch_all();
         }
     }
 
@@ -811,6 +894,8 @@ private:
                 restore_cursor();
             }
             break;
+        case 1000: case 1002: case 1003: mouseMode = on ? mode : 0; break;
+        case 1006: mouseSgr = on; break;
         case 2004: bracketedPaste = on; break;
         default: break;
         }

@@ -38,7 +38,7 @@ static void put_utf8(std::string& out, unsigned cp) {
 static std::string row_text(int row) {
     std::string text;
     for (int c = 0; c < term.cols; ++c) {
-        const unsigned ch = term.at(row, c).ch;
+        const unsigned ch = term.seen(row, c).ch;
         if (ch != vt::kWideTail) put_utf8(text, ch);
     }
     while (!text.empty() && text.back() == ' ') text.pop_back();
@@ -318,7 +318,8 @@ static void cases() {
     check(term.dirtyTop == 2 && term.dirtyBottom == 3, "one row touched");
     const unsigned before = term.scrolls;
     feed(E "[5;1H" "\n");
-    check(term.dirtyTop == 0 && term.dirtyBottom == 5 && term.scrolls == before + 1, "a scroll touches the screen and is counted");
+    check(term.dirtyTop == 0 && term.dirtyBottom == 5 && term.scrolls == before && term.pushed == 1,
+          "a scroll touches the screen and keeps the line");
 }
 
 static std::string read_all(FILE* file) {
@@ -327,6 +328,60 @@ static std::string read_all(FILE* file) {
     size_t n;
     while ((n = std::fread(buffer, 1, sizeof(buffer), file)) > 0) data.append(buffer, n);
     return data;
+}
+
+// Lines that scrolled off the top, and looking back at them.
+static void history_cases() {
+    start(3, 10);
+    feed("one\r\ntwo\r\nthree");
+    check(term.historyCount == 0, "nothing is kept until something scrolls away");
+    feed("\r\nfour\r\n" E "[41mfive");
+    check(screen_is("three|four|five") && term.historyCount == 2 && row_text(-1) == "two" && row_text(-2) == "one",
+          "lines that scroll away are kept, the newest nearest");
+    check(term.kept_length(-1) == 3 && term.seen(-1, 9).ch == vt::kBlank, "without their trailing blanks");
+    unsigned scrolls = term.scrolls;
+    check(term.look(1) && term.view == 1 && term.dirtyTop == -1, "looking back a line");
+    feed("\r\nsix");
+    check(term.view == 2 && row_text(-2) == "two" && term.scrolls == scrolls && term.pushed == 3,
+          "output leaves who looks back at the same text");
+    check(term.look(50) && term.view == 3 && !term.look(1) && term.look(-50) && term.view == 0 && !term.look(-1), "and no further than the ends");
+    feed("\r\n\r\n");
+    check(term.seen(-1, 0).ch == 'f' && term.seen(-1, 0).bg.kind == vt::Colour::Indexed, "colours are kept");
+    start(4, 10);
+    feed("a\r\nb\r\nc\r\nd" E "[2;4r" E "[4;1H\n\n");
+    check(term.historyCount == 0, "a region that does not start at the top keeps nothing");
+    scrolls = term.scrolls;
+    feed(E "[1;3r" E "[3;1H\n");
+    check(term.historyCount == 1 && row_text(-1) == "a" && term.scrolls != scrolls, "one that does, does");
+    feed(E "[r" E "[1;1H" E "[M" E "[2T");
+    check(term.historyCount == 1, "deleted lines are not kept");
+    feed(E "[2S");
+    check(term.historyCount == 3, "lines scrolled up are");
+    feed(E "[?1049h" "x\r\ny\r\nz\r\n1\r\n2\r\n3");
+    check(term.historyCount == 3 && term.view == 0, "the alternate screen keeps nothing");
+    feed(E "[3J" E "[?1049l");
+    check(term.historyCount == 3, "nor forgets");
+    term.look(2);
+    feed(E "[3J");
+    check(term.historyCount == 0 && term.view == 0, "ESC [ 3 J forgets them");
+    start(4, 10);
+    feed("a\r\nb\r\nc\r\nd");
+    term.resize(2, 10);
+    check(screen_is("c|d") && row_text(-1) == "b" && row_text(-2) == "a", "a smaller window keeps what it cuts off");
+    start(3, 10);
+    for (int i = 0; i < vt::kMaxHistory + 10; ++i) feed("line " + std::to_string(i) + "\r\n");
+    check(term.historyCount == vt::kMaxHistory && row_text(-vt::kMaxHistory) == "line 8" && row_text(-1) == "line 5007" &&
+              term.pushed == vt::kMaxHistory + 8,
+          "the oldest go when there are too many");
+    feed(E "c");
+    check(term.historyCount == 0, "a reset forgets");
+    // the mouse modes
+    feed(E "[?1000h" E "[?1006h");
+    check(term.mouseMode == 1000 && term.mouseSgr, "a program asks for the mouse");
+    feed(E "[?1000;1002h");
+    check(term.mouseMode == 1002, "with drags");
+    feed(E "[?1002l" E "[?1006l");
+    check(term.mouseMode == 0 && !term.mouseSgr, "and gives it back");
 }
 
 int main(int argc, char** argv) {
@@ -352,12 +407,16 @@ int main(int argc, char** argv) {
             at += piece;
             term.outLen = 0;
             if ((seed >> 8) % 13 == 0) term.resize(1 + (seed >> 12) % 60, 1 + (seed >> 4) % 200);
+            if ((seed >> 5) % 7 == 0) term.look(static_cast<int>((seed >> 9) % 80) - 40);
+            for (int r = -term.historyCount; r < 0; r += 1 + term.historyCount / 8) cells += term.seen(r, 0).ch != 0;
+            if (term.dirtyBottom > term.rows || term.view > term.historyCount) std::abort();
             for (int r = 0; r < term.rows; ++r) cells += term.at(r, term.cols - 1).ch != 0;
         }
         std::printf("fuzz: %zu bytes, ended at %dx%d (%lu)\n", data.size(), term.rows, term.cols, cells);
         return 0;
     }
     cases();
+    history_cases();
     std::printf("VT SCORE pass=%d fail=%d\n", passed, failed);
     return failed ? 1 : 0;
 }

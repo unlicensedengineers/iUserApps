@@ -12,6 +12,12 @@
 //   * Forwards keystrokes (translating special keys to escape sequences) to the
 //     master fd, where the kernel line discipline cooks them for the shell.
 //   * A resize recomputes the grid and tells the shell (TIOCSWINSZ).
+//   * Lines that scroll off the top are kept (vt::kMaxHistory): the wheel, the
+//     bar at the right, Shift+PageUp/PageDown/Home/End look back at them, a
+//     selection and the find box reach into them, and typing returns to the
+//     prompt. In a full-screen program the wheel sends arrow keys.
+//   * A program that asks for the mouse gets it; with Shift held it is the
+//     window's (selecting, scrolling), as in xterm.
 
 #include <stdlib.h>
 #include <cstdint.hpp>
@@ -461,7 +467,9 @@ constexpr int kStrip = 41;          // the tab strip, its line included
 constexpr int kMaxTabs = 8;
 constexpr int kTabGap = 4;
 
-struct CellPos { int row, col; };
+// A cell by the line it is on for good (vt::Terminal::pushed + the screen's
+// row), so a selection stays on its text while lines scroll by.
+struct CellPos { long long row; int col; };
 
 // One shell on its PTY, with its screen and selection, at its place in the
 // window.
@@ -471,6 +479,8 @@ struct Pane {
     std::uint64_t pid = fail;   // the shell's Process handle
     ui::Rect rect = {};
     int paintedCursorRow = 0;
+    int paintedView = 0;
+    int paintedHistory = 0;     // what the scroll bar showed
     CellPos anchor = {}, end = {};
     bool selecting = false;
     bool hasSelection = false;
@@ -527,6 +537,12 @@ class TerminalWindow : public ui::Window {
     int hoverTab_ = -1;
     ui::TextBox* search_ = nullptr;
     bool searchOpen_ = false;
+    bool shift_ = false;             // held: the mouse is the window's, not the program's
+    std::uint16_t reported_ = 0;     // the button whose press went to the program
+    CellPos reportedAt_ = {};
+    int barGrab_ = -1;               // dragging the scroll bar: where in the thumb
+    int selectTimer_ = 0;            // selecting past the pane's edge scrolls
+    ui::MouseEvent lastMouse_ = {};
 
     Tab& tab() { return tabs_[current_]; }
     Pane* pane() { return tabCount_ ? tab().panes[tab().active] : nullptr; }
@@ -557,17 +573,25 @@ class TerminalWindow : public ui::Window {
             }
         }
         search_ = new ui::TextBox(this);
-        search_->set_placeholder("Find in the screen");
+        search_->set_placeholder("Find");
         search_->set_icon(line_icon("search", ui::theme().textDim, 14));
         search_->set_visible(false);
         search_->on_change = [this](const char*) {
-            if (Pane* p = pane()) p->t->touch_all();
+            if (Pane* p = pane()) {
+                p->t->touch_all();
+                clear_selection(p);
+                find_step(p, true);     // from the foot of what is shown
+            }
             flush_all();
             invalidate({ 0, 0, client_size().width, kStrip });
         };
         search_->on_key = [this](const ui::KeyEvent& key) -> bool {
             if (key.key == std::KeyEscape) {
                 close_search();
+                return true;
+            }
+            if (key.key == std::KeyEnter || key.key == std::KeypadEnter) {
+                if (Pane* p = pane()) find_step(p, !key.shift());
                 return true;
             }
             return false;
@@ -810,17 +834,65 @@ class TerminalWindow : public ui::Window {
         if (ch >= 'A' && ch <= 'Z') return static_cast<char>(ch - 'A' + 'a');
         return ch < 0x80 ? static_cast<char>(ch) : '\x01';
     }
+    // How many cells a row has to look at (a kept line may be longer than the
+    // window is now).
+    static int row_width(const Pane* p, int row) {
+        const int length = row < 0 ? p->t->kept_length(row) : 0;
+        return length > p->t->cols ? length : p->t->cols;
+    }
+    bool match_at(const Pane* p, int row, int col, const char* q, int n) const {
+        for (int k = 0; k < n; ++k) {
+            if (fold(p->t->seen(row, col + k).ch) != fold(static_cast<unsigned char>(q[k]))) return false;
+        }
+        return true;
+    }
+    // Selects the next match, older (up) or newer, and scrolls to it. Starts
+    // at the selection, or at the foot of what is shown.
+    void find_step(Pane* p, bool older) {
+        const char* q = search_->text();
+        const int n = static_cast<int>(std::strlen(q));
+        vt::Terminal* t = p->t;
+        if (n == 0) return;
+        int row = t->rows - t->view, col = 0;
+        if (p->hasSelection) {
+            CellPos from, to;
+            ordered(p, &from, &to);
+            row = static_cast<int>(from.row - t->pushed);
+            col = from.col;
+        }
+        const int step = older ? -1 : 1;
+        for (col += step; row >= -t->historyCount && row <= t->rows; ) {
+            if (row < t->rows) {
+                const int last = row_width(p, row) - n;
+                if (older && col > last) col = last;
+                for (; col >= 0 && col <= last; col += step) {
+                    if (!match_at(p, row, col, q, n)) continue;
+                    touch_selection(p);
+                    p->anchor = { t->pushed + row, col };
+                    p->end = { t->pushed + row, col + n - 1 };
+                    p->hasSelection = true;
+                    p->selectionScrolls = t->scrolls;
+                    touch_selection(p);
+                    if (row < -t->view || row >= t->rows - t->view) t->look(t->rows / 2 - row - t->view);
+                    flush(p);
+                    return;
+                }
+            }
+            row += step;
+            col = older ? vt::kMaxCols : 0;
+        }
+    }
     // Marks the cells of a row that are part of a match (ASCII, any case).
     int mark_row(const Pane* p, int row, bool* marks) const {
         const char* q = search_->text();
         const int n = static_cast<int>(std::strlen(q));
         int found = 0;
-        for (int c = 0; c < p->t->cols; ++c) marks[c] = false;
-        if (n == 0 || n > p->t->cols) return 0;
-        for (int c = 0; c + n <= p->t->cols; ++c) {
-            int k = 0;
-            while (k < n && fold(p->t->at(row, c + k).ch) == fold(static_cast<unsigned char>(q[k]))) ++k;
-            if (k == n) {
+        const int width = row_width(p, row);
+        for (int c = 0; c < width; ++c) marks[c] = false;
+        if (n == 0) return 0;
+        const int end = row < 0 ? p->t->kept_length(row) : width;   // (nobody looks for trailing blanks)
+        for (int c = 0; c + n <= end; ++c) {
+            if (match_at(p, row, c, q, n)) {
                 for (int j = 0; j < n; ++j) marks[c + j] = true;
                 ++found;
                 c += n - 1;
@@ -832,7 +904,7 @@ class TerminalWindow : public ui::Window {
         if (!p) return 0;
         bool marks[vt::kMaxCols];
         int total = 0;
-        for (int r = 0; r < p->t->rows; ++r) total += mark_row(p, r, marks);
+        for (int r = -p->t->historyCount; r < p->t->rows; ++r) total += mark_row(p, r, marks);
         return total;
     }
 
@@ -880,13 +952,14 @@ class TerminalWindow : public ui::Window {
         const ui::Color found = ui::theme().color("accent/soft", ui::theme().accentSoft);
         bool marks[vt::kMaxCols];
 
-        for (int r = firstRow; r < lastRow && r < t->rows; ++r) {
-            const int y = oy + r * lineH_;
+        for (int shown = firstRow; shown < lastRow && shown < t->rows; ++shown) {
+            const int r = shown - t->view;      // below 0: a line kept above the screen
+            const int y = oy + shown * lineH_;
             if (finding) mark_row(p, r, marks);
             auto background = [&](int c) {
-                if (selected(p, r, c)) return palette().selection;
+                if (selected(p, t->pushed + r, c)) return palette().selection;
                 if (finding && marks[c]) return found;
-                return paint_of(t->at(r, c)).bg;
+                return paint_of(t->seen(r, c)).bg;
             };
             // Backgrounds first, in runs of one colour, so a glyph that
             // reaches into the next cell is not painted over.
@@ -903,13 +976,13 @@ class TerminalWindow : public ui::Window {
                 }
             }
             for (int c = 0; c < t->cols; ++c) {
-                const vt::Cell& cell = t->at(r, c);
+                const vt::Cell& cell = t->seen(r, c);
                 if (cell.ch == vt::kWideTail || (cell.ch == vt::kBlank && (cell.attrs & (vt::Underline | vt::Strike)) == 0)) {
                     continue;
                 }
                 CellPaint paint = paint_of(cell);
                 paint.bg = background(c);
-                const bool wide = c + 1 < t->cols && t->at(r, c + 1).ch == vt::kWideTail;
+                const bool wide = c + 1 < t->cols && t->seen(r, c + 1).ch == vt::kWideTail;
                 draw_character(canvas, font, cell, ox + c * cellW_, y, wide ? cellW_ * 2 : cellW_, paint);
             }
         }
@@ -917,9 +990,14 @@ class TerminalWindow : public ui::Window {
         // The cursor, unless the program hid it: a block in the pane that
         // has the keys (blinking), an outline in the other.
         p->paintedCursorRow = t->cursorRow;
-        if (t->cursorVisible) {
+        const ui::Rect thumb = bar_thumb(p);
+        if (thumb.height > 0) {
+            const ui::Theme& th = ui::theme();
+            canvas.fill_rounded(thumb, 2, active && barGrab_ >= 0 ? th.thumbHover : th.thumb);
+        }
+        if (t->cursorVisible && t->cursorRow + t->view < t->rows) {
             const int x = ox + t->cursorCol * cellW_;
-            const int y = oy + t->cursorRow * lineH_;
+            const int y = oy + (t->cursorRow + t->view) * lineH_;
             if (!focused() || !active) {
                 canvas.frame({ x, y, cellW_, lineH_ }, palette().cursor);
             } else if (cursorShown_) {
@@ -955,9 +1033,94 @@ class TerminalWindow : public ui::Window {
         }
     }
 
+    // ---- the lines above the screen --------------------------------------------
+
+    // The scroll bar's thumb, in the pane's right margin; empty without
+    // anything to scroll to.
+    ui::Rect bar_thumb(const Pane* p) const {
+        const vt::Terminal* t = p->t;
+        if (t->historyCount == 0 || t->altScreen) return {};
+        const int track = p->rect.height - 8;
+        int height = static_cast<int>(static_cast<long long>(track) * t->rows / (t->rows + t->historyCount));
+        if (height < 24) height = 24;
+        const int y = static_cast<int>(static_cast<long long>(track - height) * (t->historyCount - t->view) / t->historyCount);
+        return { p->rect.right() - 9, p->rect.y + 4 + y, 5, height };
+    }
+    void look(Pane* p, int lines) {
+        if (p->t->look(lines)) flush(p);
+    }
+    bool press_bar(Pane* p, const ui::MouseEvent& mouse) {
+        const ui::Rect thumb = bar_thumb(p);
+        if (thumb.height <= 0 || mouse.x < p->rect.right() - 13) return false;
+        if (mouse.y < thumb.y) look(p, p->t->rows - 1);
+        else if (mouse.y >= thumb.bottom()) look(p, 1 - p->t->rows);
+        else barGrab_ = mouse.y - thumb.y;
+        return true;
+    }
+    void drag_bar(Pane* p, int y) {
+        const ui::Rect thumb = bar_thumb(p);
+        const int room = p->rect.height - 8 - thumb.height;
+        if (thumb.height <= 0 || room <= 0) return;
+        int at = y - barGrab_ - p->rect.y - 4;
+        at = at < 0 ? 0 : at > room ? room : at;
+        const int count = p->t->historyCount;
+        look(p, count - static_cast<int>(static_cast<long long>(at) * count / room) - p->t->view);
+    }
+
+    void on_wheel(const ui::MouseEvent& mouse, int delta) override {
+        Pane* p = pane();
+        if (!p || mouse.y < kStrip || delta == 0) return;
+        for (int k = 0; k < tab().count; ++k) {
+            if (tab().panes[k]->rect.contains(mouse.x, mouse.y)) p = tab().panes[k];
+        }
+        const int notches = delta < 0 ? -delta : delta;
+        if (reports(p)) {
+            for (int i = 0; i < notches && i < 10; ++i) report_mouse(p, mouse, delta > 0 ? 64 : 65, false);
+        } else if (p->t->altScreen) {
+            // less, man, vim: they have no lines above, so the wheel is keys.
+            const char* key = delta > 0 ? (p->t->appCursor ? "\x1bOA" : "\x1b[A") : (p->t->appCursor ? "\x1bOB" : "\x1b[B");
+            for (int i = 0; i < notches * 3 && i < 30 && p->master != fail; ++i) std::write(p->master, key, 3);
+        } else {
+            look(p, delta * 3);
+        }
+    }
+
+    // ---- the mouse for programs (modes 1000, 1002, 1003) -----------------------
+
+    bool reports(const Pane* p) const { return p->t->mouseMode != 0 && !shift_ && p->master != fail; }
+
+    // button: 0 left, 1 middle, 2 right, 3 none, 64 and 65 the wheel; 32 is
+    // added for a move.
+    void report_mouse(Pane* p, const ui::MouseEvent& mouse, int button, bool release) {
+        const CellPos at = cell_at(p, mouse.x, mouse.y);
+        const int row = static_cast<int>(at.row - p->t->pushed) + p->t->view + 1;
+        const int col = at.col + 1;
+        char text[40];
+        int n = 0;
+        if (p->t->mouseSgr) {
+            n = std::snprintf(text, sizeof(text), "\x1b[<%d;%d;%d%c", button, col, row, release ? 'm' : 'M');
+        } else {
+            if (col > 223 || row > 223) return;     // the old form has a byte for each
+            const char old[] = { 0x1B, '[', 'M', static_cast<char>(32 + (release ? 3 : button)), static_cast<char>(32 + col),
+                                 static_cast<char>(32 + row) };
+            for (char c : old) text[n++] = c;
+        }
+        std::write(p->master, text, static_cast<std::uint64_t>(n));
+        reportedAt_ = at;
+    }
+    static int button_number(std::uint16_t button) {
+        return button == ui::MouseMiddle ? 1 : button == ui::MouseRight ? 2 : 0;
+    }
+
     // ---- keys ----------------------------------------------------------------
 
+    bool on_key_up(const ui::KeyEvent& key) override {
+        shift_ = key.shift();
+        return false;
+    }
+
     bool on_key_down(const ui::KeyEvent& key) override {
+        shift_ = key.shift();
         Pane* p = pane();
         if (!p) return true;
         // Typing in the find box: its keys are its own.
@@ -988,10 +1151,22 @@ class TerminalWindow : public ui::Window {
             paste(p);
             return true;
         }
+        // Back through what scrolled away (a full-screen program gets the keys).
+        if (key.shift() && !key.ctrl() && !key.alt() && !p->t->altScreen) {
+            const int page = p->t->rows > 1 ? p->t->rows - 1 : 1;
+            switch (key.key) {
+                case std::KeyPageUp: look(p, page); return true;
+                case std::KeyPageDown: look(p, -page); return true;
+                case std::KeyHome: look(p, p->t->historyCount); return true;
+                case std::KeyEnd: look(p, -p->t->view); return true;
+                default: break;
+            }
+        }
         char seq[8];
         const int n = translate_key(key, p->t->appCursor, seq);
         if (n > 0 && p->master != fail) {
             std::write(p->master, seq, (std::uint64_t)n);
+            p->t->look(-p->t->view);    // typing is at the prompt
             restart_blink();
         }
         // Every other key belongs to the shell (Tab included).
@@ -1075,14 +1250,14 @@ class TerminalWindow : public ui::Window {
         if (y < 0) row = 0;
         if (col >= p->t->cols) col = p->t->cols - 1;
         if (row >= p->t->rows) row = p->t->rows - 1;
-        return { row < 0 ? 0 : row, col < 0 ? 0 : col };
+        return { p->t->pushed - p->t->view + (row < 0 ? 0 : row), col < 0 ? 0 : col };
     }
     static void ordered(const Pane* p, CellPos* from, CellPos* to) {
         const bool forward = p->anchor.row < p->end.row || (p->anchor.row == p->end.row && p->anchor.col <= p->end.col);
         *from = forward ? p->anchor : p->end;
         *to = forward ? p->end : p->anchor;
     }
-    static bool selected(const Pane* p, int row, int col) {
+    static bool selected(const Pane* p, long long row, int col) {
         if (!p->hasSelection) return false;
         CellPos from, to;
         ordered(p, &from, &to);
@@ -1095,7 +1270,9 @@ class TerminalWindow : public ui::Window {
         if (!p->hasSelection) return;
         CellPos from, to;
         ordered(p, &from, &to);
-        p->t->touch(from.row, to.row + 1);
+        const long long low = -p->t->historyCount;
+        const long long top = from.row - p->t->pushed, bottom = to.row + 1 - p->t->pushed;
+        if (bottom > low) p->t->touch(static_cast<int>(top < low ? low : top), static_cast<int>(bottom));
     }
     void clear_selection(Pane* p) {
         touch_selection(p);
@@ -1164,6 +1341,14 @@ class TerminalWindow : public ui::Window {
             }
         }
         Pane* p = pane();
+        if (mouse.button == ui::MouseLeft && press_bar(p, mouse)) return;
+        if (reports(p)) {
+            if (reported_ == 0) {
+                reported_ = mouse.button;
+                report_mouse(p, mouse, button_number(mouse.button), false);
+            }
+            return;
+        }
         if (mouse.button == ui::MouseRight) {
             // As Windows Terminal: a selection is copied, else the clipboard pasted.
             if (p->hasSelection) {
@@ -1183,9 +1368,10 @@ class TerminalWindow : public ui::Window {
         if (mouse.clicks == 2) {
             // A word: the run of word characters around the cell.
             int a = at.col, b = at.col;
-            if (is_word(p->t->at(at.row, at.col).ch)) {
-                while (a > 0 && is_word(p->t->at(at.row, a - 1).ch)) --a;
-                while (b + 1 < p->t->cols && is_word(p->t->at(at.row, b + 1).ch)) ++b;
+            const int row = static_cast<int>(at.row - p->t->pushed);
+            if (is_word(p->t->seen(row, at.col).ch)) {
+                while (a > 0 && is_word(p->t->seen(row, a - 1).ch)) --a;
+                while (b + 1 < p->t->cols && is_word(p->t->seen(row, b + 1).ch)) ++b;
             }
             p->anchor = { at.row, a };
             p->end = { at.row, b };
@@ -1225,7 +1411,34 @@ class TerminalWindow : public ui::Window {
             return;
         }
         Pane* p = pane();
-        if (!p || !p->selecting || (mouse.buttons & ui::MouseLeft) == 0) return;
+        if (!p) return;
+        if (barGrab_ >= 0) {
+            drag_bar(p, mouse.y);
+            return;
+        }
+        if (p->t->mouseMode >= 1002 && (reported_ != 0 || (p->t->mouseMode == 1003 && reports(p) &&
+                                                           p->rect.contains(mouse.x, mouse.y)))) {
+            const CellPos cell = cell_at(p, mouse.x, mouse.y);
+            if (p->master != fail && (cell.row != reportedAt_.row || cell.col != reportedAt_.col)) {
+                report_mouse(p, mouse, 32 + (reported_ ? button_number(reported_) : 3), false);
+            }
+            return;
+        }
+        if (!p->selecting || (mouse.buttons & ui::MouseLeft) == 0) return;
+        lastMouse_ = mouse;
+        const bool outside = mouse.y < p->rect.y || mouse.y >= p->rect.bottom();
+        if (outside && !selectTimer_) {
+            selectTimer_ = set_timer(40);
+        } else if (!outside) {
+            stop_select_timer();
+        }
+        extend_selection(p, mouse);
+    }
+    void stop_select_timer() {
+        if (selectTimer_) kill_timer(selectTimer_);
+        selectTimer_ = 0;
+    }
+    void extend_selection(Pane* p, const ui::MouseEvent& mouse) {
         const CellPos at = cell_at(p, mouse.x, mouse.y);
         if (p->hasSelection && at.row == p->end.row && at.col == p->end.col) return;
         if (!p->hasSelection && at.row == p->anchor.row && at.col == p->anchor.col) return;
@@ -1236,8 +1449,19 @@ class TerminalWindow : public ui::Window {
         flush(p);
     }
     void on_mouse_up(const ui::MouseEvent& mouse) override {
+        if (reported_ != 0 && mouse.button == reported_) {
+            Pane* p = pane();
+            if (p && p->t->mouseMode != 0 && p->master != fail) report_mouse(p, mouse, button_number(reported_), true);
+            reported_ = 0;
+            return;
+        }
         if (mouse.button != ui::MouseLeft) return;
         dragging_ = false;
+        stop_select_timer();
+        if (barGrab_ >= 0) {
+            barGrab_ = -1;
+            if (Pane* p = pane()) invalidate(p->rect);
+        }
         if (Pane* p = pane()) p->selecting = false;
     }
 
@@ -1247,21 +1471,29 @@ class TerminalWindow : public ui::Window {
         if (!p->hasSelection) return;
         CellPos from, to;
         ordered(p, &from, &to);
-        static char text[vt::kMaxRows * (vt::kMaxCols * 4 + 1) + 1];
+        const long long oldest = p->t->pushed - p->t->historyCount;     // (the first lines may be gone by now)
+        if (to.row < oldest) return;
+        if (from.row < oldest) from = { oldest, 0 };
+        const std::uint64_t most = static_cast<std::uint64_t>(to.row - from.row + 1) * (vt::kMaxCols * 4 + 1) + 1;
+        char* text = new char[most];
+        if (!text) return;
         std::uint64_t n = 0;
-        for (int r = from.row; r <= to.row && r < p->t->rows; ++r) {
-            const int first = r == from.row ? from.col : 0;
-            const int last = r == to.row ? to.col : p->t->cols - 1;
+        for (long long at = from.row; at <= to.row && at < p->t->pushed + p->t->rows; ++at) {
+            const int r = static_cast<int>(at - p->t->pushed);
+            const int width = row_width(p, r);
+            const int first = at == from.row ? from.col : 0;
+            const int last = at == to.row ? to.col : width - 1;
             const std::uint64_t start = n;
-            for (int c = first; c <= last && c < p->t->cols; ++c) {
-                const unsigned ch = p->t->at(r, c).ch;
+            for (int c = first; c <= last && c < width; ++c) {
+                const unsigned ch = p->t->seen(r, c).ch;
                 if (ch == vt::kWideTail) continue;
                 n += static_cast<std::uint64_t>(encode_utf8(ch, text + n));
             }
             while (n > start && text[n - 1] == ' ') --n;
-            if (r != to.row) text[n++] = '\n';
+            if (at != to.row) text[n++] = '\n';
         }
         ui::clipboard_set(text, n);
+        delete[] text;
     }
 
     // The clipboard's text to the shell, as typed (a newline is Enter); in
@@ -1288,10 +1520,21 @@ class TerminalWindow : public ui::Window {
         if (n) std::write(p->master, chunk, n);
         if (bracketed) std::write(p->master, "\x1b[201~", 6);
         if (p->hasSelection) clear_selection(p);
+        p->t->look(-p->t->view);
         restart_blink();
     }
 
     void on_timer(int id) override {
+        if (id == selectTimer_) {
+            Pane* p = pane();
+            if (!p || !p->selecting) {
+                stop_select_timer();
+                return;
+            }
+            look(p, lastMouse_.y < p->rect.y ? 1 : -1);
+            extend_selection(p, lastMouse_);
+            return;
+        }
         if (id == blinkTimer_) {
             cursorShown_ = !cursorShown_;
             if (Pane* p = pane()) {
@@ -1302,6 +1545,7 @@ class TerminalWindow : public ui::Window {
     }
 
     void on_focus(bool) override {
+        shift_ = false;
         restart_blink();
     }
 
@@ -1319,10 +1563,19 @@ class TerminalWindow : public ui::Window {
 
     // Repaints the rows the screen changed, and the cursor's old row.
     void flush(Pane* p) {
-        p->t->touch(p->paintedCursorRow, p->paintedCursorRow + 1);
-        if (p->t->dirtyTop < p->t->dirtyBottom) {
-            const int top = p->rect.y + kPaddingY + p->t->dirtyTop * lineH_;
-            const int bottom = p->rect.y + kPaddingY + p->t->dirtyBottom * lineH_;
+        vt::Terminal* t = p->t;
+        t->touch(p->paintedCursorRow, p->paintedCursorRow + 1);
+        if (t->view != p->paintedView) t->touch_all();
+        if (t->view != p->paintedView || t->historyCount != p->paintedHistory) {
+            invalidate({ p->rect.right() - 9, p->rect.y, 5, p->rect.height });
+        }
+        p->paintedView = t->view;
+        p->paintedHistory = t->historyCount;
+        const int first = t->dirtyTop + t->view > 0 ? t->dirtyTop + t->view : 0;
+        const int last = t->dirtyBottom + t->view < t->rows ? t->dirtyBottom + t->view : t->rows;
+        if (first < last) {
+            const int top = p->rect.y + kPaddingY + first * lineH_;
+            const int bottom = p->rect.y + kPaddingY + last * lineH_;
             invalidate({ p->rect.x, top, p->rect.width, bottom - top });
         }
         p->t->dirtyTop = p->t->dirtyBottom = 0;
