@@ -14,9 +14,27 @@ if(ZANDEX_HOST_TESTS)
 endif()
 add_subdirectory(../outside/ilibcxx/host runtime)
 
-# Apps that need no more of the system than the runtime has. Not here: those
-# that are the system's (Settings, Files, Store, Task Manager, Terminal) and
-# those that need its sound or its curl (Music, Clock, Weather, Mail).
-foreach(app calculator calendar notepad notes photos tiles ui-demo)
-    zandex_add_host_app(${app} ../${app}/src/main.cpp)
+# The program (as its app.json's "launch" names it), its bundle, its folder
+# here and its icon, as in the system's own CMakeLists.txt. Not here: the apps
+# that manage the system (Settings, Store, Task Manager, Wallpapers).
+foreach(app "calculator Calculator calculator calculator"
+            "calendar Calendar calendar calendar"
+            "clock Clock clock clock"
+            "files Files file-browser folder"
+            "mail Mail mail mail"
+            "music Music music music"
+            "notepad Notepad notepad file-text"
+            "notes Notes notes notepad"
+            "photos Photos photos image"
+            "terminal Terminal terminal terminal"
+            "tiles Tiles tiles tiles"
+            "weather Weather weather cloud-sun")
+    separate_arguments(app)
+    list(GET app 0 name)
+    list(GET app 1 bundle)
+    list(GET app 2 folder)
+    list(GET app 3 icon)
+    zandex_add_host_app(${name} ../${folder}/src/main.cpp
+        BUNDLE ${bundle} ${CMAKE_CURRENT_SOURCE_DIR}/../${folder}/app.json ${icon})
 endforeach()
+zandex_add_host_app(ui-demo ../ui-demo/src/main.cpp)
