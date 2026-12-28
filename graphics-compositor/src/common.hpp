@@ -425,7 +425,8 @@ void start_menu_theme_changed();
 
 // The sign-in, lock and first-start screens and the sessions (greeter.cpp).
 // `enabled`: login started the compositor with --greeter.
-void greeter_start(bool enabled, std::uint32_t width, std::uint32_t height);
+// recovered: login started us again after a crash; who was signed in stays so.
+void greeter_start(bool enabled, bool recovered, std::uint32_t width, std::uint32_t height);
 void start_greeter_ticker(std::Handle wakeQueue);
 // The signed-in account's wallpaper (or the theme's).
 void load_session_background(DesktopBackground* background, std::uint32_t width, std::uint32_t height);

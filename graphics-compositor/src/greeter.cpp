@@ -21,6 +21,9 @@
 #include <ui/app.hpp>
 #ifdef INSTANTOS_MLIBC
 #include <pthread.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <unistd.h>
 #endif
 
 namespace {
@@ -264,12 +267,71 @@ void restore_session(Session& s) {
     s.minimizedCount = 0;
 }
 
+// Who is signed in and whether the desktop is locked, for the compositor login
+// starts after a crash of this one: it must neither sign anyone out nor open a
+// locked desktop. /etc is root's and in memory, so it is gone with the boot.
+#ifdef INSTANTOS_MLIBC
+constexpr const char* kSessionFile = "/etc/desktop-session";
+constexpr const char* kSessionFileNew = "/etc/desktop-session.new";
+
+void save_sessions() {
+    if (!gEnabled || gPhase == Phase::Setup) return;
+    char text[512];
+    int n = snprintf(text, sizeof(text), "phase=%s\nactive=%ld\n",
+                     gPhase == Phase::Desktop ? "desktop" : gPhase == Phase::Lock ? "lock" : "signin",
+                     gActive >= 0 ? static_cast<long>(gSessions[gActive].account.uid) : -1L);
+    for (int i = 0; i < gSessionCount; ++i) {
+        n += snprintf(text + n, sizeof(text) - n, "session=%lu\n", static_cast<unsigned long>(gSessions[i].account.uid));
+    }
+    const int fd = open(kSessionFileNew, O_WRONLY | O_CREAT | O_TRUNC, 0600);
+    const bool written = fd >= 0 && write(fd, text, static_cast<std::size_t>(n)) == n;
+    if (fd >= 0) close(fd);
+    // Never an old one: it could say "desktop" about a locked screen.
+    if (!written || rename(kSessionFileNew, kSessionFile) != 0) unlink(kSessionFile);
+}
+
+// The sessions as the last compositor left them; false without its file.
+bool load_sessions(Phase* phase) {
+    char text[512] = {};
+    const int fd = open(kSessionFile, O_RDONLY);
+    if (fd < 0) return false;
+    const long got = read(fd, text, sizeof(text) - 1);
+    close(fd);
+    if (got <= 0) return false;
+    long active = -1;
+    *phase = Phase::SignIn;
+    for (char* line = text; line && *line;) {
+        char* next = strchr(line, '\n');
+        if (next) *next++ = '\0';
+        if (std::strcmp(line, "phase=desktop") == 0) *phase = Phase::Desktop;
+        else if (std::strcmp(line, "phase=lock") == 0) *phase = Phase::Lock;
+        else if (std::strncmp(line, "active=", 7) == 0) active = strtol(line + 7, nullptr, 10);
+        else if (std::strncmp(line, "session=", 8) == 0 && gSessionCount < kMaxSessions) {
+            const long uid = strtol(line + 8, nullptr, 10);
+            ac_account account = {};
+            if (ac_find_uid(static_cast<std::uint32_t>(uid), &account) == 0) {
+                if (uid == active) gActive = gSessionCount;
+                gSessions[gSessionCount] = {};
+                gSessions[gSessionCount++].account = account;
+            }
+        }
+        line = next;
+    }
+    if (gActive < 0) *phase = Phase::SignIn;
+    return true;
+}
+#else
+void save_sessions() {}
+bool load_sessions(Phase*) { return false; }
+#endif
+
 void leave_greeter() {
     gPhase = Phase::Desktop;
     gPowerOpen = false;
     gOtherUser = false;
     clear_field(FPassword);
     clear_field(FOtherName);
+    save_sessions();
     grab(false);
     changed();
 }
@@ -339,6 +401,7 @@ void enter(Phase phase) {
     } else if (phase == Phase::SignIn) {
         gChoosing = gUserCount > 1;
     }
+    save_sessions();
     grab(true);
     changed();
 }
@@ -1337,7 +1400,7 @@ void setup_key(const std::KeyEvent& key, bool ctrl, bool shift) {
 
 void account_initials(const ac_account* account, char* out) { initials_of(account, out); }
 
-void greeter_start(bool enabled, std::uint32_t width, std::uint32_t height) {
+void greeter_start(bool enabled, bool recovered, std::uint32_t width, std::uint32_t height) {
     gEnabled = enabled;
     gW = static_cast<int>(width);
     gH = static_cast<int>(height);
@@ -1348,6 +1411,27 @@ void greeter_start(bool enabled, std::uint32_t width, std::uint32_t height) {
     ac_status_info st = {};
     ac_status(&st);
     read_users();
+    if (recovered && !(st.flags & AC_NEEDS_SETUP)) {
+        // Without the file nobody is let in unasked, automatic sign-in or not.
+        Phase phase = Phase::SignIn;
+        const bool known = load_sessions(&phase);
+        if (gActive >= 0) {
+            ui::set_apps_home(gSessions[gActive].account.home);
+            gWallpaperChanged = true;
+            load_display_settings();
+        }
+        write_str("[greeter] after a crash: ");
+        write_str(!known ? "sign-in (no session file)" : phase == Phase::Desktop ? "desktop, signed in "
+                  : phase == Phase::Lock ? "locked" : "sign-in");
+        if (phase == Phase::Desktop) {
+            write_str(gSessions[gActive].account.name);
+            leave_greeter();
+        } else {
+            enter(phase);
+        }
+        write_str("\n");
+        return;
+    }
     ac_account account = {};
     if (st.forced_auto_login[0] && ac_find_name(st.forced_auto_login, &account) == 0) {
         write_str("[greeter] signing in ");

@@ -1,6 +1,7 @@
 #include "common.hpp"
 #include "backend.hpp"
 #include "capture.hpp"
+#include <ui/notify.hpp>
 
 class GraphicsCompositor {
 public:
@@ -41,11 +42,14 @@ public:
             motion_boot_fade(picture, w, h);
         }
         // login starts us with --greeter: the sign-in and lock screens.
+        // --recovered: again, after the last compositor crashed.
         bool greeter = false;
+        bool recovered = false;
         for (int i = 1; i < argc; ++i) {
             if (argv[i] && std::strcmp(argv[i], "--greeter") == 0) greeter = true;
+            if (argv[i] && std::strcmp(argv[i], "--recovered") == 0) recovered = true;
         }
-        greeter_start(greeter, fbInfo.width, fbInfo.height);
+        greeter_start(greeter, recovered, fbInfo.width, fbInfo.height);
         if (greeter_take_wallpaper()) {
             followSessionTheme();
             load_session_background(&background, fbInfo.width, fbInfo.height);
@@ -79,7 +83,15 @@ public:
         renderInitialScene();
         start_network_watch(queue);
         start_sound_watch(queue);
-        write_str("[graphics.compositor] ready\n");
+        write_str(recovered ? "[graphics.compositor] ready again after a crash\n" : "[graphics.compositor] ready\n");
+        if (recovered && session_user()[0]) {
+            ui::Notification note;
+            note.app = "Desktop";
+            note.icon = "alert";
+            note.title = "The desktop restarted";
+            note.body = "It stopped working. Your apps were kept open.";
+            ui::notify(note, session_user());
+        }
         eventLoop();
         return 1;
     }

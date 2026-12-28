@@ -40,18 +40,27 @@ static bool waitForService(const char* name, int attempts, int delayMs) {
     return false;
 }
 
-static bool ensureGraphicsCompositor() {
+static std::uint64_t gCompositorPid = 0;   // 0: not ours (it was already there)
+
+static bool ensureGraphicsCompositor(bool recovered = false, bool software = false) {
     if (waitForService(std::services::graphics_compositor::NAME, 1, 0)) {
         return true;
     }
 
     // --greeter: the sign-in and lock screens (accounts); test images whose
     // /bin/login starts the compositor themselves get the desktop as root.
-    const char* const argv[] = { "/bin/graphics-compositor", "--greeter", nullptr };
-    if (std::spawn("/bin/graphics-compositor", argv) == static_cast<std::uint64_t>(-1)) {
+    const char* argv[5] = { "/bin/graphics-compositor", "--greeter" };
+    int argc = 2;
+    if (recovered) argv[argc++] = "--recovered";
+    if (software) argv[argc++] = "--backend=software";
+    argv[argc] = nullptr;
+    gCompositorPid = 0;
+    const std::uint64_t pid = std::spawn("/bin/graphics-compositor", argv);
+    if (pid == static_cast<std::uint64_t>(-1)) {
         writeStr("Failed to start graphics-compositor.\n");
         return false;
     }
+    gCompositorPid = pid;
 
     if (!waitForService(std::services::graphics_compositor::NAME, 100, 10)) {
         writeStr("Timed out waiting for graphics.compositor.\n");
@@ -59,6 +68,38 @@ static bool ensureGraphicsCompositor() {
     }
 
     return true;
+}
+
+// The compositor never ends by itself, so when it does it crashed: start it
+// again. Programs and their windows outlive it, and it puts the session back
+// as it was, locked or not (greeter.cpp). Crashes within a minute of a start
+// count: from the third on it draws without the GPU, and after the sixth it
+// stays down, rather than flashing for good.
+static void superviseCompositor() {
+    constexpr std::uint64_t kSettledMs = 60000;
+    constexpr int kSoftwareAfter = 3;
+    constexpr int kGiveUpAfter = 6;
+    int quick = 0;
+    while (gCompositorPid != 0) {
+        const std::uint64_t started = std::gettime();
+        for (;;) {
+            const std::int64_t r = static_cast<std::int64_t>(
+                _syscall_impl(static_cast<std::uint64_t>(std::Syscall::Wait), gCompositorPid, 0, 0));
+            constexpr std::int64_t kNoChild = -10;
+            if (r == static_cast<std::int64_t>(gCompositorPid) || r == kNoChild) break;
+            std::sleep(100);   // interrupted
+        }
+        quick = std::gettime() - started < kSettledMs ? quick + 1 : 1;
+        if (quick >= kGiveUpAfter) {
+            writeStr("[login] the desktop keeps crashing: not started again\n");
+            return;
+        }
+        const bool software = quick >= kSoftwareAfter;
+        writeStr(software ? "[login] the desktop crashed: starting it again, without the GPU\n"
+                          : "[login] the desktop crashed: starting it again\n");
+        std::sleep(200);
+        ensureGraphicsCompositor(true, software);
+    }
 }
 
 // A one-shot test script: when the disk's root holds /autorun.sh (F:\AUTORUN.SH
@@ -174,6 +215,7 @@ int main([[maybe_unused]] int argc, [[maybe_unused]] char** argv) {
             }
             std::yield();
             std::close(inputQueue);
+            superviseCompositor();
             std::exit(0);
         } else {
             writeStr("Login failed.\n");
