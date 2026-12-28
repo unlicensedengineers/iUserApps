@@ -16,6 +16,7 @@
 #include <instantos/accounts.h>
 #include <instantos/settings.h>
 #include <pthread.h>
+#include <timezone.hpp>   // the table only: its prefs() would ask this very service
 
 namespace {
 
@@ -331,6 +332,43 @@ void follow_boot_look(std::uint32_t senderPid, const char* key, const char* valu
                            : "boot screen: the firmware variable could not be written");
 }
 
+// ---- the time zone of programs ---------------------------------------------------------
+
+// The desktop reads time.zone itself; everything else (libc's localtime, the
+// browsers' ICU, Java) looks at /etc/localtime, a link into the zone files,
+// and /etc/timezone, its name. /etc is in memory, so they are made at every
+// start. The link names the files' real place: ICU takes the zone's name from
+// its realpath, and /usr/share (an alias's parent) may not exist. Any account may set the key: only names of the table get here.
+void follow_time_zone() {
+    static const std::tz::Zone* shown = nullptr;
+    const int at = find("time.zone");
+    const std::tz::Zone* zone = at >= 0 ? std::tz::find(g_entries[at].value) : nullptr;
+    if (!zone) zone = &std::tz::kZones[0];   // UTC, as the desktop's clocks
+    if (zone == shown) return;
+
+    constexpr const char* kLink = "/etc/localtime";
+    constexpr const char* kLinkNew = "/etc/localtime.new";
+    char target[96] = "/System/Assets/zoneinfo/";
+    const std::size_t dir = std::strlen(target);
+    copy(target + dir, sizeof(target) - dir, zone->name);
+    std::unlink(kLinkNew);
+    if (failed(_syscall_impl(static_cast<std::uint64_t>(std::Syscall::Symlink), reinterpret_cast<std::uint64_t>(target),
+                             reinterpret_cast<std::uint64_t>(kLinkNew))) ||
+        failed(_syscall_impl(static_cast<std::uint64_t>(std::Syscall::Rename), reinterpret_cast<std::uint64_t>(kLinkNew),
+                             reinterpret_cast<std::uint64_t>(kLink)))) {
+        log("time zone: cannot write ", kLink);
+        return;
+    }
+    const std::FileHandle file = std::open("/etc/timezone", O_WRONLY | O_CREAT | O_TRUNC, 0644);
+    if (file != kFail) {
+        std::write(file, zone->name, std::strlen(zone->name));
+        std::write(file, "\n", 1);
+        std::close(file);
+    }
+    shown = zone;
+    log("time zone: ", zone->name);
+}
+
 // ---- requests -------------------------------------------------------------------
 
 void handle(const std::IPCMessage& message, is_reply& reply) {
@@ -427,6 +465,7 @@ void handle(const std::IPCMessage& message, is_reply& reply) {
         break;
     }
     changed();
+    follow_time_zone();
     pthread_mutex_unlock(&g_lock);
     if (changes && reply.status == IS_OK) follow_boot_look(message.senderPID, request.key, request.value);
 }
@@ -458,6 +497,7 @@ int main(int, char**) {
         log("the live image: settings are kept in memory until the restart");
     }
     publish();
+    follow_time_zone();
 
     pthread_t thread;
     if (g_persistent && pthread_create(&thread, nullptr, saver, nullptr) != 0) {
