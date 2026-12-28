@@ -106,24 +106,6 @@ EXPORT int pkey_set(int, unsigned int) {
     return -1;
 }
 
-// inotify: no file change notification in the kernel yet (sys/inotify.h).
-EXPORT int inotify_init(void) {
-    errno = ENOSYS;
-    return -1;
-}
-EXPORT int inotify_init1(int) {
-    errno = ENOSYS;
-    return -1;
-}
-EXPORT int inotify_add_watch(int, const char*, unsigned int) {
-    errno = ENOSYS;
-    return -1;
-}
-EXPORT int inotify_rm_watch(int, int) {
-    errno = ENOSYS;
-    return -1;
-}
-
 // getifaddrs (ifaddrs.h): the loopback, and the network interface when it has
 // an address, which is the one a UDP socket would send from.
 #include <arpa/inet.h>

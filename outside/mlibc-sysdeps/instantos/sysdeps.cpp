@@ -3875,6 +3875,49 @@ extern "C" [[gnu::visibility("default")]] int eventfd(unsigned int initial, int 
     }
     return fd;
 }
+// inotify (the kernel's Inotify syscall; tools/ladybird-port/include/sys/inotify.h).
+extern "C" [[gnu::visibility("default")]] int inotify_init1(int flags) {
+    const long r = __do_syscall2(INSTANTOS_SYS_INOTIFY, 0, flags);
+    if (int e = sc_error(r); e) {
+        errno = e;
+        return -1;
+    }
+    const int fd = register_fd(r);
+    if (fd < 0) {
+        __do_syscall1(INSTANTOS_SYS_CLOSE, r);
+        errno = EMFILE;
+        return -1;
+    }
+    return fd;
+}
+extern "C" [[gnu::visibility("default")]] int inotify_init(void) {
+    return inotify_init1(0);
+}
+extern "C" [[gnu::visibility("default")]] int inotify_add_watch(int fd, const char* path, uint32_t mask) {
+    const long handle = handle_for_fd(fd);
+    if (handle < 0) {
+        errno = EBADF;
+        return -1;
+    }
+    const long r = __do_syscall4(INSTANTOS_SYS_INOTIFY, 1, handle, reinterpret_cast<long>(path), mask);
+    if (int e = sc_error(r); e) {
+        errno = e;
+        return -1;
+    }
+    return static_cast<int>(r);
+}
+extern "C" [[gnu::visibility("default")]] int inotify_rm_watch(int fd, int wd) {
+    const long handle = handle_for_fd(fd);
+    if (handle < 0) {
+        errno = EBADF;
+        return -1;
+    }
+    if (int e = sc_error(__do_syscall3(INSTANTOS_SYS_INOTIFY, 2, handle, wd)); e) {
+        errno = e;
+        return -1;
+    }
+    return 0;
+}
 extern "C" [[gnu::visibility("default")]] int eventfd_read(int fd, uint64_t* value) {
     return read(fd, value, sizeof(*value)) == sizeof(*value) ? 0 : -1;
 }

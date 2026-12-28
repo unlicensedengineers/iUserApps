@@ -25,6 +25,7 @@
 #define INSTANTOS_SYS_PREAD 195
 #define INSTANTOS_SYS_PWRITE 196
 #define INSTANTOS_SYS_POSIX_TIMER 198   // (op, a, b, c, d): timer_create and friends
+#define INSTANTOS_SYS_INOTIFY 199   // (op, a, b, c): inotify_init and friends
 #define INSTANTOS_SYS_GETTIME 16
 #define INSTANTOS_SYS_GETUID 24
 #define INSTANTOS_SYS_GETGID 25
