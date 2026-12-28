@@ -538,15 +538,29 @@ void SettingsApp::on_timer(int id) {
             kill_timer(revertTimer_);
             revertTimer_ = 0;
             // No answer: the old configuration comes back (§3.9).
-            sheet_.on_choice(1);
+            sheet_.choose(1);
+            return;
+        }
+        if (resolutionPending_) {
+            char message[96] = "The old resolution comes back in ";
+            append_u64(message, sizeof(message), static_cast<std::uint64_t>(revertSeconds_));
+            append(message, sizeof(message), " s unless you keep this one.");
+            sheet_.set_message(message);
             return;
         }
         char message[160] = "Your address changes back in ";
         append_u64(message, sizeof(message), static_cast<std::uint64_t>(revertSeconds_));
         append(message, sizeof(message), " s unless you keep it.");
-        sheet_.show("Keep these network settings?", message, "Keep changes", "Revert");
+        sheet_.set_message(message);
         return;
     }
+}
+
+// Closed with the question about the resolution open: no answer, so the old
+// one comes back.
+bool SettingsApp::on_close() {
+    if (resolutionPending_) sheet_.choose(1);
+    return true;
 }
 
 void SettingsApp::on_focus(bool focused) {

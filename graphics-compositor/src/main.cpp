@@ -18,6 +18,7 @@ public:
 
     int run(int argc, char** argv) {
         if (!initializeService() ||
+            !applyResolution() ||
             !initializeFramebuffer() ||
             !initializeBackend(argc, argv) ||
             !initializeFonts() ||
@@ -44,10 +45,13 @@ public:
         // login starts us with --greeter: the sign-in and lock screens.
         // --recovered: again, after the last compositor crashed.
         bool greeter = false;
+        // --resized (with it): it ended by itself, for another resolution.
         bool recovered = false;
+        bool resized = false;
         for (int i = 1; i < argc; ++i) {
             if (argv[i] && std::strcmp(argv[i], "--greeter") == 0) greeter = true;
             if (argv[i] && std::strcmp(argv[i], "--recovered") == 0) recovered = true;
+            if (argv[i] && std::strcmp(argv[i], "--resized") == 0) resized = true;
         }
         greeter_start(greeter, recovered, fbInfo.width, fbInfo.height);
         if (greeter_take_wallpaper()) {
@@ -80,11 +84,13 @@ public:
         motion_start_ticker(queue);
         capture_start(queue, fbInfo.width, fbInfo.height);
         screenshot_init(fbInfo.width, fbInfo.height);
+        if (resized) fitWindowsToScreen();
         renderInitialScene();
         start_network_watch(queue);
         start_sound_watch(queue);
-        write_str(recovered ? "[graphics.compositor] ready again after a crash\n" : "[graphics.compositor] ready\n");
-        if (recovered && session_user()[0]) {
+        write_str(resized ? "[graphics.compositor] ready at the new resolution\n"
+                  : recovered ? "[graphics.compositor] ready again after a crash\n" : "[graphics.compositor] ready\n");
+        if (recovered && !resized && session_user()[0]) {
             ui::Notification note;
             note.app = "Desktop";
             note.icon = "alert";
@@ -141,6 +147,219 @@ private:
             return false;
         }
         return true;
+    }
+
+    // ---- the resolution ----
+    // display.resolution ("1600x900"; Settings > Display) is applied before
+    // anything is made at the screen's size, so changing it means starting
+    // again: this process ends with kRestartStatus, login starts the next
+    // one at once, and windows and session go on as after a crash.
+    static constexpr std::uint64_t kRestartStatus = 75;
+    char startResolution_[24] = {};
+
+    static void readResolution(char* out, std::size_t size) {
+        out[0] = '\0';
+        if (is_get("display.resolution", out, size) < 0) out[0] = '\0';
+        out[size - 1] = '\0';
+    }
+
+    // What the setting asks for on this display: the largest mode when it is
+    // empty or does not fit. False where the size cannot change.
+    static bool wantedMode(const char* text, std::DisplayModesInfo* modes, std::uint32_t* width, std::uint32_t* height) {
+        *modes = {};
+        if (std::syscall_failed(std::display(std::DisplayCommand::Modes, reinterpret_cast<std::uint64_t>(modes))) ||
+            modes->maxWidth == 0) {
+            return false;
+        }
+        std::uint32_t part[2] = {};
+        int at = 0;
+        for (const char* c = text; *c; ++c) {
+            if (*c >= '0' && *c <= '9' && part[at] < 100000) part[at] = part[at] * 10 + static_cast<std::uint32_t>(*c - '0');
+            else if (*c == 'x' && at == 0) at = 1;
+            else return false;
+        }
+        if (part[0] < std::kDisplayMinWidth || part[1] < std::kDisplayMinHeight || part[0] > modes->maxWidth ||
+            part[1] > modes->maxHeight || (part[0] & 1) || (part[1] & 1)) {
+            part[0] = modes->maxWidth;
+            part[1] = modes->maxHeight;
+        }
+        *width = part[0];
+        *height = part[1];
+        return true;
+    }
+
+    bool applyResolution() {
+        readResolution(startResolution_, sizeof(startResolution_));
+        // Troubleshoot's safe settings leave the screen as it started.
+        const std::FileHandle safe = std::open("/etc/zandex-safe", O_RDONLY);
+        if (safe != fail) {
+            std::close(safe);
+            return true;
+        }
+        std::DisplayModesInfo modes = {};
+        std::uint32_t width = 0, height = 0;
+        if (wantedMode(startResolution_, &modes, &width, &height) && (width != modes.width || height != modes.height)) {
+            const bool ok = !std::syscall_failed(std::display(
+                std::DisplayCommand::SetMode, width | static_cast<std::uint64_t>(height) << 32));
+            char line[96];   // (written whole: services start beside us and log too)
+            withSize(line, sizeof(line), "[graphics.compositor] resolution ", width, height,
+                     ok ? "\n" : ": the display did not take it\n");
+            write_str(line);
+        }
+        return true;   // (at whatever size there is)
+    }
+
+    // Settings chose another resolution: start again at it. Compared with the
+    // setting this process started with, so a refused one cannot go round.
+    void followResolution() {
+        char now[sizeof(startResolution_)];
+        readResolution(now, sizeof(now));
+        if (std::strcmp(now, startResolution_) == 0) return;
+        std::memcpy(startResolution_, now, sizeof(now));
+        std::DisplayModesInfo modes = {};
+        std::uint32_t width = 0, height = 0;
+        if (!wantedMode(now, &modes, &width, &height) || (width == modes.width && height == modes.height)) return;
+        savePlaces();
+        write_str("[graphics.compositor] starting again for another resolution\n");
+        std::exit(kRestartStatus);
+    }
+
+    // Where the windows are at this resolution, for when it comes back (a
+    // size tried and not kept must not leave them shrunk). /etc is in memory
+    // and root's; window ids are good for as long.
+    struct Place {
+        std::uint64_t id;
+        std::int32_t x, y, width, height;
+    };
+
+    void placesPath(char* out, std::size_t size) const {
+        withSize(out, size, "/etc/desktop-windows-", fbInfo.width, fbInfo.height, "");
+    }
+
+    // BEFORE, "WxH", AFTER.
+    static void withSize(char* out, std::size_t size, const char* before, std::uint64_t w, std::uint64_t h,
+                         const char* after) {
+        std::size_t n = 0;
+        const auto add = [&](const char* s) { while (*s && n + 1 < size) out[n++] = *s++; };
+        const auto number = [&](std::uint64_t v) {
+            char digits[20];
+            int d = 0;
+            do { digits[d++] = static_cast<char>('0' + v % 10); v /= 10; } while (v);
+            while (d && n + 1 < size) out[n++] = digits[--d];
+        };
+        add(before);
+        number(w);
+        add("x");
+        number(h);
+        add(after);
+        out[n] = '\0';
+    }
+
+    void savePlaces() const {
+        std::WindowInfo windows[kMaxWindows] = {};
+        const std::uint64_t count = fetch_windows(windows, kMaxWindows);
+        Place places[kMaxWindows] = {};
+        std::uint64_t n = 0;
+        for (std::uint64_t i = 0; i < count && i < kMaxWindows; ++i) {
+            const std::WindowInfo& w = windows[i];
+            if (is_popup(w) || is_fullscreen(w) || (w.state & (std::WindowStateClosed | std::WindowStateMaximized)) != 0) continue;
+            places[n++] = { w.id, w.x, w.y, w.width, w.height };
+        }
+        char path[48];
+        placesPath(path, sizeof(path));
+        const std::FileHandle file = std::open(path, O_WRONLY | O_CREAT | O_TRUNC, 0600);
+        if (file == fail) return;
+        std::write(file, places, n * sizeof(Place));
+        std::close(file);
+    }
+
+    // After a change of resolution: maximized and fullscreen windows take the
+    // new size, the others go where they were at it, or move (and shrink)
+    // into the screen.
+    void fitWindowsToScreen() {
+        Place places[kMaxWindows] = {};
+        std::uint64_t known = 0;
+        {
+            char path[48];
+            placesPath(path, sizeof(path));
+            const std::FileHandle file = std::open(path, O_RDONLY);
+            if (file != fail) {
+                const std::uint64_t got = std::read(file, places, sizeof(places));
+                std::close(file);
+                if (!std::syscall_failed(got)) known = got / sizeof(Place);
+            }
+        }
+        bool raised = false;
+        const int width = static_cast<int>(fbInfo.width), height = static_cast<int>(fbInfo.height);
+        std::WindowInfo windows[kMaxWindows] = {};
+        const std::uint64_t count = fetch_windows(windows, kMaxWindows);
+        for (std::uint64_t i = 0; i < count && i < kMaxWindows; ++i) {
+            const std::WindowInfo& w = windows[i];
+            if (is_popup(w) || (w.state & std::WindowStateClosed) != 0) continue;
+            const bool minimized = (w.state & std::WindowStateMinimized) != 0;
+            if (is_fullscreen(w)) {
+                raised = true;   // (Fullscreen also brings it to the front)
+                std::compositor_control_window(w.id, std::WindowControlAction::Fullscreen, -kBorder, -kTitleBarHeight,
+                                               width, height);
+            } else if ((w.state & std::WindowStateMaximized) != 0) {
+                maximize_window(w.id, fbInfo.width, fbInfo.height);
+            } else {
+                const Place* before = nullptr;
+                for (std::uint64_t p = 0; p < known && !before; ++p) {
+                    if (places[p].id == w.id) before = &places[p];
+                }
+                if (before) {
+                    std::compositor_resize_window(w.id, before->width, before->height);
+                    std::compositor_move_window(w.id, before->x, before->y);
+                    continue;
+                }
+                const int roomX = width - 16;
+                const int roomY = work_area_bottom(fbInfo.height) - 8;
+                const int wide = frame_width(w) > roomX ? w.width - (frame_width(w) - roomX) : w.width;
+                const int tall = frame_height(w) > roomY ? w.height - (frame_height(w) - roomY) : w.height;
+                if (wide != w.width || tall != w.height) std::compositor_resize_window(w.id, wide, tall);
+                const int right = width - 8 - (frame_width(w) - w.width + wide);
+                const int bottom = work_area_bottom(fbInfo.height) - (frame_height(w) - w.height + tall);
+                int x = w.x > right ? right : w.x;
+                int y = w.y > bottom ? bottom : w.y;
+                if (x != w.x || y != w.y) std::compositor_move_window(w.id, x, y);
+                continue;
+            }
+            if (minimized) std::compositor_control_window(w.id, std::WindowControlAction::Minimize);
+        }
+        // Back in the order they were, the front one last.
+        std::uint32_t done = 0;
+        for (bool more = raised; more;) {
+            const std::WindowInfo* next = nullptr;
+            for (std::uint64_t i = 0; i < count && i < kMaxWindows; ++i) {
+                const std::WindowInfo& w = windows[i];
+                if (is_popup(w) || !is_window_visible(w) || w.zOrder <= done) continue;
+                if (!next || w.zOrder < next->zOrder) next = &w;
+            }
+            more = next != nullptr;
+            if (next) {
+                done = next->zOrder;
+                std::compositor_focus_window(next->id);
+            }
+        }
+    }
+
+    // A window put back where it was on a larger screen (restored after a
+    // change of resolution) comes into reach again.
+    bool rescueWindows(const std::WindowInfo* windows, std::uint64_t count) {
+        if (drag.moving || drag.resizing) return false;
+        const int right = static_cast<int>(fbInfo.width) - 16, bottom = work_area_bottom(fbInfo.height);
+        bool moved = false;
+        for (std::uint64_t i = 0; i < count && i < kMaxWindows; ++i) {
+            const std::WindowInfo& w = windows[i];
+            if (is_popup(w) || is_fullscreen(w) || !is_window_visible(w) || (w.x < right && w.y < bottom)) continue;
+            const int x = w.x >= right ? static_cast<int>(fbInfo.width) - 8 - frame_width(w) : w.x;
+            const int y = w.y >= bottom ? bottom - frame_height(w) : w.y;
+            if (std::compositor_move_window(w.id, x < 8 && w.x >= right ? 8 : x, y < 8 && w.y >= bottom ? 8 : y) != fail) {
+                moved = true;
+            }
+        }
+        return moved;
     }
 
     bool initializeFramebuffer() {
@@ -295,6 +514,7 @@ private:
         // theme.accent moved.
         if (is_sequence() != shownSettingsSequence) {
             shownSettingsSequence = is_sequence();
+            followResolution();
             char key[sizeof(shownThemeKey)];
             readThemeKey(key, sizeof(key));
             if (std::strcmp(key, shownThemeKey) != 0) {
@@ -492,6 +712,9 @@ private:
             count = fetch_windows(current, kMaxWindows);
         }
         if (applyFullscreenRequests(current, count)) {
+            count = fetch_windows(current, kMaxWindows);
+        }
+        if (rescueWindows(current, count)) {
             count = fetch_windows(current, kMaxWindows);
         }
         bool changed = !windowSnapshotReady || count != windowSnapshotCount;

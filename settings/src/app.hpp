@@ -156,6 +156,7 @@ protected:
     void on_mouse_down(const ui::MouseEvent& mouse) override;
     void on_timer(int id) override;
     void on_focus(bool focused) override;
+    bool on_close() override;
     void on_theme_changed() override;
 
 private:
@@ -310,6 +311,11 @@ public:
     char formError_[96] = {};
     std::NetConfig revertTo_ = {};
     int revertSeconds_ = 0;
+    char oldResolution_[24] = {};   // while a new one waits to be kept
+    bool resolutionPending_ = false;
+    std::uint32_t resolutions_[24][2] = {};   // the picker's choices
+    int resolutionCount_ = 0;
+    void try_resolution(const char* value);
     int revertTimer_ = 0;
     std::uint64_t syncPid_ = 0;
     char syncStatus_[96] = {};

@@ -42,16 +42,17 @@ static bool waitForService(const char* name, int attempts, int delayMs) {
 
 static std::uint64_t gCompositorPid = 0;   // 0: not ours (it was already there)
 
-static bool ensureGraphicsCompositor(bool recovered = false, bool software = false) {
+static bool ensureGraphicsCompositor(bool recovered = false, bool software = false, bool resized = false) {
     if (waitForService(std::services::graphics_compositor::NAME, 1, 0)) {
         return true;
     }
 
     // --greeter: the sign-in and lock screens (accounts); test images whose
     // /bin/login starts the compositor themselves get the desktop as root.
-    const char* argv[5] = { "/bin/graphics-compositor", "--greeter" };
+    const char* argv[6] = { "/bin/graphics-compositor", "--greeter" };
     int argc = 2;
     if (recovered) argv[argc++] = "--recovered";
+    if (resized) argv[argc++] = "--resized";
     if (software) argv[argc++] = "--backend=software";
     argv[argc] = nullptr;
     gCompositorPid = 0;
@@ -70,7 +71,8 @@ static bool ensureGraphicsCompositor(bool recovered = false, bool software = fal
     return true;
 }
 
-// The compositor never ends by itself, so when it does it crashed: start it
+// The compositor ends by itself only to start again at another resolution
+// (exit status kRestartStatus, its main.cpp); otherwise it crashed: start it
 // again. Programs and their windows outlive it, and it puts the session back
 // as it was, locked or not (greeter.cpp). Crashes within a minute of a start
 // count: from the third on it draws without the GPU, and after the sixth it
@@ -79,22 +81,30 @@ static void superviseCompositor() {
     constexpr std::uint64_t kSettledMs = 60000;
     constexpr int kSoftwareAfter = 3;
     constexpr int kGiveUpAfter = 6;
+    constexpr int kRestartStatus = 75;
     int quick = 0;
+    bool software = false;
     while (gCompositorPid != 0) {
         const std::uint64_t started = std::gettime();
+        int status = 0;
         for (;;) {
             const std::int64_t r = static_cast<std::int64_t>(
-                _syscall_impl(static_cast<std::uint64_t>(std::Syscall::Wait), gCompositorPid, 0, 0));
+                _syscall_impl(static_cast<std::uint64_t>(std::Syscall::Wait), gCompositorPid,
+                              reinterpret_cast<std::uint64_t>(&status), 0));
             constexpr std::int64_t kNoChild = -10;
             if (r == static_cast<std::int64_t>(gCompositorPid) || r == kNoChild) break;
             std::sleep(100);   // interrupted
+        }
+        if ((status & 0x7f) == 0 && ((status >> 8) & 0xff) == kRestartStatus) {
+            ensureGraphicsCompositor(true, software, true);
+            continue;
         }
         quick = std::gettime() - started < kSettledMs ? quick + 1 : 1;
         if (quick >= kGiveUpAfter) {
             writeStr("[login] the desktop keeps crashing: not started again\n");
             return;
         }
-        const bool software = quick >= kSoftwareAfter;
+        software = quick >= kSoftwareAfter;
         writeStr(software ? "[login] the desktop crashed: starting it again, without the GPU\n"
                           : "[login] the desktop crashed: starting it again\n");
         std::sleep(200);

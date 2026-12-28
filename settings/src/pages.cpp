@@ -403,6 +403,12 @@ std::uint64_t SettingsApp::page_stamp() {
         mix(static_cast<std::uint64_t>(is_sequence()));
     }
     if (!std::strcmp(id, "datetime")) mix(syncPid_);
+    if (!std::strcmp(id, "display")) {
+        std::FBInfo fb = {};
+        std::fb_info(&fb);
+        mix(fb.width);
+        mix(fb.height);
+    }
     return stamp;
 }
 
@@ -1220,17 +1226,57 @@ private:
     bool flash_ = false;
 };
 
+// The sizes offered, those that fit the display (its own always first).
+struct Resolution {
+    std::uint32_t width, height;
+};
+const Resolution kResolutions[] = {
+    { 3840, 2160 }, { 3440, 1440 }, { 2560, 1600 }, { 2560, 1440 }, { 2560, 1080 }, { 1920, 1200 }, { 1920, 1080 },
+    { 1680, 1050 }, { 1600, 900 },  { 1440, 900 },  { 1366, 768 },  { 1280, 1024 }, { 1280, 800 },  { 1280, 720 },
+    { 1152, 864 },  { 1024, 768 },  { 1024, 576 },
+};
+
+void resolution_text(char* out, std::size_t size, const Resolution& r, const char* times) {
+    out[0] = '\0';
+    append_u64(out, size, r.width);
+    append(out, size, times);
+    append_u64(out, size, r.height);
+}
+
 void user_display_key(char* out, std::size_t size, const char* key) { user_setting_key(out, size, key); }
 }  // namespace
+
+namespace {
+void store_resolution(const char* value) {
+    if (value[0]) is_set("display.resolution", value);
+    else is_delete("display.resolution");
+}
+}  // namespace
+
+// The compositor follows the setting: it starts again at the new size, the
+// windows kept. The old one comes back after 15 s without an answer.
+void SettingsApp::try_resolution(const char* value) {
+    char now[sizeof(oldResolution_)] = {};
+    if (is_get("display.resolution", now, sizeof(now)) < 0) now[0] = '\0';
+    if (std::strcmp(now, value) == 0) return;
+    copy(oldResolution_, sizeof(oldResolution_), now);
+    resolutionPending_ = true;
+    revertSeconds_ = 15;
+    if (revertTimer_) kill_timer(revertTimer_);
+    revertTimer_ = set_timer(1000);
+    ask("Keep these display settings?", "The old resolution comes back in 15 s unless you keep this one.", "Keep changes",
+        "Revert", [this](int choice) {
+            resolutionPending_ = false;
+            if (choice != 0) store_resolution(oldResolution_);
+            rebuild();
+        });
+    store_resolution(value);
+}
 
 void SettingsApp::build_display() {
     const ui::Theme& t = ui::theme();
     std::FBInfo fb = {};
     std::fb_info(&fb);
-    char mode[32] = {};
-    append_u64(mode, sizeof(mode), fb.width);
-    append(mode, sizeof(mode), " \xC3\x97 ");
-    append_u64(mode, sizeof(mode), fb.height);
 
     // The arrangement: the stage, Identify, how the displays are used.
     Card* arrangement = own(new Card(content()));
@@ -1280,9 +1326,44 @@ void SettingsApp::build_display() {
         append(s, sizeof(s), "%");
         pct->set_text(s);
     };
-    Row* resolution = row("monitor", "Resolution", "The mode the system started in");
-    ui::Select* res = select(resolution, 200);
-    res->add(mode).set_selected(0);
+    std::DisplayModesInfo modes = {};
+    if (std::syscall_failed(std::display(std::DisplayCommand::Modes, reinterpret_cast<std::uint64_t>(&modes)))) modes = {};
+    Row* resolution = row("monitor", "Resolution",
+                          modes.maxWidth ? "Smaller sizes make everything larger, and less sharp"
+                                         : "This display's size can't be changed here");
+    ui::Select* res = select(resolution, 240);
+    if (modes.maxWidth) {
+        const auto add = [this, res, &fb](Resolution r, bool own) {
+            char label[48];
+            resolution_text(label, sizeof(label), r, " \xC3\x97 ");
+            if (own) append(label, sizeof(label), " (Recommended)");
+            res->add(label);
+            resolutions_[resolutionCount_][0] = r.width;
+            resolutions_[resolutionCount_][1] = r.height;
+            if (r.width == fb.width && r.height == fb.height) res->set_selected(resolutionCount_);
+            ++resolutionCount_;
+        };
+        resolutionCount_ = 0;
+        add({ modes.maxWidth, modes.maxHeight }, true);
+        bool listed = fb.width == modes.maxWidth && fb.height == modes.maxHeight;
+        for (const Resolution& r : kResolutions) {
+            if (r.width > modes.maxWidth || r.height > modes.maxHeight ||
+                (r.width == modes.maxWidth && r.height == modes.maxHeight)) continue;
+            if (r.width == fb.width && r.height == fb.height) listed = true;
+            add(r, false);
+        }
+        if (!listed) add({ fb.width, fb.height }, false);   // (set by hand)
+        res->on_change = [this](int i) {
+            char value[24] = {};   // the display's own: nothing kept, so another monitor gets its own too
+            if (i > 0) resolution_text(value, sizeof(value), { resolutions_[i][0], resolutions_[i][1] }, "x");
+            try_resolution(value);
+        };
+    } else {
+        char mode[32];
+        resolution_text(mode, sizeof(mode), { fb.width, fb.height }, " \xC3\x97 ");
+        res->add(mode).set_selected(0);
+        res->set_enabled(false);
+    }
     Row* scale = row("zoom-in", "Scale", "Text, apps and other items");
     ui::Select* sc = select(scale, 200);
     sc->add("100%").set_selected(0);
