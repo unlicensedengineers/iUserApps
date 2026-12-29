@@ -12,7 +12,7 @@ It takes the desktop from build/windows (windows/compositor/build.py) and the
 apps from build/apps (release/build-apps.py). On Windows both share System/,
 and the setup has every app with an app.json as a program of its own.
 The setup needs WiX 5: dotnet tool install wix --version 5.0.2, then
-wix extension add WixToolset.UI.wixext/5.0.2 (or WIX names wix.exe).
+wix extension add WixToolset.UI.wixext/5.0.2 (or WIX_EXE names wix.exe; WIX is WiX 3's folder on some PCs).
 """
 import argparse
 import json
@@ -98,7 +98,7 @@ def windows(build: int, setup: bool) -> None:
     make_zip(folder, OUT / f"Apps_Windows-{build}.zip", "Zandex")
     if not setup:
         return
-    wix = os.environ.get("WIX") or shutil.which("wix")
+    wix = os.environ.get("WIX_EXE") or shutil.which("wix")
     if not wix:
         sys.exit("WiX is not installed (see the top of this file)")
     programs = OUT / "stage/programs.wxs"
