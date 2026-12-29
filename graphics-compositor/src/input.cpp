@@ -305,7 +305,11 @@ bool handle_pointer_event(const std::Event& event, const std::WindowInfo* window
     if (!drag->moving && !drag->resizing) {
         const TaskbarLayout layout = taskbar_layout(screenWidth, screenHeight, windows, windowCount);
         const bool onBar = taskbar_hit(layout, event.pointer.x, event.pointer.y).kind != TaskbarHitKind::None;
+#ifdef ZANDEX_HOSTED
+        const bool onWindow = false;   // (only what no window took gets here)
+#else
         const bool onWindow = top_window_at(windows, windowCount, event.pointer.x, event.pointer.y) != nullptr;
+#endif
         Rect desktopDirty = { 0, 0, 0, 0 };
         const bool took = desktop_pointer(event, previousButtons, !onBar && !onWindow, static_cast<int>(screenWidth),
                                           layout.bar.height > 0 ? layout.bar.y : static_cast<int>(screenHeight), &desktopDirty);
@@ -339,6 +343,10 @@ bool handle_pointer_event(const std::Event& event, const std::WindowInfo* window
             return false;
         }
 
+#ifdef ZANDEX_HOSTED
+        clear_drag(drag);
+        return false;   // the system's windows take their own presses
+#endif
         const std::WindowInfo* window = top_window_at(windows, windowCount, event.pointer.x, event.pointer.y);
         if (window) {
             if (!is_popup(*window)) {   // a popup leaves the keys with its owner's window

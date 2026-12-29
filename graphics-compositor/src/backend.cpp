@@ -1,4 +1,5 @@
 #include "backend.hpp"
+#include "hosted.hpp"
 
 namespace {
 
@@ -360,6 +361,10 @@ bool config_selects(const char* wanted) {
 }  // namespace
 
 CompositorBackend* compositor_backend_select(const FramebufferView& target, int argc, char** argv) {
+#ifdef ZANDEX_HOSTED
+    CompositorBackend* hosted = hosted_backend_start();
+    return hosted && hosted->initialize(target) ? hosted : nullptr;
+#endif
     const bool forceSoftware = arg_selects_backend(argc, argv, "software") || config_selects("software");
     const bool forceVgpu = arg_selects_backend(argc, argv, "vgpu");
     const bool forceFlip = arg_selects_backend(argc, argv, "flip") || config_selects("flip");

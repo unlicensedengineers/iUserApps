@@ -1,6 +1,7 @@
 #include "common.hpp"
 #include "backend.hpp"
 #include "capture.hpp"
+#include "hosted.hpp"
 #include <ui/notify.hpp>
 
 class GraphicsCompositor {
@@ -40,7 +41,11 @@ public:
                                 static_cast<std::size_t>(w) * 4);
                 }
             }
+#ifdef ZANDEX_HOSTED
+            delete[] picture;   // no boot screen to fade from
+#else
             motion_boot_fade(picture, w, h);
+#endif
         }
         // login starts us with --greeter: the sign-in and lock screens.
         // --recovered: again, after the last compositor crashed.
@@ -394,6 +399,12 @@ private:
                                  &windowControls);
         }
 #endif
+#ifdef ZANDEX_HOSTED
+        if (backend) {
+            hosted_backend_set_scene(windowSnapshot, &windowSnapshotCount, gSurfaceCache, &background, &taskbar,
+                                     &windowControls);
+        }
+#endif
         return backend != nullptr;
     }
 
@@ -478,6 +489,9 @@ private:
 
         drainMessages(&fullSceneDirty, &windowDirty);
         overlays_update(&fullSceneDirty);
+#ifdef ZANDEX_HOSTED
+        if (hosted_take_changed()) fullSceneDirty = true;
+#endif
         if (gPointerPixels != loadedPointerPixels_) {
             loadedPointerPixels_ = gPointerPixels;
             cursorImage.loadFromFile(kDefaultCursorPath, gPointerPixels);
@@ -565,7 +579,11 @@ private:
         // Motion: what opened, closed, was minimized or restored since the
         // last pass (a closing thing's picture comes from the last frame, so
         // before drawing), and what moves now.
+#ifdef ZANDEX_HOSTED   // (the system moves its windows itself; the clock still runs)
+        motion_track_windows(windowSnapshot, 0, gSurfaceCache);
+#else
         motion_track_windows(windowSnapshot, windowSnapshotCount, gSurfaceCache);
+#endif
         {
             const TaskbarLayout layout = taskbar_layout(fbInfo.width, fbInfo.height, windowSnapshot, windowSnapshotCount);
             const ui::Theme& t = ui::theme();
@@ -648,10 +666,12 @@ private:
                a.ownerPID == b.ownerPID &&
                a.flags == b.flags &&
                a.state == b.state &&
+#ifndef ZANDEX_HOSTED   // (where a window is changes nothing we draw)
                a.x == b.x &&
                a.y == b.y &&
                a.width == b.width &&
                a.height == b.height &&
+#endif
                a.surfaceID == b.surfaceID &&
                a.zOrder == b.zOrder &&
                std::strncmp(a.title, b.title, sizeof(a.title)) == 0;

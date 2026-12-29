@@ -34,7 +34,11 @@ namespace {
 
 constexpr int kWidth = 680;
 constexpr int kHeight = 620;
+#ifdef ZANDEX_HOSTED
+constexpr int kMaxApps = 256;     // (the host system's programs)
+#else
 constexpr int kMaxApps = 48;
+#endif
 constexpr int kMaxPinned = 16;
 constexpr int kCellH = 104;     // a pinned cell (96) and the gap below it
 constexpr int kListTop = 120;     // All apps: the first row
@@ -219,8 +223,9 @@ void changed() { ++gGeneration; }
 // ---- the catalog --------------------------------------------------------------
 
 void add_bundles(const char* root) {
-    static std::DirEntry entries[64];
-    const std::uint64_t n = std::readdir(root, entries, 64);
+    constexpr std::uint64_t kEntries = kMaxApps > 64 ? kMaxApps : 64;
+    static std::DirEntry entries[kEntries];
+    const std::uint64_t n = std::readdir(root, entries, kEntries);
     if (n == fail) return;
     static ui::AppManifest manifest;
     for (std::uint64_t i = 0; i < n && gAppCount < kMaxApps; ++i) {
@@ -415,6 +420,19 @@ void app_icons(App& app) {
     char path[256] = {};
     copy(path, sizeof(path), app.icon);
     if (!path[0]) {
+        copy(path, sizeof(path), INSTANTOS_ICONS_DIR "app.svg");
+    }
+    // A picture (PNG) keeps its own colours.
+    const std::size_t length = std::strlen(path);
+    if (length > 4 && std::strcmp(path + length - 4, ".png") == 0) {
+        ui::Image picture;
+        if (picture.load(path)) {
+            app.tile.scaled_from(picture, 24, 24);
+            app.row.scaled_from(picture, 18, 18);
+            app.big.scaled_from(picture, 36, 36);
+            app.iconsLoaded = true;
+            return;
+        }
         copy(path, sizeof(path), INSTANTOS_ICONS_DIR "app.svg");
     }
     tinted(app.tile, path, 24, colour);
@@ -715,6 +733,12 @@ void open_file(const FileEntry& f) {
     char recentKey[96];
     user_key(recentKey, sizeof(recentKey), "recent.files");
     is_push(recentKey, f.path, 20);
+#ifdef ZANDEX_HOSTED
+    // The program the host system opens such files with.
+    close_menu();
+    spawn_with("/Apps/Files/open", f.path);
+    return;
+#endif
     // Text with Notepad, the rest shown in its folder.
     const int notepad = app_named("Notepad");
     if (notepad >= 0 && text_like(f.name)) {
@@ -2099,6 +2123,11 @@ const ui::Image& result_icon(const Result& r, bool big) {
     switch (r.kind) {
     case ResultKind::App: {
         App& app = gApps[r.app];
+        const std::size_t length = std::strlen(app.icon);
+        if (length > 4 && std::strcmp(app.icon + length - 4, ".png") == 0) {   // a picture keeps its colours
+            app_icons(app);
+            return big ? app.big : app.row;
+        }
         return cached_icon(app.icon[0] ? app.icon : INSTANTOS_ICONS_DIR "app.svg", size, app_colour(app));
     }
     case ResultKind::Setting: return named_icon(kSettings[r.setting].icon, size, strong);
@@ -2311,8 +2340,8 @@ void draw_start_menu(ui::Canvas& canvas, const TaskbarLayout& layout, std::uint3
     // Figma: two drop shadows (6 px blur 2 down at 8%, 56 px blur 24 down
     // at 14%, in ink), the panel in the overlay colour with its border.
     const ui::Color ink = t.color("text/primary", t.text);
-    draw_drop_shadow(canvas, c, t.windowRadius, 56, 24, ink, 0.14f);
-    draw_drop_shadow(canvas, c, t.windowRadius, 6, 2, ink, 0.08f);
+    draw_drop_shadow(canvas, c, t.windowRadius, 56, 24, t.shadow, 0.14f);
+    draw_drop_shadow(canvas, c, t.windowRadius, 6, 2, t.shadow, 0.08f);
     canvas.fill_rounded(c, t.windowRadius, t.color("overlay/bg", t.window));
     draw_search_box(canvas, c);
     if (gView == View::Main) draw_main(canvas, c);

@@ -1,0 +1,151 @@
+# Builds the Windows desktop and the apps on every push to main and releases
+# them as Apps_Windows-N.zip, Apps_Linux-N.zip and Zandex-Setup-N.msi, N being
+# this workflow's run number (release/README.md).
+name: Release
+
+on:
+  push:
+    branches: [main]
+    paths-ignore: ['docs/**', '**.md', '.github/workflows/discord.yml']
+  workflow_dispatch:
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+env:
+  ZANDEX_REPO: ${{ github.workspace }}/zandex
+  LLVM_MINGW_VERSION: '20261215'
+  LLVM_MINGW_SHA256: 3a8a99a53ba23f48e8f9c41214e3170a97aeb1b0b7d9dd2eb4e2c514669a2797
+
+jobs:
+  windows:
+    runs-on: windows-latest
+    timeout-minutes: 45
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: apps
+      # only the UI library's headers and sources; the nested ports are not needed
+      - name: The UI library
+        run: git -C apps submodule update --init --depth 1 outside/ilibcxx
+      - name: The assets
+        uses: actions/checkout@v4
+        with:
+          repository: unlicensedengineers/Zandex
+          path: zandex
+          sparse-checkout: |
+            assets
+            tools/fetch-fonts.sh
+            LICENSE
+          sparse-checkout-cone-mode: false
+
+      - name: Fallback fonts from the cache
+        uses: actions/cache@v4
+        with:
+          path: zandex/build/fonts
+          key: fonts-${{ hashFiles('zandex/tools/fetch-fonts.sh') }}
+      - name: Fallback fonts
+        run: bash zandex/tools/fetch-fonts.sh
+
+      - name: The compiler
+        run: |
+          name=llvm-mingw-$LLVM_MINGW_VERSION-ucrt-x86_64
+          curl -fsSL --retry 3 -o "$RUNNER_TEMP/$name.zip" \
+            "https://github.com/mstorsjo/llvm-mingw/releases/download/$LLVM_MINGW_VERSION/$name.zip"
+          echo "$LLVM_MINGW_SHA256 *$RUNNER_TEMP/$name.zip" | tr '\\' '/' | sha256sum -c -
+          7z x -y -o"$RUNNER_TEMP" "$RUNNER_TEMP/$name.zip" > /dev/null
+          echo "LLVM_MINGW=$RUNNER_TEMP/$name" >> "$GITHUB_ENV"
+
+      - name: The desktop
+        run: python apps/windows/compositor/build.py
+      - name: The apps
+        run: python apps/release/build-apps.py
+
+      - name: WiX
+        run: |
+          dotnet tool install --global wix --version 5.0.2
+          wix extension add --global WixToolset.UI.wixext/5.0.2
+      - name: Pack
+        run: python apps/release/pack.py windows --build ${{ github.run_number }}
+      - name: Install it and remove it again
+        shell: pwsh
+        run: apps/release/check-setup.ps1 -Msi zandex/build/release/Zandex-Setup-${{ github.run_number }}.msi
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: windows
+          path: |
+            zandex/build/release/*.zip
+            zandex/build/release/*.msi
+          compression-level: 0
+          if-no-files-found: error
+
+  linux:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: apps
+      - name: The UI library
+        run: git -C apps submodule update --init --depth 1 outside/ilibcxx
+      - name: The assets
+        uses: actions/checkout@v4
+        with:
+          repository: unlicensedengineers/Zandex
+          path: zandex
+          sparse-checkout: |
+            assets
+            tools/fetch-fonts.sh
+            LICENSE
+          sparse-checkout-cone-mode: false
+      - name: Fallback fonts from the cache
+        uses: actions/cache@v4
+        with:
+          path: zandex/build/fonts
+          key: fonts-${{ hashFiles('zandex/tools/fetch-fonts.sh') }}
+      - name: Fallback fonts
+        run: bash zandex/tools/fetch-fonts.sh
+      - name: What SDL is built with
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends clang ninja-build libx11-dev libxext-dev libxcursor-dev \
+            libxi-dev libxfixes-dev libxrandr-dev libxss-dev libxtst-dev libxkbcommon-dev libwayland-dev \
+            wayland-protocols libegl-dev libasound2-dev libpulse-dev
+      - name: The apps
+        run: python3 apps/release/build-apps.py
+      - name: Pack
+        run: python3 apps/release/pack.py linux --build ${{ github.run_number }}
+      - uses: actions/upload-artifact@v4
+        with:
+          name: linux
+          path: zandex/build/release/*.zip
+          compression-level: 0
+          if-no-files-found: error
+
+  release:
+    needs: [windows, linux]
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: write   # makes the release; this job runs nothing that was built
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: out
+          merge-multiple: true
+      - name: Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          BUILD: ${{ github.run_number }}
+        run: |
+          gh release create "build-$BUILD" out/* --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" \
+            --title "Zandex Apps $BUILD" --generate-notes

@@ -14,6 +14,7 @@
 // signs in the first one's windows are minimized until they come back; Sign
 // out closes the account's windows and ends its processes.
 #include "common.hpp"
+#include "hosted.hpp"
 #include <timezone.hpp>
 #include <zandex/process.h>
 
@@ -1575,12 +1576,20 @@ void greeter_tick() {
 
 void session_lock() {
     if (!gEnabled || gActive < 0) return;
+#ifdef ZANDEX_HOSTED
+    hosted_lock();
+    return;
+#endif
     write_str("[greeter] locked\n");
     enter(Phase::Lock);
 }
 
 void session_switch_user() {
     if (!gEnabled) return;
+#ifdef ZANDEX_HOSTED
+    hosted_lock();
+    return;
+#endif
     enter(Phase::SignIn);
     // Someone else, if there is anyone.
     for (int i = 0; i < gUserCount; ++i) {
@@ -1593,6 +1602,10 @@ void session_switch_user() {
 
 void session_sign_out() {
     if (!gEnabled || gActive < 0) return;
+#ifdef ZANDEX_HOSTED
+    hosted_sign_out();
+    return;
+#endif
     const std::uint32_t uid = gSessions[gActive].account.uid;
     write_str("[greeter] signing out ");
     write_str(gSessions[gActive].account.name);

@@ -1,6 +1,7 @@
 #include "common.hpp"
 #include <timezone.hpp>
 #include "capture.hpp"
+#include "hosted.hpp"
 
 int gTaskbarHover = -1;
 TrayHover gTrayHover = TrayHover::None;
@@ -432,6 +433,11 @@ void draw_taskbar(ui::Canvas& canvas, const std::WindowInfo* windows, std::uint6
             image = tile.slot >= 0 && assets->pinnedValid[tile.slot] ? &assets->pinned[tile.slot].pick(active)
                                                                       : &assets->apps[icon].pick(active);
         }
+#ifdef ZANDEX_HOSTED
+        if (tile.slot < 0 && window) {
+            if (const ui::Image* own = hosted_window_icon(window->id)) image = own;
+        }
+#endif
         if (image && image->valid()) {
             canvas.image(*image, ui::Point { tile.rect.x + (tile.rect.width - kTileIconSize) / 2,
                                              tile.rect.y + 8 });
@@ -514,6 +520,68 @@ void draw_taskbar(ui::Canvas& canvas, const std::WindowInfo* windows, std::uint6
     draw_capture_popup(canvas, layout);
 }
 
+// What lies over the windows: the menus, the taskbar, the popups.
+static void draw_over_windows(ui::Canvas& canvas, const std::WindowInfo* windows, std::uint64_t windowCount,
+                              SurfaceCacheEntry* cache, const DesktopBackground* background, const TaskbarAssets* taskbar) {
+    draw_snap(canvas);
+    draw_desktop_menus(canvas);
+    draw_switcher(canvas, windows, windowCount, cache, taskbar);   // under the bar, over the windows
+    draw_taskbar(canvas, windows, windowCount, taskbar, background);
+    const std::uint32_t w = static_cast<std::uint32_t>(canvas.width()), h = static_cast<std::uint32_t>(canvas.height());
+    if (start_menu_open()) {
+        const TaskbarLayout layout = taskbar_layout(w, h, windows, windowCount);
+        Motion m;
+        if (motion_popup(MotionPopup::Start, &m)) {
+            draw_moving_popup(canvas, start_menu_rect(layout, w, h), ui::theme().windowRadius, m,
+                              [&](ui::Canvas& c) { draw_start_menu(c, layout, w, h); });
+        } else {
+            draw_start_menu(canvas, layout, w, h);
+        }
+    }
+    if (clipboard_popup_open()) {
+        const TaskbarLayout layout = taskbar_layout(w, h, windows, windowCount);
+        Motion m;
+        if (motion_popup(MotionPopup::Clipboard, &m)) {
+            draw_moving_popup(canvas, clipboard_popup_rect(layout, w, h), ui::theme().cardRadius, m,
+                              [&](ui::Canvas& c) { draw_clipboard_popup(c, layout, w, h); });
+        } else {
+            draw_clipboard_popup(canvas, layout, w, h);
+        }
+    }
+    // Closed popups fading out, over everything.
+    MotionGhost ghost;
+    for (int g = 0; g < motion_ghost_count(); ++g) {
+        if (motion_ghost(g, &ghost) && !ghost.window) {
+            draw_ghost_picture(canvas, ghost.rect, ghost.radius, ghost.pixels, ghost.motion);
+        }
+    }
+    // "Allow X to see your screen?", over everything.
+    draw_capture_recording_bar(canvas);
+    {
+        const TaskbarLayout bar = taskbar_layout(w, h, windows, windowCount);
+        draw_overlays(canvas, bar.bar.height > 0 ? bar.bar.y : static_cast<int>(h));
+    }
+    draw_power_dialog(canvas, w, h);
+    draw_capture_prompt(canvas, w, h);
+    // Accessibility › Flash the screen for alerts: a moment of white.
+    if (gFlashUntil) canvas.fill({ 0, 0, static_cast<int>(w), static_cast<int>(h) }, ui::Color { 255, 255, 255, 140 });
+}
+
+#ifdef ZANDEX_HOSTED
+void draw_desktop_layer(ui::Canvas& canvas, const std::WindowInfo* windows, std::uint64_t windowCount,
+                        const DesktopBackground* background) {
+    draw_background(canvas, background);
+    const TaskbarLayout bar = taskbar_layout(static_cast<std::uint32_t>(canvas.width()),
+                                             static_cast<std::uint32_t>(canvas.height()), windows, windowCount);
+    draw_desktop_icons(canvas, bar.bar.height > 0 ? bar.bar.y : canvas.height());
+}
+
+void draw_overlay_layer(ui::Canvas& canvas, const std::WindowInfo* windows, std::uint64_t windowCount,
+                        SurfaceCacheEntry* cache, const DesktopBackground* background, const TaskbarAssets* taskbar) {
+    draw_over_windows(canvas, windows, windowCount, cache, background, taskbar);
+}
+#endif
+
 // Everything the canvas's clip covers: wallpaper, the windows that reach
 // into it (bottom to top), the taskbar.
 static void draw_scene(ui::Canvas& canvas, const std::WindowInfo* windows, std::uint64_t windowCount,
@@ -578,47 +646,7 @@ static void draw_scene(ui::Canvas& canvas, const std::WindowInfo* windows, std::
         }
     }
 
-    draw_snap(canvas);
-    draw_desktop_menus(canvas);
-    draw_switcher(canvas, windows, windowCount, cache, taskbar);   // under the bar, over the windows
-    draw_taskbar(canvas, windows, windowCount, taskbar, background);
-    const std::uint32_t w = static_cast<std::uint32_t>(canvas.width()), h = static_cast<std::uint32_t>(canvas.height());
-    if (start_menu_open()) {
-        const TaskbarLayout layout = taskbar_layout(w, h, windows, windowCount);
-        Motion m;
-        if (motion_popup(MotionPopup::Start, &m)) {
-            draw_moving_popup(canvas, start_menu_rect(layout, w, h), ui::theme().windowRadius, m,
-                              [&](ui::Canvas& c) { draw_start_menu(c, layout, w, h); });
-        } else {
-            draw_start_menu(canvas, layout, w, h);
-        }
-    }
-    if (clipboard_popup_open()) {
-        const TaskbarLayout layout = taskbar_layout(w, h, windows, windowCount);
-        Motion m;
-        if (motion_popup(MotionPopup::Clipboard, &m)) {
-            draw_moving_popup(canvas, clipboard_popup_rect(layout, w, h), ui::theme().cardRadius, m,
-                              [&](ui::Canvas& c) { draw_clipboard_popup(c, layout, w, h); });
-        } else {
-            draw_clipboard_popup(canvas, layout, w, h);
-        }
-    }
-    // Closed popups fading out, over everything.
-    for (int g = 0; g < motion_ghost_count(); ++g) {
-        if (motion_ghost(g, &ghost) && !ghost.window) {
-            draw_ghost_picture(canvas, ghost.rect, ghost.radius, ghost.pixels, ghost.motion);
-        }
-    }
-    // "Allow X to see your screen?", over everything.
-    draw_capture_recording_bar(canvas);
-    {
-        const TaskbarLayout bar = taskbar_layout(w, h, windows, windowCount);
-        draw_overlays(canvas, bar.bar.height > 0 ? bar.bar.y : static_cast<int>(h));
-    }
-    draw_power_dialog(canvas, w, h);
-    draw_capture_prompt(canvas, w, h);
-    // Accessibility › Flash the screen for alerts: a moment of white.
-    if (gFlashUntil) canvas.fill({ 0, 0, static_cast<int>(w), static_cast<int>(h) }, ui::Color { 255, 255, 255, 140 });
+    draw_over_windows(canvas, windows, windowCount, cache, background, taskbar);
     add_elapsed(redrawStart, &gTiming.sceneRedrawMs);
 }
 

@@ -510,8 +510,8 @@ void draw_sound_popup(ui::Canvas& canvas, const TaskbarLayout& layout, const Tas
     const SoundState s = sound_state();
     const ui::Color ink = t.color("text/primary", t.text);
     const ui::Color strong = t.color("text/strong", t.text);
-    draw_drop_shadow(canvas, p.card, t.windowRadius, 56, 24, ink, 0.14f);
-    draw_drop_shadow(canvas, p.card, t.windowRadius, 6, 2, ink, 0.08f);
+    draw_drop_shadow(canvas, p.card, t.windowRadius, 56, 24, t.shadow, 0.14f);
+    draw_drop_shadow(canvas, p.card, t.windowRadius, 6, 2, t.shadow, 0.08f);
     canvas.fill_rounded(p.card, t.windowRadius, t.color("overlay/bg", t.window));
     canvas.frame(p.card, t.color("overlay/border", t.border), 1, t.windowRadius);
     auto icon = [&](const ui::Image& image, int x, int y) {

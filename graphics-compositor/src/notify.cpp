@@ -392,8 +392,8 @@ void draw_notify_center(ui::Canvas& canvas, const TaskbarLayout& layout) {
     const ui::Color ink = t.color("text/primary", t.text);
     const ui::Color strong = t.color("text/strong", t.text);
     const Rect p = panel(layout);
-    draw_drop_shadow(canvas, p, t.windowRadius, 56, 24, ink, 0.14f);
-    draw_drop_shadow(canvas, p, t.windowRadius, 6, 2, ink, 0.08f);
+    draw_drop_shadow(canvas, p, t.windowRadius, 56, 24, t.shadow, 0.14f);
+    draw_drop_shadow(canvas, p, t.windowRadius, 6, 2, t.shadow, 0.08f);
     canvas.fill_rounded(p, t.windowRadius, t.color("overlay/bg", t.window));
     canvas.frame(p, t.color("overlay/border", t.border), 1, t.windowRadius);
     // Head: the title and Clear all.

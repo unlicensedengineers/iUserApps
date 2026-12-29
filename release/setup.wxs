@@ -1,0 +1,73 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- The Windows setup (pack.py builds it). For one user, so it asks for no
+     administrator; everything it sets is taken back when it is removed. -->
+<Wix xmlns="http://wixtoolset.org/schemas/v4/wxs" xmlns:ui="http://wixtoolset.org/schemas/v4/wxs/ui">
+  <Package Name="Zandex" Manufacturer="Unlicensed Engineers" Version="$(var.Version)" Scope="perUser"
+           UpgradeCode="6f0c1b52-8a4e-4d1c-9b57-3e2d7c90a1f4" Compressed="yes">
+    <MajorUpgrade AllowSameVersionUpgrades="yes" DowngradeErrorMessage="A newer version of Zandex is installed." />
+    <MediaTemplate EmbedCab="yes" CompressionLevel="high" />
+    <Property Id="ARPURLINFOABOUT" Value="https://zandex.org" />
+
+    <StandardDirectory Id="LocalAppDataFolder">
+      <Directory Id="ProgramsHere" Name="Programs">
+        <Directory Id="INSTALLFOLDER" Name="Zandex">
+          <Directory Id="SystemFolderHere" Name="System" />
+          <Directory Id="AppsFolder" Name="Apps" />
+        </Directory>
+      </Directory>
+    </StandardDirectory>
+
+    <Feature Id="Desktop" Title="Zandex desktop" Level="1" AllowAbsent="no" ConfigurableDirectory="INSTALLFOLDER" Display="expand"
+             Description="Zandex's taskbar, start menu, wallpaper and title bars around your Windows programs.">
+      <Component Id="DesktopProgram" Directory="INSTALLFOLDER">
+        <File Id="DesktopExe" Source="$(var.Stage)\ZandexDesktop.exe" KeyPath="yes">
+          <Shortcut Id="DesktopLink" Name="Zandex desktop" Directory="ProgramMenuFolder" WorkingDirectory="INSTALLFOLDER" />
+        </File>
+      </Component>
+      <Component Directory="INSTALLFOLDER">
+        <File Source="$(var.Stage)\LICENSE.txt" />
+      </Component>
+      <Files Directory="SystemFolderHere" Include="$(var.Stage)\System\**" />
+      <Feature Id="DefaultDesktop" Title="Use it as the default desktop" Level="1"
+               Description="Starts the Zandex desktop when you sign in. Windows' own stays one click away: Back to Windows in the start menu.">
+        <Component Id="SignIn" Directory="INSTALLFOLDER">
+          <RegistryValue Root="HKCU" Key="Software\Microsoft\Windows\CurrentVersion\Run" Name="ZandexDesktop" Type="string"
+                         Value="&quot;[#DesktopExe]&quot; --sign-in" KeyPath="yes" />
+        </Component>
+      </Feature>
+    </Feature>
+
+    <Feature Id="Apps" Title="Zandex apps" Level="1" Display="expand"
+             Description="Files, Terminal, Notepad, Mail, Music, Photos, Calendar and more, as programs of this PC.">
+      <ComponentGroupRef Id="Programs" />   <!-- pack.py writes it -->
+      <Files Directory="AppsFolder" Include="$(var.Stage)\Apps\**" />
+      <!-- What Explorer runs for Win+E, for this user before everyone's. -->
+      <Feature Id="WinE" Title="Open Files with Win+E" Level="1"
+               Description="Win+E opens Zandex Files instead of File Explorer.">
+        <Component Id="WinEKeys" Directory="INSTALLFOLDER">
+          <RegistryKey Root="HKCU" Key="Software\Classes\CLSID\{52205fd8-5dfb-447d-801a-d0b52f2e83e1}\shell\opennewwindow\command">
+            <RegistryValue Type="string" Value="&quot;[#FilesExe]&quot;" KeyPath="yes" />
+            <RegistryValue Name="DelegateExecute" Type="string" Value="" />
+          </RegistryKey>
+        </Component>
+      </Feature>
+    </Feature>
+
+    <!-- A desktop that runs gives Windows its taskbar back before its files go. -->
+    <CustomAction Id="EndDesktop" FileRef="DesktopExe" ExeCommand="--quit" Execute="immediate" Return="ignore" />
+    <CustomAction Id="StartDesktop" FileRef="DesktopExe" ExeCommand="--sign-in" Execute="immediate" Return="asyncNoWait" />
+    <InstallExecuteSequence>
+      <Custom Action="EndDesktop" After="CostFinalize" Condition="Installed" />
+    </InstallExecuteSequence>
+
+    <ui:WixUI Id="WixUI_FeatureTree" />
+    <Property Id="WIXUI_EXITDIALOGOPTIONALCHECKBOXTEXT" Value="Start the Zandex desktop now" />
+    <UI>
+      <!-- No license page: straight from the welcome to the choices. -->
+      <Publish Dialog="WelcomeDlg" Control="Next" Event="NewDialog" Value="CustomizeDlg" Order="9" Condition="NOT Installed" />
+      <Publish Dialog="CustomizeDlg" Control="Back" Event="NewDialog" Value="WelcomeDlg" Order="9" Condition="NOT Installed" />
+      <Publish Dialog="ExitDialog" Control="Finish" Event="DoAction" Value="StartDesktop" Order="1"
+               Condition="WIXUI_EXITDIALOGOPTIONALCHECKBOX = 1 AND NOT Installed" />
+    </UI>
+  </Package>
+</Wix>

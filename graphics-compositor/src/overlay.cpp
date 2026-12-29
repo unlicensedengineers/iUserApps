@@ -167,7 +167,7 @@ void draw_overlays(ui::Canvas& canvas, int barY) {
     if (gVolumeUntil) {
         const SoundState s = sound_state();
         const Rect pill = { (w - 338) / 2, barY - 25 - 48, 338, 48 };
-        draw_drop_shadow(canvas, pill, 12, 24, 8, ink, 0.12f);
+        draw_drop_shadow(canvas, pill, 12, 24, 8, t.shadow, 0.12f);
         canvas.fill_rounded(pill, 12, t.color("overlay/bg", t.window));
         canvas.frame(pill, t.color("overlay/border", t.border), 1, 12);
         const int which = !s.available || s.muted || s.volume == 0 ? 0 : s.volume < 50 ? 1 : 2;
@@ -188,7 +188,7 @@ void draw_overlays(ui::Canvas& canvas, int barY) {
     }
     if (gBannerUntil) {
         const Rect b = banner_rect(w);
-        draw_drop_shadow(canvas, b, 12, 24, 8, ink, 0.12f);
+        draw_drop_shadow(canvas, b, 12, 24, 8, t.shadow, 0.12f);
         canvas.fill_rounded(b, 12, t.color("overlay/bg", t.window));
         canvas.frame(b, t.color("overlay/border", t.border), 1, 12);
         const bool warn = gBanner.status[0] != 0;

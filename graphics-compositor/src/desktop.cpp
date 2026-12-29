@@ -9,6 +9,7 @@
 // Trash is ~/.local/share/Trash/files. Share stays off until there is
 // something to share with.
 #include "common.hpp"
+#include "hosted.hpp"
 
 // std::Stat is the kernel's; mlibc's <sys/stat.h> makes st_mtime a macro.
 #ifdef st_mtime
@@ -268,6 +269,13 @@ void open_item(int i) {
     if (i < 0 || i >= gCount) return;
     const Item& it = gItems[i];
     if (it.kind == Kind::Trash) make_dirs(it.path);
+#ifdef ZANDEX_HOSTED
+    if (it.kind == Kind::File) {   // the program the host system opens it with
+        const char* const argv[] = { "/Apps/Files/open", it.path, nullptr };
+        spawn_in_session(argv[0], argv);
+        return;
+    }
+#endif
     if (it.kind == Kind::File && text_file(it.name)) {
         char k[96];
         user_key(k, sizeof(k), "recent.files");
@@ -482,7 +490,16 @@ void act(Action a, int screenW, int barY) {
             if (!starred(it->path)) is_push(k, it->path, 20);
         }
         break;
+#ifdef ZANDEX_HOSTED
+    case ActProperties:
+        if (it) {
+            const char* const argv[] = { "/Apps/Files/properties", it->kind == Kind::System ? "/" : it->path, nullptr };
+            spawn_in_session(argv[0], argv);
+        }
+        break;
+#else
     case ActProperties: if (it) launch_app_bundle_with("Files", it->kind == Kind::System ? "/" : it->path, nullptr); break;
+#endif
     case ActTrash:
         if (it) {
             char trash[256], to[256];
@@ -693,6 +710,11 @@ void draw_desktop_icons(ui::Canvas& canvas, int barY) {
         canvas.fill_rounded(tile, 12, t.color("overlay/bg", t.window));
         const ui::Image& image = it.kind == Kind::System ? icons[0] : it.kind == Kind::Folder ? icons[1]
                                : it.kind == Kind::Trash ? icons[3] : text_file(it.name) ? icons[2] : icons[4];
+#ifdef ZANDEX_HOSTED
+        const ui::Image* own = it.kind == Kind::File ? hosted_file_icon(it.path) : nullptr;
+        if (own) canvas.image(*own, ui::Point { tile.x + 8, tile.y + 8 });
+        else
+#endif
         if (image.valid()) canvas.image(image, ui::Point { tile.x + 12, tile.y + 12 });
         const char* label = i == gRenaming ? gRename : it.name;
         if (i == gRenaming) {
@@ -729,7 +751,7 @@ void draw_menu(ui::Canvas& canvas, const Menu& m) {
     const ui::Theme& t = ui::theme();
     const ui::Color ink = t.color("text/primary", t.text);
     const ui::Color strong = t.color("text/strong", t.text);
-    draw_drop_shadow(canvas, m.rect, 12, 24, 8, ink, 0.12f);
+    draw_drop_shadow(canvas, m.rect, 12, 24, 8, t.shadow, 0.12f);
     canvas.fill_rounded(m.rect, 12, t.color("overlay/bg", t.window));
     canvas.frame(m.rect, t.color("overlay/border", t.border), 1, 12);
     if (m.title) {

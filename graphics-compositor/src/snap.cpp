@@ -107,8 +107,8 @@ void draw_snap(ui::Canvas& canvas) {
     if (gWindow == 0) return;
     const ui::Theme& t = ui::theme();
     const ui::Color ink = t.color("text/primary", t.text);
-    draw_drop_shadow(canvas, gCard, 12, 56, 24, ink, 0.14f);
-    draw_drop_shadow(canvas, gCard, 12, 6, 2, ink, 0.08f);
+    draw_drop_shadow(canvas, gCard, 12, 56, 24, t.shadow, 0.14f);
+    draw_drop_shadow(canvas, gCard, 12, 6, 2, t.shadow, 0.08f);
     canvas.fill_rounded(gCard, 12, t.color("overlay/bg", t.window));
     canvas.frame(gCard, t.color("overlay/border", t.border), 1, 12);
     canvas.text({ gCard.x + 13, gCard.y + 13, 200, 16 }, "Snap layouts", t.fontSmallMedium(), t.color("text/strong", t.text),

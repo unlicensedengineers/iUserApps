@@ -210,8 +210,8 @@ void draw_power_dialog(ui::Canvas& canvas, std::uint32_t width, std::uint32_t he
     scrim.a = 61;   // 24%
     canvas.fill({ 0, 0, gW, gH }, scrim);
     const Rect c = card();
-    draw_drop_shadow(canvas, c, t.windowRadius, 56, 24, ink, 0.14f);
-    draw_drop_shadow(canvas, c, t.windowRadius, 6, 2, ink, 0.08f);
+    draw_drop_shadow(canvas, c, t.windowRadius, 56, 24, t.shadow, 0.14f);
+    draw_drop_shadow(canvas, c, t.windowRadius, 6, 2, t.shadow, 0.08f);
     canvas.fill_rounded(c, t.windowRadius, t.color("overlay/bg", t.window));
     const int x = c.x + 25;
     int y = content_top();
