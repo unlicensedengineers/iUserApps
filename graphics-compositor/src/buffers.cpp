@@ -19,47 +19,21 @@ void present_to_framebuffer(const ui::Canvas& source, const FramebufferView& tar
     add_elapsed(presentStart, &gTiming.presentMs);
 }
 
-TripleBufferState::TripleBufferState()
-    : pixels{},
-      buffers{},
-      nextIndex(0) {
+SceneBuffer::~SceneBuffer() {
+    delete[] pixels;
 }
 
-TripleBufferState::~TripleBufferState() {
-    reset();
-}
-
-bool TripleBufferState::initialize(std::uint32_t width, std::uint32_t height) {
+bool SceneBuffer::initialize(std::uint32_t width, std::uint32_t height) {
     if (width == 0 || height == 0) {
         return false;
     }
-
-    reset();
-    const std::size_t pixelCount = static_cast<std::size_t>(width) * static_cast<std::size_t>(height);
-    for (std::uint32_t i = 0; i < kCompositorBufferCount; ++i) {
-        pixels[i] = new (std::nothrow) std::uint32_t[pixelCount];
-        if (pixels[i] == nullptr) {
-            return false;
-        }
-        buffers[i] = ui::Canvas(pixels[i], static_cast<int>(width), static_cast<int>(height), static_cast<int>(width));
-        buffers[i].clear(ui::rgb(kBackground));
+    delete[] pixels;
+    canvas = ui::Canvas();
+    pixels = new (std::nothrow) std::uint32_t[static_cast<std::size_t>(width) * static_cast<std::size_t>(height)];
+    if (pixels == nullptr) {
+        return false;
     }
-
-    nextIndex = 0;
+    canvas = ui::Canvas(pixels, static_cast<int>(width), static_cast<int>(height), static_cast<int>(width));
+    canvas.clear(ui::rgb(kBackground));
     return true;
-}
-
-ui::Canvas& TripleBufferState::acquire() {
-    ui::Canvas& buffer = buffers[nextIndex];
-    nextIndex = (nextIndex + 1U) % kCompositorBufferCount;
-    return buffer;
-}
-
-void TripleBufferState::reset() {
-    for (std::uint32_t i = 0; i < kCompositorBufferCount; ++i) {
-        delete[] pixels[i];
-        pixels[i] = nullptr;
-        buffers[i] = ui::Canvas();
-    }
-    nextIndex = 0;
 }

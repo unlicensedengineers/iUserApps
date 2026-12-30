@@ -23,7 +23,7 @@ public:
             !initializeFramebuffer() ||
             !initializeBackend(argc, argv) ||
             !initializeFonts() ||
-            !initializeBuffers()) {
+            !initializeSceneBuffer()) {
             return 1;
         }
 
@@ -72,7 +72,6 @@ public:
             motion_set_capture(
                 [](const Rect& rect, std::uint32_t* out, void* context) {
                     const ui::Canvas* scene = static_cast<GraphicsCompositor*>(context)->sceneBuffer;
-                    if (!scene) return false;
                     const Rect area = rect.intersect({ 0, 0, scene->width(), scene->height() });
                     for (int y = 0; y < rect.height; ++y) {
                         for (int x = 0; x < rect.width; ++x) {
@@ -112,8 +111,8 @@ private:
     std::FBInfo fbInfo = {};
     FramebufferView framebuffer = {};
     CompositorBackend* backend = nullptr;
-    TripleBufferState buffers = {};
-    ui::Canvas* sceneBuffer = nullptr;
+    SceneBuffer scene;
+    ui::Canvas* const sceneBuffer = &scene.canvas;   // empty when the backend draws the scene
     CursorState cursor = {};
     DragState drag = {};
     std::uint16_t pointerButtons = 0;
@@ -415,9 +414,9 @@ private:
         return true;
     }
 
-    bool initializeBuffers() {
-        if (!buffers.initialize(fbInfo.width, fbInfo.height)) {
-            write_str("[graphics.compositor] triple buffer allocation failed\n");
+    bool initializeSceneBuffer() {
+        if (!backend->drawsScene() && !scene.initialize(fbInfo.width, fbInfo.height)) {
+            write_str("[graphics.compositor] scene buffer allocation failed\n");
             return false;
         }
         return true;
@@ -439,7 +438,6 @@ private:
     }
 
     void renderInitialScene() {
-        sceneBuffer = &buffers.acquire();
         updateWindowSnapshot();
         if (!backend->drawsScene()) {
             redraw_scene(*sceneBuffer, windowSnapshot, windowSnapshotCount, gSurfaceCache, &background, &taskbar, &windowControls);
@@ -1134,7 +1132,7 @@ private:
             return gl_backend_capture(out);
         }
 #endif
-        if (self->backend->drawsScene() || !self->sceneBuffer || !self->sceneBuffer->pixels()) {
+        if (self->backend->drawsScene() || !self->sceneBuffer->pixels()) {
             return false;
         }
         const ui::Canvas& scene = *self->sceneBuffer;
@@ -1265,7 +1263,6 @@ private:
     }
 
     void redrawFullScene() {
-        sceneBuffer = &buffers.acquire();
         updateWindowSnapshot();
         if (!backend->drawsScene()) {
             redraw_scene(*sceneBuffer, windowSnapshot, windowSnapshotCount, gSurfaceCache, &background, &taskbar, &windowControls);

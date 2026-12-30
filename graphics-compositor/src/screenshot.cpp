@@ -54,7 +54,13 @@ Rect normalized(int x0, int y0, int x1, int y1) {
         {0, 0, static_cast<int>(gWidth), static_cast<int>(gHeight)});
 }
 
+void drop_frozen() {
+    delete[] gFrozen;
+    gFrozen = nullptr;
+}
+
 void end_selection(bool* fullRedraw) {
+    drop_frozen();
     gSelecting = false;
     gDragging = false;
     std::compositor_control_window(0, std::WindowControlAction::ReleaseKeyboard);
@@ -353,6 +359,7 @@ bool screenshot_key(const std::Event& event, ScreenCapture capture, void* contex
             gFrozen = new (std::nothrow) std::uint32_t[count];
         }
         if (!gFrozen || !capture(gFrozen, context)) {
+            drop_frozen();
             write_str("[graphics.compositor] screenshot: the screen could not be read\n");
             return true;
         }

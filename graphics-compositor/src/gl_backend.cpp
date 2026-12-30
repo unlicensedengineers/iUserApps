@@ -721,6 +721,10 @@ private:
             drawCursor();
             return;
         }
+        if (!screenshot_selecting() && frozen_.name) {
+            p_glDeleteTextures(1, &frozen_.name);
+            frozen_ = {};
+        }
         if (greeter_active()) {
             drawGreeter(screen);
             drawBootFade();

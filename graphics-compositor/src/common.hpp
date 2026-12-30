@@ -25,7 +25,6 @@
 
 constexpr std::uint64_t fail = static_cast<std::uint64_t>(-1);
 constexpr std::uint32_t kFrameIntervalMs = 16;
-constexpr std::uint32_t kCompositorBufferCount = 3;
 constexpr std::uint32_t kBackground = 0x00101820;
 constexpr std::uint32_t kBackgroundBottom = 0x001d2b3a;
 constexpr std::uint32_t kTitleText = 0x00f2f5f7;
@@ -264,20 +263,18 @@ struct WindowHover {
 extern WindowHover gWindowHover;
 
 
-// The scene is drawn into one of these in turn, then presented.
-struct TripleBufferState {
-    std::uint32_t* pixels[kCompositorBufferCount];
-    ui::Canvas buffers[kCompositorBufferCount];
-    std::uint32_t nextIndex;
+// The screen-sized picture the software backends draw the scene into and copy
+// to the screen. It has no pixels under a backend that draws the scene itself.
+struct SceneBuffer {
+    std::uint32_t* pixels = nullptr;
+    ui::Canvas canvas;
 
-    TripleBufferState();
-    TripleBufferState(const TripleBufferState&) = delete;
-    TripleBufferState& operator=(const TripleBufferState&) = delete;
-    ~TripleBufferState();
+    SceneBuffer() = default;
+    SceneBuffer(const SceneBuffer&) = delete;
+    SceneBuffer& operator=(const SceneBuffer&) = delete;
+    ~SceneBuffer();
 
     bool initialize(std::uint32_t width, std::uint32_t height);
-    ui::Canvas& acquire();
-    void reset();
 };
 
 struct SurfaceCacheEntry {
